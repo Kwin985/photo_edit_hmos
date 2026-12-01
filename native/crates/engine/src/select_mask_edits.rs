@@ -163,7 +163,9 @@ pub fn parse(p: &Value) -> Result<Vec<SelectionEdit>> {
                     None | Some(Some("replace")) => SelectionMode::Replace,
                     Some(Some("add")) => SelectionMode::Add,
                     Some(Some("subtract")) => SelectionMode::Subtract,
-                    Some(_) => return Err(bad("subject mode must be replace|add|subtract")),
+                    Some(Some("intersect")) => SelectionMode::Intersect,
+                    Some(Some("xor")) => SelectionMode::Xor,
+                    Some(_) => return Err(bad("subject mode must be replace|add|subtract|intersect|xor")),
                 };
                 SelectionEdit::Subject { mode, sample_all_layers: flag(o, "sampleAllLayers", true)? }
             }

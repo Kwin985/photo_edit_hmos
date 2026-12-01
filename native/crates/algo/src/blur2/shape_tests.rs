@@ -46,6 +46,122 @@ fn exact(a: &[f32], b: &[f32]) {
     }
 }
 
+// ---------- lens blur pyramid (large-radius fast path) ----------
+
+fn lens_spec(radius: f32, noise: f32) -> LensSpec<'static> {
+    LensSpec {
+        radius,
+        blades: 6,
+        curvature: 50.0,
+        rotation: 0.0,
+        depth: DepthSource::None,
+        focal: 128.0,
+        invert: false,
+        brightness: 0.0,
+        threshold: 255.0,
+        noise,
+        distribution: Distribution::Uniform,
+        mono: false,
+        seed: 7,
+        depth_map: None,
+    }
+}
+
+/// 平滑渐变 + 一枚高亮圆盘 + 渐变 alpha：覆盖预乘/去预乘与 bokeh 边沿。
+fn lens_scene(rect: Rect) -> Image {
+    let (w, h) = (rect.width() as f32, rect.height() as f32);
+    let n = 4;
+    let data = (0..rect.width() as usize * rect.height() as usize)
+        .flat_map(|i| {
+            let (x, y) = ((i % rect.width() as usize) as f32, (i / rect.width() as usize) as f32);
+            let base = 0.15 + 0.5 * x / w + 0.2 * y / h;
+            let disc = if ((x - w * 0.5).powi(2) + (y - h * 0.5).powi(2)).sqrt() < 12.0 { 0.7 } else { 0.0 };
+            [base + disc, base * 0.8 + disc, base * 0.6 + disc, 0.4 + 0.6 * x / w]
+        })
+        .collect();
+    Image { rect, ch: n, data }
+}
+
+fn flat(rect: Rect, v: f32) -> Image {
+    Image { rect, ch: 4, data: vec![v; rect.width() as usize * rect.height() as usize * 4] }
+}
+
+#[test]
+fn lens_pyramid_factor_tiers_and_small_windows() {
+    let big = flat(Rect::new(0, 0, 400, 300), 0.5);
+    assert_eq!(pyramid_factor(&big, 24.0), 2);
+    assert_eq!(pyramid_factor(&big, 31.9), 2);
+    assert_eq!(pyramid_factor(&big, 32.0), 3);
+    assert_eq!(pyramid_factor(&big, 48.0), 4);
+    assert_eq!(pyramid_factor(&big, 100.0), 4);
+    // 短边 100px：缩后不能小于 48px，半径再大也只缩 2×。
+    let small = flat(Rect::new(0, 0, 100, 100), 0.5);
+    assert_eq!(pyramid_factor(&small, 100.0), 2);
+    // 短边 40px：缩后不足 48px，不缩（入口因此走精确路径）。
+    let tiny = flat(Rect::new(0, 0, 40, 40), 0.5);
+    assert_eq!(pyramid_factor(&tiny, 100.0), 1);
+}
+
+#[test]
+fn lens_blur_routes_small_radii_and_depth_to_the_exact_path() {
+    let src = lens_scene(Rect::new(0, 0, 160, 120));
+    let ctx = Ctx { bounds: src.rect, mode: ColorMode::Rgb, alpha: true };
+    let out = Rect::new(40, 30, 120, 90);
+    // 半径 < 24：入口与精确路径逐位一致。
+    let small = lens_spec(10.0, 0.0);
+    exact(&lens_blur(&src, out, &ctx, &small), &lens_blur_exact(&src, out, &ctx, &small));
+    // 深度图驱动：即使半径很大也走精确路径。
+    let mut deep = lens_spec(48.0, 0.0);
+    deep.depth = DepthSource::Transparency;
+    exact(&lens_blur(&src, out, &ctx, &deep), &lens_blur_exact(&src, out, &ctx, &deep));
+}
+
+#[test]
+fn lens_blur_pyramid_matches_exact_within_tolerance() {
+    let src = lens_scene(Rect::new(0, 0, 160, 120));
+    let ctx = Ctx { bounds: src.rect, mode: ColorMode::Rgb, alpha: true };
+    let out = Rect::new(40, 30, 120, 90);
+    for radius in [24.0, 48.0, 100.0] {
+        let spec = lens_spec(radius, 0.0);
+        let want = lens_blur_exact(&src, out, &ctx, &spec);
+        let got = lens_blur_pyramid(&src, out, &ctx, &spec, radius, 2);
+        assert_eq!(want.len(), got.len());
+        let (mut max, mut sum) = (0.0f32, 0.0f64);
+        for (a, b) in want.iter().zip(&got) {
+            let d = (a - b).abs();
+            max = max.max(d);
+            sum += d as f64;
+        }
+        let mean = sum / want.len() as f64;
+        assert!(max <= 0.06, "radius {radius}: max diff {max}");
+        assert!(mean <= 0.006, "radius {radius}: mean diff {mean}");
+    }
+    // 入口自动选档的结果与显式金字塔调用逐位一致。
+    let spec = lens_spec(48.0, 0.0);
+    exact(&lens_blur(&src, out, &ctx, &spec), &lens_blur_pyramid(&src, out, &ctx, &spec, 48.0, pyramid_factor(&src, 48.0)));
+    // 带颗粒：长度不变、全部有限。
+    let plain = lens_blur(&src, out, &ctx, &spec);
+    let grainy = lens_blur(&src, out, &ctx, &lens_spec(48.0, 20.0));
+    assert_eq!(grainy.len(), plain.len());
+    assert!(grainy.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn lens_blur_pyramid_keeps_constant_images_constant() {
+    // 常量图：任何对称核的均值都等于原值，金字塔路径不能引入漂移。
+    // 输出区必须离窗口边缘 ≥ 半径，否则前缀和在窗口边界的钳位会拉低 alpha（精确路径同样如此）。
+    let rect = Rect::new(0, 0, 260, 220);
+    let data: Vec<f32> = (0..260 * 220).flat_map(|_| [0.37, 0.61, 0.23, 0.8]).collect();
+    let src = Image { rect, ch: 4, data };
+    let ctx = Ctx { bounds: rect, mode: ColorMode::Rgb, alpha: true };
+    let out = Rect::new(70, 70, 190, 150);
+    let got = lens_blur(&src, out, &ctx, &lens_spec(60.0, 0.0));
+    for (i, v) in got.iter().enumerate() {
+        let want = [0.37, 0.61, 0.23, 0.8][i % 4];
+        assert!((v - want).abs() < 1e-4, "sample {i}: {v} vs {want}");
+    }
+}
+
 #[test]
 fn scalar_prefix_exact_all_shapes_radii_channels_subrects() {
     for shape in SHAPES {

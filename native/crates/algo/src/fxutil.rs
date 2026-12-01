@@ -131,23 +131,49 @@ fn box_rows_n(buf: &mut [f32], w: usize, n: usize, r: usize, scratch: &mut Vec<f
     }
 }
 
-/// Same as [`box_rows_n`] over columns (no transpose; walks with a stride).
+/// Same as [`box_rows_n`] over columns. Column blocks are packed contiguously so
+/// both the sliding sums and their write-back traverse memory in row order.
 fn box_cols_n(buf: &mut [f32], w: usize, h: usize, n: usize, r: usize, scratch: &mut Vec<f32>) {
-    if r == 0 || h == 0 {
+    if r == 0 || w == 0 || h == 0 || n == 0 {
         return;
     }
+    const COLS: usize = 32;
     let norm = 1.0 / (2 * r + 1) as f64;
-    for x in 0..w {
+    let mut sums = vec![0.0f64; COLS.min(w) * n];
+    for x0 in (0..w).step_by(COLS) {
+        let bw = COLS.min(w - x0);
+        let tile_len = bw * h * n;
         scratch.clear();
-        for y in 0..h {
-            scratch.extend_from_slice(&buf[(y * w + x) * n..(y * w + x + 1) * n]);
+        if scratch.capacity() < tile_len {
+            scratch.reserve_exact(tile_len);
         }
-        let at = |y: isize, c: usize| scratch[(y.clamp(0, h as isize - 1) as usize) * n + c] as f64;
-        for c in 0..n {
-            let mut acc: f64 = (-(r as isize)..=r as isize).map(|y| at(y, c)).sum();
-            for y in 0..h {
-                buf[(y * w + x) * n + c] = (acc * norm) as f32;
-                acc += at(y as isize + r as isize + 1, c) - at(y as isize - r as isize, c);
+        for y in 0..h {
+            let start = (y * w + x0) * n;
+            scratch.extend_from_slice(&buf[start..start + bw * n]);
+        }
+        for (x, sum) in sums[..bw * n].chunks_exact_mut(n).enumerate() {
+            for (c, acc) in sum.iter_mut().enumerate() {
+                let mut value = -0.0f64;
+                for y in (-(r as isize)..=r as isize).map(|y| y.clamp(0, h as isize - 1) as usize) {
+                    value += scratch[(y * bw + x) * n + c] as f64;
+                }
+                *acc = value;
+            }
+        }
+        for y in 0..h {
+            let out = (y * w + x0) * n;
+            let enter = ((y as isize + r as isize + 1).clamp(0, h as isize - 1) as usize) * bw * n;
+            let leave = ((y as isize - r as isize).clamp(0, h as isize - 1) as usize) * bw * n;
+            for (((dst, acc), next), prev) in buf[out..out + bw * n]
+                .chunks_exact_mut(n)
+                .zip(sums[..bw * n].chunks_exact_mut(n))
+                .zip(scratch[enter..enter + bw * n].chunks_exact(n))
+                .zip(scratch[leave..leave + bw * n].chunks_exact(n))
+            {
+                for c in 0..n {
+                    dst[c] = (acc[c] * norm) as f32;
+                    acc[c] += next[c] as f64 - prev[c] as f64;
+                }
             }
         }
     }
@@ -214,6 +240,74 @@ pub(crate) fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     }
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::box_cols_n;
+
+    fn frozen_cols(
+        buf: &mut [f32],
+        w: usize,
+        h: usize,
+        n: usize,
+        r: usize,
+        scratch: &mut Vec<f32>,
+    ) {
+        if r == 0 || h == 0 {
+            return;
+        }
+        let norm = 1.0 / (2 * r + 1) as f64;
+        for x in 0..w {
+            scratch.clear();
+            for y in 0..h {
+                scratch.extend_from_slice(&buf[(y * w + x) * n..(y * w + x + 1) * n]);
+            }
+            let at =
+                |y: isize, c: usize| scratch[(y.clamp(0, h as isize - 1) as usize) * n + c] as f64;
+            for c in 0..n {
+                let mut acc: f64 = (-(r as isize)..=r as isize).map(|y| at(y, c)).sum();
+                for y in 0..h {
+                    buf[(y * w + x) * n + c] = (acc * norm) as f32;
+                    acc += at(y as isize + r as isize + 1, c) - at(y as isize - r as isize, c);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_cols_matches_frozen_strided_kernel_bit_for_bit() {
+        let values = [0.0, -0.0, 1.0, -1.0, 1e30, -1e30, 1e-30, -1e-30, 0.125];
+        for w in [1, 7, 31, 32, 33, 65] {
+            for h in [1, 2, 9, 37] {
+                for n in [1, 3, 4, 8] {
+                    let source: Vec<f32> = (0..w * h * n)
+                        .map(|i| {
+                            if i % 97 == 0 {
+                                f32::NAN
+                            } else if i % 89 == 0 {
+                                f32::INFINITY
+                            } else {
+                                values[(i * 17 + w + h + n) % values.len()]
+                            }
+                        })
+                        .collect();
+                    for r in [0, 1, 2, 5, 40] {
+                        let mut want = source.clone();
+                        let mut got = source.clone();
+                        frozen_cols(&mut want, w, h, n, r, &mut Vec::new());
+                        box_cols_n(&mut got, w, h, n, r, &mut Vec::new());
+                        for (i, (&got, &want)) in got.iter().zip(&want).enumerate() {
+                            assert!(
+                                got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                                "w={w} h={h} n={n} r={r} sample={i}: {got} != {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Adds the premultiplied bilinear sample of `src` at `(x, y)` (pixel centres at .5, edges

@@ -21,15 +21,17 @@ pub enum SelectionMode {
     Add,
     Subtract,
     Intersect,
+    Xor,
 }
 
 impl SelectionMode {
-    /// Parses `replace|add|subtract|intersect` (unknown → replace).
+    /// Parses `replace|add|subtract|intersect|xor` (unknown → replace).
     pub fn parse(s: &str) -> Self {
         match s {
             "add" => SelectionMode::Add,
             "subtract" => SelectionMode::Subtract,
             "intersect" => SelectionMode::Intersect,
+            "xor" => SelectionMode::Xor,
             _ => SelectionMode::Replace,
         }
     }
@@ -145,7 +147,7 @@ pub fn combine(old: Option<&Surface>, new: &[f32], area: Rect, mode: SelectionMo
         return None;
     }
     // Replace already writes straight from the input mask to tiles; it needs no old mask.
-    if mode == SelectionMode::Replace || (old.is_none() && mode == SelectionMode::Add) {
+    if mode == SelectionMode::Replace || (old.is_none() && matches!(mode, SelectionMode::Add | SelectionMode::Xor)) {
         let s = mask_to_surface(new, area);
         return (s.tile_count() > 0).then_some(s);
     }
@@ -161,9 +163,11 @@ pub fn combine(old: Option<&Surface>, new: &[f32], area: Rect, mode: SelectionMo
         _ => {
             let prev = mask_from_surface(Some(old), area);
             match mode {
+                SelectionMode::Replace => surface_from_masks(area, new, None, |_, v| v),
                 SelectionMode::Add => surface_from_masks(area, new, Some(&prev), |p, v| p.max(q(v))),
                 SelectionMode::Subtract => surface_from_masks(area, new, Some(&prev), |p, v| (p - q(v)).max(0.0)),
-                _ => surface_from_masks(area, new, Some(&prev), |p, v| p.min(q(v))),
+                SelectionMode::Intersect => surface_from_masks(area, new, Some(&prev), |p, v| p.min(q(v))),
+                SelectionMode::Xor => surface_from_masks(area, new, Some(&prev), |p, v| (p - q(v)).abs()),
             }
         }
     };
@@ -414,19 +418,27 @@ pub fn combine_region(old: Option<&Surface>, new: Option<&Region>, mode: Selecti
     };
     let nonempty = |s: Surface| -> Option<Surface> { (!s.content_bounds().is_empty()).then_some(s) };
     match (mode, old) {
-        (SelectionMode::Replace, _) | (SelectionMode::Add, None) => from_bytes(&new.mask),
+        (SelectionMode::Replace, _) | (SelectionMode::Add | SelectionMode::Xor, None) => from_bytes(&new.mask),
         (SelectionMode::Subtract | SelectionMode::Intersect, None) => None,
         (SelectionMode::Intersect, Some(o)) => {
             let p = prev_u8(o);
             from_bytes(&p.iter().zip(&new.mask).map(|(a, b)| *a.min(b)).collect::<Vec<_>>())
         }
-        (SelectionMode::Add | SelectionMode::Subtract, Some(o)) => {
+        (SelectionMode::Add | SelectionMode::Subtract | SelectionMode::Xor, Some(o)) => {
             if b.is_empty() {
                 return nonempty(o.clone());
             }
             let p = prev_u8(o);
-            let out: Vec<f32> =
-                p.iter().zip(&new.mask).map(|(a, n)| if mode == SelectionMode::Add { *a.max(n) } else { a.saturating_sub(*n) } as f32 / 255.0).collect();
+            let out: Vec<f32> = p
+                .iter()
+                .zip(&new.mask)
+                .map(|(a, n)| match mode {
+                    SelectionMode::Add => f32::from((*a).max(*n)),
+                    SelectionMode::Subtract => f32::from(a.saturating_sub(*n)),
+                    SelectionMode::Xor => f32::from(a.abs_diff(*n)),
+                    _ => 0.0,
+                } / 255.0)
+                .collect();
             let mut s = o.clone();
             s.write_region(b, &out);
             s.prune();

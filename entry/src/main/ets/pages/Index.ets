@@ -6,7 +6,7 @@ import { preferences, uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { systemShare } from '@kit.ShareKit';
-import { Engine, DocumentInfo, LayerInfo, AdjustmentInfo, LevelsAdjustmentInfo, LevelsChannelInfo, CurvesAdjustmentInfo, CurvePointInfo, SelectionInfo, HistogramInfo, ImageMetadataInfo, emptyAdjustment, flattenLayers, visibleRectLeavesTile, LayerEffectInfo, LayerEffectsInfo, FxGradientInfo, FxGradientStop, LayerEditInfo, LayerMaskInfo, GuidesInfo, CutoutOutcome, identityLevelsChannel, identityCurve, defaultLevelsAdjustment, defaultCurvesAdjustment, normalizeCurvePoints, curveSamples } from '../engine/Engine';
+import { Engine, DocumentInfo, LayerInfo, AdjustmentInfo, GradientStopInfo, LevelsAdjustmentInfo, LevelsChannelInfo, CurvesAdjustmentInfo, CurvePointInfo, SelectionInfo, HistogramInfo, ImageMetadataInfo, emptyAdjustment, flattenLayers, visibleRectLeavesTile, LayerEffectInfo, LayerEffectsInfo, FxGradientInfo, FxGradientStop, LayerEditInfo, LayerMaskInfo, GuidesInfo, CutoutOutcome, identityLevelsChannel, identityCurve, defaultLevelsAdjustment, defaultCurvesAdjustment, normalizeCurvePoints, curveSamples } from '../engine/Engine';
 import { FilterDef, FilterParamDef, FILTER_GROUPS, FILTERS, filtersInGroup, findFilter, buildFilterArgs } from '../engine/FilterCatalog';
 import { GalleryParamDef, GalleryPresetDef, GALLERY_CATEGORIES, GALLERY_PRESETS, galleryPresetsInCategory, findGalleryPreset, buildGalleryArgs } from '../engine/GalleryCatalog';
 
@@ -119,6 +119,26 @@ interface AdjustPatch {
   lightness?: number;
   levels?: number;
   level?: number;
+  temperature?: number;
+  tint?: number;
+  shadows?: number[];
+  midtones?: number[];
+  highlights?: number[];
+  preserveLuminosity?: boolean;
+  matrix?: number[][];
+  monochrome?: boolean;
+  color?: number[];
+  density?: number;
+  weights?: number[];
+  tinted?: boolean;
+  tintColor?: number[];
+  gradientStops?: GradientStopInfo[];
+  reverse?: boolean;
+  dither?: boolean;
+  lookupName?: string;
+  lut?: string;
+  lookupSize?: number;
+  lookupTetrahedral?: boolean;
   levelsData?: LevelsAdjustmentInfo;
   curvesData?: CurvesAdjustmentInfo;
 }
@@ -408,9 +428,15 @@ struct Index {
   @State shapeFillOpacity: number = 100;
   @State shapeStrokeColor: string = '#ffffff';
   @State shapeStrokeWidth: number = 0;
+  // 传统抠图（M7，基于 GIMP SIOX 简化版，纯离线）
+  @State cutoutMode: boolean = false;
+  @State cutoutTolerance: number = 32;
+  @State cutoutFeather: number = 0;
+  @State cutoutSeedX: number = 0;
+  @State cutoutSeedY: number = 0;
   @State shapeRadius: number = 0;
   @State shapeLineWidth: number = 12;
-  @State textContent: string = 'ArtsPhoto';
+  @State textContent: string = 'ArtsCompare';
   @State textSize: number = 48;
   @State textColor: string = '#ffffff';
   @State textFontFamily: string = 'Inter';
@@ -4659,7 +4685,11 @@ struct Index {
       const displayShape = this.selectionMode === 'replace' ? kind : 'bounds';
       this.applySelection(info, displayShape, shapePath);
       this.refreshInfoOnly();
-      const modeText = this.selectionMode === 'add' ? '相加' : (this.selectionMode === 'subtract' ? '减去' : '新建');
+      const modeText = this.selectionMode === 'replace' ? '新建'
+        : (this.selectionMode === 'add' ? '相加'
+        : (this.selectionMode === 'subtract' ? '减去'
+        : (this.selectionMode === 'intersect' ? '交集'
+        : (this.selectionMode === 'xor' ? '异或' : '新建'))));
       this.status = '已创建选区（' + modeText + '）';
     } catch (err) {
       this.clearBrushPreview();
@@ -6036,13 +6066,13 @@ struct Index {
   // 数据流：loadMask 从 Engine 读取 LayerMaskInfo → @State 草稿 → MaskCard 控件 → maskCommit 单次提交 → afterEdit。
   // 约束：所有成功路径只经 maskCommit 调用一次 afterEdit；滑块拖动期间只写 maskDensity / maskFeather 草稿。
 
-  // 可挂蒙版的图层类型：像素 / 形状 / 文字（组 / 调整 / 填充 / 智能对象不出现蒙版分组，R1.5）。
+  // 可挂蒙版的图层类型：像素 / 形状 / 文字 / 调整（组 / 填充 / 智能对象不出现蒙版分组）。
   private maskSupported(): boolean {
     if (this.selectedLayerId === 0) {
       return false;
     }
     const kind = this.selectedLayerKind();
-    return kind === 'Pixel' || kind === 'Shape' || kind === 'Type';
+    return kind === 'Pixel' || kind === 'Shape' || kind === 'Type' || kind === 'Adjustment';
   }
 
   // D2 智能抠图仅支持像素图层（Rust 侧同约束，UI 先置灰避免无效调用）。
@@ -6189,7 +6219,12 @@ struct Index {
 
   // 应用蒙版：把生效值（含密度/羽化）烘焙进像素并移除蒙版，仅像素层可用（R5）。
   private async applyMask(): Promise<void> {
-    if (this.selectedLayerKind() !== 'Pixel') {
+    const kind = this.selectedLayerKind();
+    if (kind === 'Adjustment') {
+      this.status = '调整图层不可应用蒙版';
+      return;
+    }
+    if (kind !== 'Pixel') {
       this.status = '形状 / 文字图层需先栅格化（本轮不提供）';
       return;
     }
@@ -7447,18 +7482,33 @@ struct Index {
         return '{"levels":4}';
       case 'threshold':
         return '{"level":0.5}';
+      case 'whiteBalance':
+        return '{"temperature":0,"tint":0}';
+      case 'colorBalance':
+        return '{"shadows":[0,0,0],"midtones":[0,0,0],"highlights":[0,0,0],"preserveLuminosity":true}';
+      case 'channelMixer':
+        return '{"matrix":[[100,0,0,0],[0,100,0,0],[0,0,100,0]],"monochrome":false}';
+      case 'photoFilter':
+        return '{"color":[1.0,0.83,0.28],"density":25,"preserveLuminosity":true}';
+      case 'blackWhite':
+        return '{"weights":[40,60,40,60,20,80],"tinted":false,"tintColor":[0.882,0.827,0.702]}';
+      case 'gradientMap':
+        return '{"stops":[{"location":0,"color":[0,0,0]},{"location":1,"color":[1,1,1]}],"reverse":false,"dither":false}';
+      case 'colorLookup':
+        return '{"lut":"warm","lookupTetrahedral":false,"dither":false}';
       default:
         return '{}';
     }
   }
 
-  private async addAdjustment(kind: string): Promise<void> {
+  private async addAdjustment(kind: string, params?: string): Promise<void> {
     if (this.docId === 0) {
       promptAction.showToast({ message: '请先打开一张图片' });
       return;
     }
     try {
-      Engine.addAdjustment(this.docId, kind, this.defaultParams(kind));
+      const hadSelection = this.selectionActive;
+      Engine.addAdjustment(this.docId, kind, params === undefined ? this.defaultParams(kind) : params);
       await this.afterEdit();
       let newest = 0;
       for (const layer of this.layers) {
@@ -7472,7 +7522,7 @@ struct Index {
           break;
         }
       }
-      this.status = '已添加调整图层';
+      this.status = hadSelection ? '已添加调整图层（选区已生成蒙版）' : '已添加调整图层';
     } catch (err) {
       this.status = this.messageOf(err as Object);
     }
@@ -7495,6 +7545,26 @@ struct Index {
       level: patch.level !== undefined ? patch.level : a.level,
       levelsData: patch.levelsData !== undefined ? patch.levelsData : a.levelsData,
       curvesData: patch.curvesData !== undefined ? patch.curvesData : a.curvesData,
+      temperature: patch.temperature !== undefined ? patch.temperature : a.temperature,
+      tint: patch.tint !== undefined ? patch.tint : a.tint,
+      shadows: patch.shadows !== undefined ? patch.shadows : a.shadows,
+      midtones: patch.midtones !== undefined ? patch.midtones : a.midtones,
+      highlights: patch.highlights !== undefined ? patch.highlights : a.highlights,
+      preserveLuminosity: patch.preserveLuminosity !== undefined ? patch.preserveLuminosity : a.preserveLuminosity,
+      matrix: patch.matrix !== undefined ? patch.matrix : a.matrix,
+      monochrome: patch.monochrome !== undefined ? patch.monochrome : a.monochrome,
+      color: patch.color !== undefined ? patch.color : a.color,
+      density: patch.density !== undefined ? patch.density : a.density,
+      weights: patch.weights !== undefined ? patch.weights : a.weights,
+      tinted: patch.tinted !== undefined ? patch.tinted : a.tinted,
+      tintColor: patch.tintColor !== undefined ? patch.tintColor : a.tintColor,
+      gradientStops: patch.gradientStops !== undefined ? patch.gradientStops : a.gradientStops,
+      reverse: patch.reverse !== undefined ? patch.reverse : a.reverse,
+      dither: patch.dither !== undefined ? patch.dither : a.dither,
+      lookupName: patch.lookupName !== undefined ? patch.lookupName : a.lookupName,
+      lut: patch.lut !== undefined ? patch.lut : a.lut,
+      lookupSize: patch.lookupSize !== undefined ? patch.lookupSize : a.lookupSize,
+      lookupTetrahedral: patch.lookupTetrahedral !== undefined ? patch.lookupTetrahedral : a.lookupTetrahedral,
       colorize: a.colorize
     };
   }
@@ -7965,6 +8035,299 @@ struct Index {
     this.commitAdjustment(JSON.stringify({ level: this.adjust.level }));
   }
 
+  private commitWhiteBalance(): void {
+    this.commitAdjustment(JSON.stringify({ temperature: this.adjust.temperature ?? 0, tint: this.adjust.tint ?? 0 }));
+  }
+
+  private commitColorBalance(): void {
+    this.commitAdjustment(JSON.stringify({ shadows: this.axisOf('shadows'), midtones: this.axisOf('midtones'), highlights: this.axisOf('highlights'), preserveLuminosity: true }));
+  }
+
+  private commitChannelMixer(): void {
+    this.commitAdjustment(JSON.stringify({ matrix: this.adjust.matrix ?? [[100, 0, 0, 0], [0, 100, 0, 0], [0, 0, 100, 0]], monochrome: false }));
+  }
+
+  private commitPhotoFilter(): void {
+    this.commitAdjustment(JSON.stringify({ color: this.adjust.color ?? [1.0, 0.83, 0.28], density: this.adjust.density ?? 25, preserveLuminosity: true }));
+  }
+
+  private commitBlackWhite(): void {
+    this.commitAdjustment(JSON.stringify({
+      weights: this.adjust.weights ?? [40, 60, 40, 60, 20, 80],
+      tinted: this.adjust.tinted ?? false,
+      tintColor: this.adjust.tintColor ?? [0.882, 0.827, 0.702]
+    }));
+  }
+
+  private commitGradientMap(): void {
+    this.commitAdjustment(JSON.stringify({
+      stops: this.adjust.gradientStops ?? [{ location: 0, color: [0, 0, 0] }, { location: 1, color: [1, 1, 1] }],
+      reverse: this.adjust.reverse ?? false,
+      dither: this.adjust.dither ?? false
+    }));
+  }
+
+  private commitColorLookup(): void {
+    this.commitAdjustment(JSON.stringify({
+      lut: this.adjust.lut ?? 'warm',
+      lookupTetrahedral: this.adjust.lookupTetrahedral ?? false,
+      dither: this.adjust.dither ?? false
+    }));
+  }
+
+  private blackWhiteWeight(index: number): number {
+    return (this.adjust.weights ?? [40, 60, 40, 60, 20, 80])[index];
+  }
+
+  private blackWhiteWeightsWith(index: number, value: number): number[] {
+    const next: number[] = (this.adjust.weights ?? [40, 60, 40, 60, 20, 80]).slice();
+    next[index] = value;
+    return next;
+  }
+
+  private tintColorCell(index: number): number {
+    return (this.adjust.tintColor ?? [0.882, 0.827, 0.702])[index];
+  }
+
+  private tintColorWith(index: number, value: number): number[] {
+    const next: number[] = (this.adjust.tintColor ?? [0.882, 0.827, 0.702]).slice();
+    next[index] = value;
+    return next;
+  }
+
+  private gradientStops(): GradientStopInfo[] {
+    return this.adjust.gradientStops ?? [{ location: 0, color: [0, 0, 0] }, { location: 1, color: [1, 1, 1] }];
+  }
+
+  private async applyGradientPreset(id: string): Promise<void> {
+    let stops: GradientStopInfo[] = [{ location: 0, color: [0, 0, 0] }, { location: 1, color: [1, 1, 1] }];
+    if (id === 'sepia') {
+      stops = [{ location: 0, color: [0.08, 0.04, 0.01] }, { location: 0.55, color: [0.72, 0.48, 0.22] }, { location: 1, color: [1.0, 0.94, 0.78] }];
+    } else if (id === 'cool') {
+      stops = [{ location: 0, color: [0.02, 0.05, 0.16] }, { location: 0.55, color: [0.18, 0.55, 0.78] }, { location: 1, color: [0.9, 0.98, 1.0] }];
+    } else if (id === 'warm') {
+      stops = [{ location: 0, color: [0.12, 0.03, 0.02] }, { location: 0.55, color: [0.9, 0.38, 0.12] }, { location: 1, color: [1.0, 0.94, 0.7] }];
+    } else if (id === 'infrared') {
+      stops = [{ location: 0, color: [0.08, 0.0, 0.12] }, { location: 0.5, color: [0.55, 0.08, 0.42] }, { location: 1, color: [1.0, 0.86, 0.62] }];
+    }
+    const params = JSON.stringify({ stops: stops, reverse: this.adjust.reverse ?? false, dither: this.adjust.dither ?? false });
+    if (this.adjust.type === 'gradientMap') {
+      this.adjust = this.adjustWith({ gradientStops: stops });
+      this.commitGradientMap();
+    } else {
+      await this.addAdjustment('gradientMap', params);
+    }
+  }
+
+  private async applyLookup(id: string): Promise<void> {
+    const params = JSON.stringify({ lut: id, lookupTetrahedral: this.adjust.lookupTetrahedral ?? false, dither: this.adjust.dither ?? false });
+    if (this.adjust.type === 'colorLookup') {
+      this.adjust = this.adjustWith({ lut: id });
+      this.commitColorLookup();
+    } else {
+      await this.addAdjustment('colorLookup', params);
+    }
+  }
+
+  private axisOf(key: string): number[] {
+    if (key === 'shadows') {
+      return this.adjust.shadows ?? [0, 0, 0];
+    }
+    if (key === 'midtones') {
+      return this.adjust.midtones ?? [0, 0, 0];
+    }
+    return this.adjust.highlights ?? [0, 0, 0];
+  }
+
+  private colorBalanceWith(key: string, index: number, value: number): number[] {
+    const old: number[] = this.axisOf(key);
+    const next: number[] = [old[0], old[1], old[2]];
+    next[index] = value;
+    return next;
+  }
+
+  private matrixCell(r: number, c: number): number {
+    const m: number[][] = this.adjust.matrix ?? [[100, 0, 0, 0], [0, 100, 0, 0], [0, 0, 100, 0]];
+    return m[r][c];
+  }
+
+  private matrixWith(r: number, c: number, value: number): number[][] {
+    const m: number[][] = this.adjust.matrix ?? [[100, 0, 0, 0], [0, 100, 0, 0], [0, 0, 100, 0]];
+    const r0: number[] = [m[0][0], m[0][1], m[0][2], m[0][3]];
+    const r1: number[] = [m[1][0], m[1][1], m[1][2], m[1][3]];
+    const r2: number[] = [m[2][0], m[2][1], m[2][2], m[2][3]];
+    if (r === 0) {
+      r0[c] = value;
+    } else if (r === 1) {
+      r1[c] = value;
+    } else {
+      r2[c] = value;
+    }
+    return [r0, r1, r2];
+  }
+
+  private photoColorCell(index: number): number {
+    const c: number[] = this.adjust.color ?? [1.0, 0.83, 0.28];
+    return c[index];
+  }
+
+  private photoColorWith(index: number, value: number): number[] {
+    const old: number[] = this.adjust.color ?? [1.0, 0.83, 0.28];
+    const next: number[] = [old[0], old[1], old[2]];
+    next[index] = value;
+    return next;
+  }
+
+  // 自动色阶（借鉴 Pinta/Photopea 的 Auto Enhance）：按 0.1% 截断的直方图分位数逐通道
+  // 计算 inBlack/inWhite，生成一个非破坏性 Levels 调整层；灰度系数不动。
+  private async autoLevels(): Promise<void> {
+    if (this.docId === 0) {
+      promptAction.showToast({ message: '请先打开一张图片' });
+      return;
+    }
+    try {
+      const h = await Engine.histogram(this.docId);
+      const rgb: number[][] = h.rgb;
+      if (rgb.length < 3 || rgb[0].length === 0) {
+        this.status = '直方图数据不足，无法自动色阶';
+        return;
+      }
+      const clip = Math.max(1, Math.round(h.samples * 0.001));
+      const data = defaultLevelsAdjustment();
+      for (let ch = 0; ch < 3; ch++) {
+        const bins: number[] = rgb[ch];
+        const span = bins.length;
+        let lo = 0;
+        let hi = span - 1;
+        let acc = 0;
+        for (let i = 0; i < span; i++) {
+          acc += bins[i];
+          if (acc >= clip) {
+            lo = i;
+            break;
+          }
+        }
+        acc = 0;
+        for (let i = span - 1; i >= 0; i--) {
+          acc += bins[i];
+          if (acc >= clip) {
+            hi = i;
+            break;
+          }
+        }
+        if (hi > lo) {
+          const c = data.perChannel[ch];
+          c.inBlack = lo / span;
+          c.inWhite = (hi + 1) / span;
+        }
+      }
+      await this.addAdjustment('levels', JSON.stringify(data));
+    } catch (err) {
+      this.status = this.messageOf(err as Object);
+    }
+  }
+
+  @Builder
+  ColorBalanceSlider(label: string, axis: string, index: number) {
+    Row({ space: 8 }) {
+      Text(label).fontSize(11).fontColor('#b9a9e0').width(52)
+      Slider({ value: this.axisOf(axis)[index], min: -100, max: 100, step: 1 })
+        .layoutWeight(1)
+        .onChange((value: number, mode: SliderChangeMode) => {
+          if (axis === 'shadows') {
+            this.adjust = this.adjustWith({ shadows: this.colorBalanceWith('shadows', index, value) });
+          } else if (axis === 'midtones') {
+            this.adjust = this.adjustWith({ midtones: this.colorBalanceWith('midtones', index, value) });
+          } else {
+            this.adjust = this.adjustWith({ highlights: this.colorBalanceWith('highlights', index, value) });
+          }
+          if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+            this.commitColorBalance();
+          }
+        })
+      Text(Math.round(this.axisOf(axis)[index]).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+    }.width('100%')
+  }
+
+  @Builder
+  ChannelMixerSlider(label: string, input: number, output: number) {
+    Row({ space: 8 }) {
+      Text(label).fontSize(11).fontColor('#b9a9e0').width(52)
+      Slider({ value: this.matrixCell(output, input), min: -100, max: 100, step: 1 })
+        .layoutWeight(1)
+        .onChange((value: number, mode: SliderChangeMode) => {
+          this.adjust = this.adjustWith({ matrix: this.matrixWith(output, input, value) });
+          if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+            this.commitChannelMixer();
+          }
+        })
+      Text(Math.round(this.matrixCell(output, input)).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+    }.width('100%')
+  }
+
+  @Builder
+  PhotoFilterColorSlider(label: string, index: number) {
+    Row({ space: 8 }) {
+      Text(label).fontSize(11).fontColor('#b9a9e0').width(52)
+      Slider({ value: this.photoColorCell(index), min: 0, max: 1, step: 0.01 })
+        .layoutWeight(1)
+        .onChange((value: number, mode: SliderChangeMode) => {
+          this.adjust = this.adjustWith({ color: this.photoColorWith(index, value) });
+          if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+            this.commitPhotoFilter();
+          }
+        })
+      Text(this.photoColorCell(index).toFixed(2)).fontSize(11).fontColor('#b9a9e0').width(34)
+    }.width('100%')
+  }
+
+  @Builder
+  BlackWhiteSlider(label: string, index: number) {
+    Row({ space: 8 }) {
+      Text(label).fontSize(11).fontColor('#b9a9e0').width(52)
+      Slider({ value: this.blackWhiteWeight(index), min: -200, max: 300, step: 1 })
+        .layoutWeight(1)
+        .onChange((value: number, mode: SliderChangeMode) => {
+          this.adjust = this.adjustWith({ weights: this.blackWhiteWeightsWith(index, value) });
+          if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+            this.commitBlackWhite();
+          }
+        })
+      Text(Math.round(this.blackWhiteWeight(index)).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+    }.width('100%')
+  }
+
+  @Builder
+  TintColorSlider(label: string, index: number) {
+    Row({ space: 8 }) {
+      Text(label).fontSize(11).fontColor('#b9a9e0').width(52)
+      Slider({ value: this.tintColorCell(index), min: 0, max: 1, step: 0.01 })
+        .layoutWeight(1)
+        .onChange((value: number, mode: SliderChangeMode) => {
+          this.adjust = this.adjustWith({ tintColor: this.tintColorWith(index, value) });
+          if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+            this.commitBlackWhite();
+          }
+        })
+      Text(this.tintColorCell(index).toFixed(2)).fontSize(11).fontColor('#b9a9e0').width(34)
+    }.width('100%')
+  }
+
+  @Builder
+  LookupButton(id: string, label: string) {
+    Button(label)
+      .fontSize(11)
+      .height(30)
+      .fontColor('#ffe9c4')
+      .backgroundColor('#50401e')
+      .borderRadius(8)
+      .margin({ right: 6, bottom: 6 })
+      .padding({ left: 10, right: 10 })
+      .onClick(() => {
+        this.applyLookup(id);
+      })
+  }
+
   private commitAdjustment(params: string): void {
     this.cancelToneEdit('levels');
     this.cancelToneEdit('curves');
@@ -8248,7 +8611,7 @@ struct Index {
   TopBar() {
     Row() {
       Column({ space: 2 }) {
-        Text('ArtsPhoto')
+        Text('ArtsCompare')
           .fontSize(17)
           .fontWeight(FontWeight.Bold)
           .fontColor(COLOR_TEXT)
@@ -8518,6 +8881,16 @@ struct Index {
       }
       // C-COMPARE-UI@1 §3：对比态画布手势全部忽略，防止编辑动作破坏「按住看原图」语义。
       if (this.compareActive) {
+        return;
+      }
+      // 传统抠图种子点选择（M7）：处于抠图模式时，单点落下即设置种子点，不执行其他手势。
+      if (this.cutoutMode && event.type === TouchType.Down) {
+        const seedTouch = event.touches.length > 0 ? event.touches[0] : undefined;
+        if (seedTouch !== undefined && event.touches.length === 1) {
+          const docX = (seedTouch.x - this.displayLeft()) / this.displayScale();
+          const docY = (seedTouch.y - this.displayTop()) / this.displayScale();
+          this.setCutoutSeed(docX, docY);
+        }
         return;
       }
       // 交互式裁剪手柄（C-CROPMODE-UI@1 §3.1）：最先于所有工具分支消费触摸。
@@ -10376,6 +10749,100 @@ struct Index {
       }
       .constraintSize({ maxHeight: this.isWide ? 300 : 190 })
       .scrollBar(BarState.Auto)
+      // 传统抠图控制面板（M7，基于 GIMP SIOX 简化版，纯离线）
+      if (this.docId !== 0 && this.selectedLayerId !== 0) {
+        Row({ space: 6 }) {
+          Button(this.cutoutMode ? '取消抠图' : '智能抠图')
+            .fontSize(11)
+            .height(28)
+            .backgroundColor(this.cutoutMode ? '#4a1d2e' : '#22303f')
+            .fontColor(this.cutoutMode ? '#ff9aa2' : '#9fc4ff')
+            .borderRadius(6)
+            .layoutWeight(1)
+            .enabled(!this.busy)
+            .onClick(() => {
+              if (this.cutoutMode) {
+                this.cancelCutout();
+              } else {
+                this.cutoutMode = true;
+                this.status = '请在画布上点击前景区域';
+              }
+            })
+        }
+        // 抠图参数面板（cutoutMode 为 true 时显示）
+        if (this.cutoutMode) {
+          Column({ space: 6 }) {
+            Row({ space: 8 }) {
+              Text('容差')
+                .fontSize(10)
+                .fontColor('#6f8aa6')
+                .width(40)
+              Text(this.cutoutTolerance.toString())
+                .fontSize(10)
+                .fontColor('#dcecff')
+                .width(30)
+              Slider({
+                value: this.cutoutTolerance,
+                min: 0,
+                max: 100,
+                step: 1
+              })
+              .layoutWeight(1)
+              .onChange((val: number) => {
+                this.cutoutTolerance = val;
+              })
+            }
+            Row({ space: 8 }) {
+              Text('羽化')
+                .fontSize(10)
+                .fontColor('#6f8aa6')
+                .width(40)
+              Text(this.cutoutFeather.toString())
+                .fontSize(10)
+                .fontColor('#dcecff')
+                .width(30)
+              Slider({
+                value: this.cutoutFeather,
+                min: 0,
+                max: 50,
+                step: 1
+              })
+              .layoutWeight(1)
+              .onChange((val: number) => {
+                this.cutoutFeather = val;
+              })
+            }
+            Row({ space: 6 }) {
+              Button('应用抠图')
+                .fontSize(11)
+                .height(28)
+                .backgroundColor('#22303f')
+                .fontColor('#48c78e')
+                .borderRadius(6)
+                .layoutWeight(1)
+                .enabled(!this.busy)
+                .onClick(() => {
+                  this.cutoutApply();
+                })
+              Button('取消')
+                .fontSize(11)
+                .height(28)
+                .backgroundColor('#22303f')
+                .fontColor('#9fc4ff')
+                .borderRadius(6)
+                .layoutWeight(1)
+                .enabled(!this.busy)
+                .onClick(() => {
+                  this.cancelCutout();
+                })
+            }
+          }
+          .padding({ top: 6 })
+          .backgroundColor('#141923')
+          .borderRadius(6)
+          .border({ width: 1, color: '#2a3d55' })
+        }
+      }
 
       // 图层组操作（G2 §2 / §3 / §4）：位于图层列表下方，与「上移 / 下移 / 复制 / 合并 / 删除」
       // 同属图层按钮区域；始终渲染，仅按「是否有文档 + 是否选中层 + 是否有图层 + 选中层是否组」切换可用态。
@@ -10681,7 +11148,7 @@ struct Index {
         // 只要处于选中层分支就渲染；Adjustment / Fill 由分组内部置为禁用并给文案（§3.4）。
         this.TransformGroup()
 
-        // 蒙版子分组：仅像素/形状/文字图层出现，固定位于「图层二次编辑」分组之后、「FX 图层样式」分组之前（C-MASK-UI@1 §A / R8.4）。
+        // 蒙版子分组：像素/形状/文字/调整图层出现，固定位于「图层二次编辑」分组之后、「FX 图层样式」分组之前。
         if (this.maskSupported()) {
           this.MaskCard()
         }
@@ -10778,25 +11245,26 @@ struct Index {
 
       if (this.maskOpen) {
         Column({ space: 6 }) {
-          // D2 智能抠图（1.2.0，传统算法纯离线）：一键 Select Subject + 边缘细化 → 蒙版。
-          // 仅像素图层可用；结果写入非破坏性蒙版，可撤销，无网络权限。
-          Row({ space: 8 }) {
-            Text('智能抠图')
-              .fontSize(10)
-              .fontColor('#b7c9dd')
-              .width(52)
-            Button('抠出主体')
-              .fontSize(10)
-              .height(28)
-              .layoutWeight(1)
-              .backgroundColor('#234a5e')
-              .fontColor('#d8f2ff')
-              .enabled(this.docId !== 0 && this.selectedLayerId !== 0 && this.maskRasterSupported() && !this.busy)
-              .onClick(() => {
-                this.smartCutout();
-              })
+          // D2 智能抠图仅像素图层可用；调整层只显示通用蒙版操作。
+          if (this.maskRasterSupported()) {
+            Row({ space: 8 }) {
+              Text('智能抠图')
+                .fontSize(10)
+                .fontColor('#b7c9dd')
+                .width(52)
+              Button('抠出主体')
+                .fontSize(10)
+                .height(28)
+                .layoutWeight(1)
+                .backgroundColor('#234a5e')
+                .fontColor('#d8f2ff')
+                .enabled(this.docId !== 0 && this.selectedLayerId !== 0 && !this.busy)
+                .onClick(() => {
+                  this.smartCutout();
+                })
+            }
+            .width('100%')
           }
-          .width('100%')
 
           // D3：选区行按契约置于状态/添加行之前（恒显示，C-MASK-UI@1 §E/§G）。
           this.MaskSelectionRow()
@@ -10917,28 +11385,30 @@ struct Index {
             }
             .width('100%')
 
-            // 应用行：仅像素图层可点；形状/文字禁用并显示 §F 文案。
-            Row({ space: 6 }) {
-              Button('应用蒙版')
-                .fontSize(10)
-                .height(28)
-                .padding({ left: 10, right: 10 })
-                .backgroundColor(COLOR_MASK_GROUP)
-                .fontColor(this.selectedLayerKind() === 'Pixel' ? '#e2e8f0' : '#55606d')
-                .borderRadius(6)
-                .enabled(this.selectedLayerKind() === 'Pixel')
-                .onClick(() => {
-                  this.applyMask();
-                })
-              if (this.selectedLayerKind() !== 'Pixel') {
-                Text('形状 / 文字图层需先栅格化（本轮不提供）')
-                  .fontSize(9)
-                  .fontColor(COLOR_MASK_MUTED)
-                  .layoutWeight(1)
-                  .maxLines(2)
+            // 应用行：调整层不可烘焙；形状/文字禁用并显示栅格化提示。
+            if (this.selectedLayerKind() !== 'Adjustment') {
+              Row({ space: 6 }) {
+                Button('应用蒙版')
+                  .fontSize(10)
+                  .height(28)
+                  .padding({ left: 10, right: 10 })
+                  .backgroundColor(COLOR_MASK_GROUP)
+                  .fontColor(this.selectedLayerKind() === 'Pixel' ? '#e2e8f0' : '#55606d')
+                  .borderRadius(6)
+                  .enabled(this.selectedLayerKind() === 'Pixel')
+                  .onClick(() => {
+                    this.applyMask();
+                  })
+                if (this.selectedLayerKind() !== 'Pixel') {
+                  Text('形状 / 文字图层需先栅格化（本轮不提供）')
+                    .fontSize(9)
+                    .fontColor(COLOR_MASK_MUTED)
+                    .layoutWeight(1)
+                    .maxLines(2)
+                }
               }
+              .width('100%')
             }
-            .width('100%')
           }
 
         }
@@ -12066,6 +12536,8 @@ struct Index {
         this.SelectModeChip('新建', 'replace')
         this.SelectModeChip('相加', 'add')
         this.SelectModeChip('减去', 'subtract')
+        this.SelectModeChip('交集', 'intersect')
+        this.SelectModeChip('异或', 'xor')
       }
       .width('100%')
       .margin({ top: 6 })
@@ -12823,7 +13295,155 @@ struct Index {
             })
           Text(this.adjust.level.toFixed(2)).fontSize(11).fontColor('#b9a9e0').width(34)
         }.width('100%')
-      } else if (this.adjust.type === 'blackWhite' || this.adjust.type === 'invert') {
+      } else if (this.adjust.type === 'whiteBalance') {
+        Row({ space: 8 }) {
+          Text('色温').fontSize(11).fontColor('#b9a9e0').width(52)
+          Slider({ value: this.adjust.temperature ?? 0, min: -100, max: 100, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, mode: SliderChangeMode) => {
+              this.adjust = this.adjustWith({ temperature: value });
+              if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+                this.commitWhiteBalance();
+              }
+            })
+          Text(Math.round(this.adjust.temperature ?? 0).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+        }.width('100%')
+        Row({ space: 8 }) {
+          Text('色调').fontSize(11).fontColor('#b9a9e0').width(52)
+          Slider({ value: this.adjust.tint ?? 0, min: -100, max: 100, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, mode: SliderChangeMode) => {
+              this.adjust = this.adjustWith({ tint: value });
+              if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+                this.commitWhiteBalance();
+              }
+            })
+          Text(Math.round(this.adjust.tint ?? 0).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+        }.width('100%')
+      } else if (this.adjust.type === 'colorBalance') {
+        Text('各区间三轴 −100…100，保留明度').fontSize(10).fontColor('#8d7bb5').margin({ bottom: 4 })
+        this.ColorBalanceSlider('暗青红', 'shadows', 0)
+        this.ColorBalanceSlider('暗洋绿', 'shadows', 1)
+        this.ColorBalanceSlider('暗黄蓝', 'shadows', 2)
+        this.ColorBalanceSlider('中青红', 'midtones', 0)
+        this.ColorBalanceSlider('中洋绿', 'midtones', 1)
+        this.ColorBalanceSlider('中黄蓝', 'midtones', 2)
+        this.ColorBalanceSlider('亮青红', 'highlights', 0)
+        this.ColorBalanceSlider('亮洋绿', 'highlights', 1)
+        this.ColorBalanceSlider('亮黄蓝', 'highlights', 2)
+      } else if (this.adjust.type === 'channelMixer') {
+        Text('行为输出通道，列为输入贡献，−100…100').fontSize(10).fontColor('#8d7bb5').margin({ bottom: 4 })
+        this.ChannelMixerSlider('R→R', 0, 0)
+        this.ChannelMixerSlider('G→R', 1, 0)
+        this.ChannelMixerSlider('B→R', 2, 0)
+        this.ChannelMixerSlider('R→G', 0, 1)
+        this.ChannelMixerSlider('G→G', 1, 1)
+        this.ChannelMixerSlider('B→G', 2, 1)
+        this.ChannelMixerSlider('R→B', 0, 2)
+        this.ChannelMixerSlider('G→B', 1, 2)
+        this.ChannelMixerSlider('B→B', 2, 2)
+      } else if (this.adjust.type === 'photoFilter') {
+        this.PhotoFilterColorSlider('色R', 0)
+        this.PhotoFilterColorSlider('色G', 1)
+        this.PhotoFilterColorSlider('色B', 2)
+        Row({ space: 8 }) {
+          Text('密度').fontSize(11).fontColor('#b9a9e0').width(52)
+          Slider({ value: this.adjust.density ?? 25, min: 0, max: 100, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, mode: SliderChangeMode) => {
+              this.adjust = this.adjustWith({ density: value });
+              if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+                this.commitPhotoFilter();
+              }
+            })
+          Text(Math.round(this.adjust.density ?? 25).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+        }.width('100%')
+      } else if (this.adjust.type === 'blackWhite') {
+        Text('六色相权重 −200…300；染色为灰度重新着色').fontSize(10).fontColor('#8d7bb5').margin({ bottom: 4 })
+        this.BlackWhiteSlider('红色', 0)
+        this.BlackWhiteSlider('黄色', 1)
+        this.BlackWhiteSlider('绿色', 2)
+        this.BlackWhiteSlider('青色', 3)
+        this.BlackWhiteSlider('蓝色', 4)
+        this.BlackWhiteSlider('洋红', 5)
+        Row({ space: 8 }) {
+          Button(this.adjust.tinted ? '染色：开' : '染色：关')
+            .fontSize(11)
+            .height(30)
+            .fontColor('#ffe9c4')
+            .backgroundColor(this.adjust.tinted ? '#6b4da0' : '#3a3348')
+            .borderRadius(8)
+            .onClick(() => {
+              this.adjust = this.adjustWith({ tinted: !(this.adjust.tinted ?? false) });
+              this.commitBlackWhite();
+            })
+          Button('恢复默认')
+            .fontSize(11)
+            .height(30)
+            .fontColor('#ffe9c4')
+            .backgroundColor('#3a3348')
+            .borderRadius(8)
+            .onClick(() => {
+              this.adjust = this.adjustWith({ weights: [40, 60, 40, 60, 20, 80], tinted: false, tintColor: [0.882, 0.827, 0.702] });
+              this.commitBlackWhite();
+            })
+        }.margin({ top: 4, bottom: 4 })
+        if (this.adjust.tinted ?? false) {
+          this.TintColorSlider('染色R', 0)
+          this.TintColorSlider('染色G', 1)
+          this.TintColorSlider('染色B', 2)
+        }
+      } else if (this.adjust.type === 'gradientMap') {
+        Text('按亮度映射为渐变色；预设会替换当前色标').fontSize(10).fontColor('#8d7bb5').margin({ bottom: 4 })
+        Flex({ wrap: FlexWrap.Wrap }) {
+          Button('黑白').fontSize(11).height(30).borderRadius(8).margin({ right: 6, bottom: 6 }).onClick(() => { this.applyGradientPreset('mono'); })
+          Button('棕褐').fontSize(11).height(30).borderRadius(8).margin({ right: 6, bottom: 6 }).onClick(() => { this.applyGradientPreset('sepia'); })
+          Button('冷调').fontSize(11).height(30).borderRadius(8).margin({ right: 6, bottom: 6 }).onClick(() => { this.applyGradientPreset('cool'); })
+          Button('暖调').fontSize(11).height(30).borderRadius(8).margin({ right: 6, bottom: 6 }).onClick(() => { this.applyGradientPreset('warm'); })
+          Button('红外').fontSize(11).height(30).borderRadius(8).margin({ right: 6, bottom: 6 }).onClick(() => { this.applyGradientPreset('infrared'); })
+        }
+        Row({ space: 8 }) {
+          Button(this.adjust.reverse ? '反向：开' : '反向：关')
+            .fontSize(11).height(30).borderRadius(8)
+            .onClick(() => {
+              this.adjust = this.adjustWith({ reverse: !(this.adjust.reverse ?? false) });
+              this.commitGradientMap();
+            })
+          Button(this.adjust.dither ? '抖动：开' : '抖动：关')
+            .fontSize(11).height(30).borderRadius(8)
+            .onClick(() => {
+              this.adjust = this.adjustWith({ dither: !(this.adjust.dither ?? false) });
+              this.commitGradientMap();
+            })
+        }
+        Text('色标 ' + this.gradientStops().length + ' 个').fontSize(10).fontColor('#8d7bb5').margin({ top: 4 })
+      } else if (this.adjust.type === 'colorLookup') {
+        Text((this.adjust.lookupName ?? 'Color Lookup') + ' · ' + (this.adjust.lookupSize ?? 0) + '³').fontSize(11).fontColor('#b9a9e0').margin({ bottom: 4 })
+        Flex({ wrap: FlexWrap.Wrap }) {
+          this.LookupButton('warm', '暖色')
+          this.LookupButton('cool', '冷色')
+          this.LookupButton('tealOrange', '青橙')
+          this.LookupButton('bleachBypass', '漂白')
+          this.LookupButton('fadedFilm', '褪色胶片')
+          this.LookupButton('dayForNight', '昼转夜')
+          this.LookupButton('monoContrast', '高反差黑白')
+          this.LookupButton('crossProcess', '交叉冲印')
+        }
+        Row({ space: 8 }) {
+          Button(this.adjust.lookupTetrahedral ? '插值：四面体' : '插值：三线性')
+            .fontSize(11).height(30).borderRadius(8)
+            .onClick(() => {
+              this.adjust = this.adjustWith({ lookupTetrahedral: !(this.adjust.lookupTetrahedral ?? false) });
+              this.commitColorLookup();
+            })
+          Button(this.adjust.dither ? '抖动：开' : '抖动：关')
+            .fontSize(11).height(30).borderRadius(8)
+            .onClick(() => {
+              this.adjust = this.adjustWith({ dither: !(this.adjust.dither ?? false) });
+              this.commitColorLookup();
+            })
+        }
+      } else if (this.adjust.type === 'invert') {
         Text('该调整已应用，无需额外参数')
           .fontSize(11)
           .fontColor('#8d7bb5')
@@ -12838,11 +13458,28 @@ struct Index {
       Flex({ wrap: FlexWrap.Wrap }) {
         this.AdjustButton('亮度/对比', 'brightnessContrast')
         this.AdjustButton('色阶', 'levels')
+        Button('自动色阶')
+          .fontSize(11)
+          .height(30)
+          .fontColor('#ffe9c4')
+          .backgroundColor('#50401e')
+          .borderRadius(8)
+          .margin({ right: 6, bottom: 6 })
+          .padding({ left: 10, right: 10 })
+          .onClick(() => {
+            this.autoLevels();
+          })
         this.AdjustButton('曲线', 'curves')
         this.AdjustButton('曝光', 'exposure')
         this.AdjustButton('自然饱和', 'vibrance')
         this.AdjustButton('色相/饱和', 'hueSaturation')
+        this.AdjustButton('白平衡', 'whiteBalance')
+        this.AdjustButton('色彩平衡', 'colorBalance')
+        this.AdjustButton('通道混合器', 'channelMixer')
+        this.AdjustButton('照片滤镜', 'photoFilter')
         this.AdjustButton('黑白', 'blackWhite')
+        this.AdjustButton('渐变映射', 'gradientMap')
+        this.AdjustButton('颜色查找', 'colorLookup')
         this.AdjustButton('反相', 'invert')
         this.AdjustButton('色调分离', 'posterize')
         this.AdjustButton('阈值', 'threshold')
@@ -13553,8 +14190,10 @@ struct Index {
             this.InfoRow('分辨率', Math.round(this.metaData.resolution).toString() + ' ppi')
             this.InfoRow('图层', this.metaData.layers.toString() + ' 个')
             this.InfoRow('选区', this.metaData.selection ? '有' : '无')
-            this.InfoRow('ICC / XMP', (this.metaData.iccBytes > 0 ? 'ICC ' + this.metaData.iccBytes + ' B' : 'ICC 无') +
-              ' · ' + (this.metaData.xmp ? 'XMP 有' : 'XMP 无'))
+            this.InfoRow('ICC / XMP', (this.metaData.iccBytes > 0
+              ? ((this.metaData.iccName.length > 0 ? this.metaData.iccName : 'ICC ' + this.metaData.iccBytes + ' B') +
+                (this.metaData.iccManaged ? ' · sRGB 预览' : ' · 原样预览'))
+              : 'ICC 无') + ' · ' + (this.metaData.xmp ? 'XMP 有' : 'XMP 无'))
             this.InfoRow('文件', this.metaFormatLabel() + ' · ' + this.metaBytesLabel())
           }
           .width('100%')
@@ -13610,7 +14249,7 @@ struct Index {
         }
         this.ExportCard()
         Row() {
-          Text('关于 ArtsPhoto · v' + this.appVersion + ' · 隐私政策与用户协议')
+          Text('关于 ArtsCompare · v' + this.appVersion + ' · 隐私政策与用户协议')
             .fontSize(11)
             .fontColor('#6f8aa6')
         }
@@ -13750,4 +14389,45 @@ struct Index {
     .height('100%')
     .backgroundColor(COLOR_ROOT)
   }
+  // 传统抠图处理（M7）
+  private async cutoutApply(): Promise<void> {
+    if (this.docId === 0 || this.selectedLayerId === 0) return;
+    this.busy = true;
+    this.status = '抠图处理中…';
+    try {
+      const ok = await Engine.cutout(
+        this.docId,
+        this.selectedLayerId,
+        this.cutoutSeedX,
+        this.cutoutSeedY,
+        this.cutoutTolerance,
+        this.cutoutFeather
+      );
+      if (ok) {
+        this.status = '抠图完成';
+        this.cutoutMode = false;
+        this.afterEdit();
+      } else {
+        this.status = '抠图未产生可见掩码';
+      }
+    } catch (err) {
+      this.status = '抠图失败：' + (err as Error).message;
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  // 设置抠图种子点（画布点击调用）
+  private setCutoutSeed(x: number, y: number): void {
+    this.cutoutSeedX = x;
+    this.cutoutSeedY = y;
+    this.status = '种子点 (' + Math.round(x) + ', ' + Math.round(y) + ') 已设置';
+  }
+
+  // 取消抠图模式
+  private cancelCutout(): void {
+    this.cutoutMode = false;
+    this.status = '已取消抠图';
+  }
+
 }

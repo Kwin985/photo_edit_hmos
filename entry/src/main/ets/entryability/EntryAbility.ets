@@ -4,7 +4,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 
 const DOMAIN = 0x0A02;
-const TAG = 'ArtsPhoto';
+const TAG = 'ArtPhoto';
 /** insightIntent（小艺）意图名 → quickAction 映射；键名取自 resources/base/profile/insight_intent.json */
 const INSIGHT_INTENT_TARGETS: Record<string, string> = {
   'CreateNewDocument': 'newDocument',

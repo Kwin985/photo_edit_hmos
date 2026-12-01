@@ -229,6 +229,27 @@ fn apply_depth_mode(adj: &Adjustment, buf: &mut Buffer, transfer: Transfer, dept
                 })
             }
         }
+        Adjustment::WhiteBalance { temperature, tint } => {
+            // 移动端两滑杆白平衡：色温 −100（冷）…100（暖），色调 −100（绿）…100（洋红）。
+            // 屏幕色空间逐通道增益，随后按 W3C 亮度权重（与渐变映射一致，0.3/0.59/0.11）归一：
+            // 只改色偏，不动曝光。32 位文档不截断（保留超白），整数深度按 0…1 截断。
+            let t = (temperature / 100.0).clamp(-1.0, 1.0);
+            let s = (tint / 100.0).clamp(-1.0, 1.0);
+            let mut g = [1.0 + 0.35 * t, 1.0 - 0.30 * s, 1.0 - 0.35 * t];
+            let w = (0.3 * g[0] + 0.59 * g[1] + 0.11 * g[2]).max(1e-6);
+            for v in g.iter_mut() {
+                *v /= w;
+            }
+            let hdr = depth == Some(SampleType::F32);
+            map_rgb(buf, |c| {
+                let o = [c[0] * g[0], c[1] * g[1], c[2] * g[2]];
+                if hdr {
+                    o
+                } else {
+                    o.map(|v| v.clamp(0.0, 1.0))
+                }
+            })
+        }
         Adjustment::BlackWhite { weights, tint } => {
             let hdr = depth == Some(SampleType::F32);
             // 32-bit greys keep their superwhites: Photoshop 27.11 maps negatives to 0 and caps
@@ -399,6 +420,67 @@ mod lookup_tests {
 
 #[cfg(test)]
 mod tone_tests;
+
+#[cfg(test)]
+mod white_balance_tests {
+    use super::*;
+
+    fn apply(adj: &Adjustment, px: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+        let mut buf = Buffer { rect: crate::Rect::new(0, 0, px.len() as i32, 1), px };
+        apply_depth(adj, &mut buf, Transfer::Srgb, None);
+        std::mem::take(&mut buf.px)
+    }
+
+    fn luma(c: [f32; 3]) -> f32 {
+        0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+    }
+
+    fn src() -> Vec<[f32; 4]> {
+        // 全部落在暖色最大增益的范围内（0.7×1.2658 ≈ 0.886 < 1），避免截断干扰亮度守恒断言。
+        vec![[0.2, 0.4, 0.6, 1.0], [0.7, 0.55, 0.3, 1.0], [0.05, 0.1, 0.15, 1.0]]
+    }
+
+    #[test]
+    fn white_balance_preserves_luma_and_moves_the_expected_channels() {
+        let cases = [
+            Adjustment::WhiteBalance { temperature: 100.0, tint: 0.0 },
+            Adjustment::WhiteBalance { temperature: -100.0, tint: 0.0 },
+            Adjustment::WhiteBalance { temperature: 0.0, tint: 100.0 },
+            Adjustment::WhiteBalance { temperature: 0.0, tint: -100.0 },
+            Adjustment::WhiteBalance { temperature: 40.0, tint: -20.0 },
+        ];
+        let original = src();
+        for adj in &cases {
+            let out = apply(adj, original.clone());
+            // 归一化保证中性灰不动（Σw·g'=1，不做曝光位移）：
+            let neutral_in = vec![[0.35, 0.35, 0.35, 1.0], [0.62, 0.62, 0.62, 1.0]];
+            let neutral_out = apply(adj, neutral_in.clone());
+            for (i, p) in neutral_out.iter().enumerate() {
+                let delta = luma([p[0], p[1], p[2]]) - luma([neutral_in[i][0], neutral_in[i][1], neutral_in[i][2]]);
+                assert!(delta.abs() < 1e-4, "{adj:?} neutral #{i}: luma delta {delta}");
+            }
+            let _ = out;
+        }
+        let warm = apply(&Adjustment::WhiteBalance { temperature: 100.0, tint: 0.0 }, original.clone());
+        assert!(warm[0][0] > original[0][0] && warm[0][2] < original[0][2], "warm {:?}", warm[0]);
+        let cool = apply(&Adjustment::WhiteBalance { temperature: -100.0, tint: 0.0 }, original.clone());
+        assert!(cool[0][0] < original[0][0] && cool[0][2] > original[0][2], "cool {:?}", cool[0]);
+        let magenta = apply(&Adjustment::WhiteBalance { temperature: 0.0, tint: 100.0 }, original.clone());
+        assert!(magenta[0][1] < original[0][1], "magenta {:?}", magenta[0]);
+        let green = apply(&Adjustment::WhiteBalance { temperature: 0.0, tint: -100.0 }, original.clone());
+        assert!(green[0][1] > original[0][1], "green {:?}", green[0]);
+    }
+
+    #[test]
+    fn white_balance_zero_is_identity_and_alpha_is_untouched() {
+        let original = src();
+        let out = apply(&Adjustment::WhiteBalance { temperature: 0.0, tint: 0.0 }, original.clone());
+        assert_eq!(out, original);
+        let half = vec![[0.5, 0.5, 0.5, 0.4]];
+        let out = apply(&Adjustment::WhiteBalance { temperature: 80.0, tint: 30.0 }, half.clone());
+        assert!((out[0][3] - 0.4).abs() < 1e-6, "alpha {:?}", out[0]);
+    }
+}
 
 /// Legacy Brightness/Contrast scales contrast around 128 of 255 (contrast 80 keeps 128 at 128,
 /// measured on Photoshop 27.11; a 0.5 pivot moved it to 130).

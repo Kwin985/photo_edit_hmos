@@ -1,4 +1,4 @@
-"""生成 ArtsPhoto 应用图标（分层前景/背景 + AGC 素材）。"""
+"""生成 ArtPhoto 应用图标（分层前景/背景 + AGC 素材）。"""
 
 from PIL import Image, ImageDraw, ImageFilter
 import numpy as np

@@ -262,6 +262,15 @@ pub enum Adjustment {
         density: f32,
         preserve_luminosity: bool,
     },
+    /// Temperature/tint white balance on the screen colour (mobile-style two-slider white
+    /// balance, −100…100 each). Not a Photoshop record: the native manifest stores it verbatim,
+    /// and PSD export rasterises it with the composited pixels.
+    WhiteBalance {
+        /// −100 cool (blue) … 100 warm (amber).
+        temperature: f32,
+        /// −100 green … 100 magenta.
+        tint: f32,
+    },
     ChannelMixer {
         matrix: [[f32; 4]; 3],
         monochrome: bool,
@@ -322,6 +331,7 @@ impl Adjustment {
             Adjustment::Vibrance { .. } => "Vibrance",
             Adjustment::HueSaturation { .. } => "Hue/Saturation",
             Adjustment::ColorBalance { .. } => "Color Balance",
+            Adjustment::WhiteBalance { .. } => "White Balance",
             Adjustment::BlackWhite { .. } => "Black & White",
             Adjustment::PhotoFilter { .. } => "Photo Filter",
             Adjustment::ChannelMixer { .. } => "Channel Mixer",

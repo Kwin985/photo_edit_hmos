@@ -4,6 +4,77 @@ use super::extents::{effects_frame, mask_k, mask_vals, recycle_mask, shapeless_s
 use super::fx_cache::effect_maps;
 use super::{BlendMode, Buffer, Fill, Layer, LayerContent, Rect, Surface, advanced, blend, effects, psblend, shape_split};
 
+fn filter_surface(buf: &Buffer) -> Surface {
+    let fmt = photocraft_color::PixelFormat::RGBA32F;
+    let mut pixels = Vec::with_capacity(buf.px.len() * 4);
+    for p in &buf.px {
+        pixels.extend_from_slice(&photocraft_raster::from_rgba(&fmt, *p));
+    }
+    let mut surface = Surface::new(fmt);
+    surface.write_region(buf.rect, &pixels);
+    surface
+}
+
+fn filter_buffer(surface: &Surface, rect: Rect) -> Buffer {
+    let mut buf = Buffer::transparent(rect);
+    surface.read_rgba_into(rect, &mut buf.px);
+    buf
+}
+
+fn mix_filter_pixel(base: [f32; 4], filtered: [f32; 4], mode: BlendMode, opacity: f32) -> [f32; 4] {
+    if opacity <= 0.0 {
+        return base;
+    }
+    if opacity >= 1.0 && mode == BlendMode::Normal {
+        return filtered;
+    }
+    if mode != BlendMode::Normal && (base[3] - filtered[3]).abs() > f32::EPSILON {
+        return psblend::composite(mode, base, filtered, opacity);
+    }
+    let b = [base[0], base[1], base[2]];
+    let f = [filtered[0], filtered[1], filtered[2]];
+    let color = if mode == BlendMode::Normal {
+        f
+    } else {
+        psblend::blend_rgb(mode, b, f)
+    };
+    let alpha = base[3] + (filtered[3] - base[3]) * opacity;
+    if alpha <= 0.0 {
+        return [0.0; 4];
+    }
+    let mut out = [0.0; 4];
+    for c in 0..3 {
+        out[c] = (b[c] * base[3] * (1.0 - opacity) + color[c] * filtered[3] * opacity) / alpha;
+    }
+    out[3] = alpha.clamp(0.0, 1.0);
+    out
+}
+
+fn apply_filter_stack(base: &Buffer, filters: &[photocraft_doc::FilterLayer], cx: &Ctx) -> Buffer {
+    let mut current = filter_surface(base);
+    for entry in filters.iter().filter(|entry| entry.visible && entry.opacity > 0.0) {
+        let filtered = match cx.interrupt {
+            Some(ctl) => match photocraft_algo::apply_in_with(&current, &entry.filter, base.rect, cx.canvas, None, cx.canvas, ctl) {
+                Some(surface) => surface,
+                None => return filter_buffer(&current, base.rect),
+            },
+            None => photocraft_algo::apply_in(&current, &entry.filter, base.rect, cx.canvas, None, cx.canvas),
+        };
+        if entry.blend == BlendMode::Normal && entry.opacity >= 1.0 {
+            current = filtered;
+        } else {
+            let before = filter_buffer(&current, base.rect);
+            let after = filter_buffer(&filtered, base.rect);
+            let mut mixed = Buffer::transparent(base.rect);
+            for ((out, b), f) in mixed.px.iter_mut().zip(&before.px).zip(&after.px) {
+                *out = mix_filter_pixel(*b, *f, entry.blend, entry.opacity.clamp(0.0, 1.0));
+            }
+            current = filter_surface(&mixed);
+        }
+    }
+    filter_buffer(&current, base.rect)
+}
+
 /// Composite an isolated group's sibling list (bottom→top) onto `backdrop` (its own buffer).
 pub(crate) fn composite_stack(layers: &[Layer], backdrop: &mut Buffer, cx: &Ctx) {
     composite_stack_at(layers, backdrop, cx, advanced::Scope::ISOLATED);
@@ -12,10 +83,13 @@ pub(crate) fn composite_stack(layers: &[Layer], backdrop: &mut Buffer, cx: &Ctx)
 /// Composite a sibling list (bottom→top) onto `backdrop`; `scope` says where the stack sits (see
 /// [`advanced::Scope`]: it decides what knockouts reveal).
 pub(crate) fn composite_stack_at(layers: &[Layer], backdrop: &mut Buffer, cx: &Ctx, scope: advanced::Scope) {
+    if cx.interrupt.is_some_and(photocraft_raster::Interrupt::cancelled) {
+        return;
+    }
     // Shallow knockouts stop at the bottom of this stack: the backdrop it starts from.
     let floor = (!scope.root && advanced::needs_floor(layers)).then(|| backdrop.clone());
     let mut i = 0;
-    while i < layers.len() {
+    while i < layers.len() && !cx.interrupt.is_some_and(photocraft_raster::Interrupt::cancelled) {
         let base = &layers[i];
         // Collect the clipping group: following layers with `clipped = true`.
         let mut j = i + 1;
@@ -310,7 +384,7 @@ fn composite_artboard(layer: &Layer, ab: &photocraft_doc::Artboard, clipped: &[L
 
 /// The surface `render_content` reads `layer`'s pixels from, when that is all it draws.
 pub(crate) fn pixel_surface(layer: &Layer) -> Option<&Surface> {
-    if matches!(layer.content, LayerContent::Group(_) | LayerContent::Fill(_) | LayerContent::Adjustment(_)) {
+    if matches!(layer.content, LayerContent::Group(_) | LayerContent::Fill(_) | LayerContent::Adjustment(_) | LayerContent::Filter(_)) {
         return None;
     }
     layer.surface()
@@ -360,7 +434,7 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
     // A group with Blend If renders isolated too: an adjustment inside it no longer changes the
     // layers beneath (#9554).
     let clip_base_adjusts = clipped.iter().any(|c| c.visible)
-        && matches!(&layer.content, LayerContent::Group(g) if g.children.iter().any(|c| c.visible && matches!(c.content, LayerContent::Adjustment(_))));
+        && matches!(&layer.content, LayerContent::Group(g) if g.children.iter().any(|c| c.visible && matches!(c.content, LayerContent::Adjustment(_) | LayerContent::Filter(_))));
     if let LayerContent::Group(g) = &layer.content
         && layer.blend == BlendMode::PassThrough
         && layer.fill_opacity >= 1.0
@@ -419,6 +493,36 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
                 *p = if a > 0.0 { [(pm[0] / a).clamp(0.0, 1.0), (pm[1] / a).clamp(0.0, 1.0), (pm[2] / a).clamp(0.0, 1.0), a] } else { [0.0; 4] };
             }
         }
+        return;
+    }
+
+    if let LayerContent::Filter(filters) = &layer.content {
+        if !filters.iter().any(|entry| entry.visible && entry.opacity > 0.0) {
+            return;
+        }
+        let mv = mask_vals(layer, rect, cx);
+        if mv.as_ref().is_some_and(|values| values.iter().all(|&value| opacity * value <= 0.0)) {
+            recycle_mask(mv);
+            return;
+        }
+        let mut filtered = apply_filter_stack(backdrop, filters, cx);
+        advanced::composite_clipped(clipped, &mut filtered, cx);
+        for (i, (out, before)) in backdrop.px.iter_mut().zip(&filtered.px).enumerate() {
+            let k = opacity * mask_k(&mv, i);
+            if k <= 0.0 {
+                continue;
+            }
+            if layer.blend == BlendMode::Dissolve {
+                let x = rect.x0 + (i % rect.width() as usize) as i32;
+                let y = rect.y0 + (i / rect.width() as usize) as i32;
+                if dissolve_noise(x, y) < k {
+                    *out = *before;
+                }
+            } else {
+                *out = mix_filter_pixel(*out, *before, layer.blend, k);
+            }
+        }
+        recycle_mask(mv);
         return;
     }
 
@@ -484,7 +588,7 @@ pub(crate) fn composite_layer_plain(layer: &Layer, clipped: &[Layer], backdrop: 
         recycle_mask(mask);
         return;
     }
-    if !matches!(layer.content, LayerContent::Group(_) | LayerContent::Fill(_) | LayerContent::Adjustment(_))
+    if !matches!(layer.content, LayerContent::Group(_) | LayerContent::Fill(_) | LayerContent::Adjustment(_) | LayerContent::Filter(_))
         && let Some(s) = layer.surface()
         && layer.blend == BlendMode::Normal
         && opacity >= 1.0
@@ -591,6 +695,36 @@ pub(crate) fn composite_atop(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
 
 fn composite_atop_any(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
     let rect = base.rect;
+    if let LayerContent::Filter(filters) = &layer.content {
+        if layer.opacity * layer.fill_opacity <= 0.0 || !filters.iter().any(|entry| entry.visible && entry.opacity > 0.0) {
+            return;
+        }
+        let filtered = apply_filter_stack(base, filters, cx);
+        let mv = mask_vals(layer, rect, cx);
+        for (i, (out, f)) in base.px.iter_mut().zip(&filtered.px).enumerate() {
+            let k = (layer.opacity * layer.fill_opacity * mask_k(&mv, i)).clamp(0.0, 1.0);
+            if k <= 0.0 {
+                continue;
+            }
+            if out[3] <= 0.0 {
+                *out = [0.0; 4];
+                continue;
+            }
+            let mut clipped = *f;
+            clipped[3] = out[3];
+            if layer.blend == BlendMode::Dissolve {
+                let x = rect.x0 + (i % rect.width() as usize) as i32;
+                let y = rect.y0 + (i / rect.width() as usize) as i32;
+                if dissolve_noise(x, y) < k {
+                    *out = clipped;
+                }
+            } else {
+                *out = mix_filter_pixel(*out, clipped, layer.blend, k);
+            }
+        }
+        recycle_mask(mv);
+        return;
+    }
     if let LayerContent::Adjustment(adj) = &layer.content {
         let mut adjusted = base.clone();
         cx.apply_adjustment(adj, &mut adjusted);

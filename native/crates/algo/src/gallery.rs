@@ -32,6 +32,63 @@ pub(crate) fn reach(blur: f32) -> f32 {
 
 const LEVELS: usize = 6;
 
+struct HalfLevel {
+    data: Vec<f32>,
+    width: usize,
+    height: usize,
+    origin_x: i32,
+    origin_y: i32,
+}
+
+impl HalfLevel {
+    fn sample(&self, x: i32, y: i32, n: usize, out: &mut [f32]) {
+        let fx = ((x as f32 - self.origin_x as f32 - 0.5) * 0.5).clamp(0.0, (self.width - 1) as f32);
+        let fy = ((y as f32 - self.origin_y as f32 - 0.5) * 0.5).clamp(0.0, (self.height - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let ax = fx - x0 as f32;
+        let ay = fy - y0 as f32;
+        let at = |xx: usize, yy: usize, c: usize| self.data[(yy * self.width + xx) * n + c];
+        for c in 0..n {
+            let top = at(x0, y0, c) + (at(x1, y0, c) - at(x0, y0, c)) * ax;
+            let bottom = at(x0, y1, c) + (at(x1, y1, c) - at(x0, y1, c)) * ax;
+            out[c] = top + (bottom - top) * ay;
+        }
+    }
+}
+
+fn half_level(src: &[f32], rect: Rect, width: usize, height: usize, n: usize, sigma: f32) -> Option<HalfLevel> {
+    if sigma < 8.0 || n > MAXC || width < 16 || height < 16 || width.saturating_mul(height) < 65_536 {
+        return None;
+    }
+    let origin_x = rect.x0.saturating_add(rect.x0.rem_euclid(2));
+    let origin_y = rect.y0.saturating_add(rect.y0.rem_euclid(2));
+    let low_width = usize::try_from(((i64::from(rect.x1) - i64::from(origin_x)).max(0) + 1) / 2).ok()?;
+    let low_height = usize::try_from(((i64::from(rect.y1) - i64::from(origin_y)).max(0) + 1) / 2).ok()?;
+    if low_width < 8 || low_height < 8 {
+        return None;
+    }
+    let mut data = Vec::with_capacity(low_width * low_height * n);
+    let at = |x: i32, y: i32, c: usize| src[((y - rect.y0) as usize * width + (x - rect.x0) as usize) * n + c];
+    for ly in 0..low_height {
+        let y0 = (origin_y + 2 * ly as i32).clamp(rect.y0, rect.y1 - 1);
+        let y1 = (y0 + 1).clamp(rect.y0, rect.y1 - 1);
+        for lx in 0..low_width {
+            let x0 = (origin_x + 2 * lx as i32).clamp(rect.x0, rect.x1 - 1);
+            let x1 = (x0 + 1).clamp(rect.x0, rect.x1 - 1);
+            for c in 0..n {
+                let top = 0.5 * (at(x0, y0, c) + at(x1, y0, c));
+                let bottom = 0.5 * (at(x0, y1, c) + at(x1, y1, c));
+                data.push(0.5 * (top + bottom));
+            }
+        }
+    }
+    gauss_blur_n(&mut data, low_width, low_height, n, sigma * 0.5);
+    Some(HalfLevel { data, width: low_width, height: low_height, origin_x, origin_y })
+}
+
 /// Blurs `src` over `out` with a per-pixel σ (`sigma(x, y)`, ≤ `smax`).
 fn variable_blur(src: &Image, out: Rect, ctx: &Ctx, smax: f32, trim_levels: bool, sigma: impl Fn(f32, f32) -> f32) -> Vec<f32> {
     let n = src.ch;
@@ -87,8 +144,8 @@ fn variable_blur(src: &Image, out: Rect, ctx: &Ctx, smax: f32, trim_levels: bool
         if !sig.iter().any(|&s| weight(k, s) > 0.0) {
             continue;
         }
-        let (level, lw): (&[f32], usize) = if k == 0 {
-            (&p, ww)
+        let (level, lw, half): (&[f32], usize, Option<HalfLevel>) = if k == 0 {
+            (&p, ww, None)
         } else {
             // Iris and Tilt-Shift opt in. Each level needs its own box-cascade reach,
             // not the maximum blur's trailing halo. Keep the original top/left:
@@ -98,6 +155,7 @@ fn variable_blur(src: &Image, out: Rect, ctx: &Ctx, smax: f32, trim_levels: bool
             let reach = i32::try_from(reach).unwrap_or(i32::MAX);
             let lw = if trim { (i64::from(out.x1.saturating_add(reach).min(win.x1)) - i64::from(win.x0)) as usize } else { ww };
             let lh = if trim { (i64::from(out.y1.saturating_add(reach).min(win.y1)) - i64::from(win.y0)) as usize } else { wh };
+            let level_rect = Rect::new(win.x0, win.y0, win.x0.saturating_add(lw as i32), win.y0.saturating_add(lh as i32));
             buf.clear();
             if buf.capacity() == 0 {
                 // Match the old single full-window allocation. Row appends must
@@ -113,8 +171,12 @@ fn variable_blur(src: &Image, out: Rect, ctx: &Ctx, smax: f32, trim_levels: bool
             } else {
                 buf.extend_from_slice(&p);
             }
-            gauss_blur_n(&mut buf, lw, lh, n, lvk);
-            (&buf, lw)
+            if trim && let Some(half) = half_level(&buf, level_rect, lw, lh, n, lvk) {
+                (&[], 0, Some(half))
+            } else {
+                gauss_blur_n(&mut buf, lw, lh, n, lvk);
+                (&buf, lw, None)
+            }
         };
         for (i, &s) in sig.iter().enumerate() {
             let wk = weight(k, s);
@@ -122,10 +184,20 @@ fn variable_blur(src: &Image, out: Rect, ctx: &Ctx, smax: f32, trim_levels: bool
                 continue;
             }
             let (x, y) = xy(out, i);
-            let o = (((y - win.y0) as usize) * lw + (x - win.x0) as usize) * n;
-            if let (Some(dst), Some(px)) = (acc.get_mut(i * n..(i + 1) * n), level.get(o..o + n)) {
-                for (dst, px) in dst.iter_mut().zip(px) {
-                    *dst += px * wk;
+            if let Some(half) = &half {
+                let mut px = [0.0f32; MAXC];
+                half.sample(x, y, n, &mut px[..n]);
+                if let Some(dst) = acc.get_mut(i * n..(i + 1) * n) {
+                    for (dst, px) in dst.iter_mut().zip(&px[..n]) {
+                        *dst += px * wk;
+                    }
+                }
+            } else {
+                let o = (((y - win.y0) as usize) * lw + (x - win.x0) as usize) * n;
+                if let (Some(dst), Some(px)) = (acc.get_mut(i * n..(i + 1) * n), level.get(o..o + n)) {
+                    for (dst, px) in dst.iter_mut().zip(px) {
+                        *dst += px * wk;
+                    }
                 }
             }
         }

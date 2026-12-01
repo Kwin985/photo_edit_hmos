@@ -7,6 +7,17 @@ export interface OpenResult {
   };
 }
 
+export interface BlendIfRangeInfo {
+  thisLayer: number[];
+  underlying: number[];
+}
+
+export interface BlendIfInfo {
+  supported: boolean;
+  channels: string[];
+  ranges: BlendIfRangeInfo[];
+}
+
 export interface LayerInfo {
   id: number;
   name: string;
@@ -111,6 +122,7 @@ declare const native: {
   close(documentId: number): void;
   info(documentId: number): string;
   preview(documentId: number, maxSide: number): ArrayBuffer;
+  previewAsync(documentId: number, maxSide: number): Promise<ArrayBuffer>;
   layerThumbnail(documentId: number, layerId: number, side: number): ArrayBuffer;
   render(documentId: number, x: number, y: number, w: number, h: number): ArrayBuffer;
   paintStroke(documentId: number, layerId: number, paramsJson: string, pointsJson: string): string;
@@ -127,10 +139,15 @@ declare const native: {
   textCreate(documentId: number, paramsJson: string): string;
   layerEditGet(documentId: number, layerId: number): string;
   layerEditApply(documentId: number, layerId: number, paramsJson: string): string;
+  filterLayerCreate(documentId: number, aboveLayerId: number, paramsJson: string): string;
+  filterLayerGet(documentId: number, layerId: number): string;
+  filterLayerSet(documentId: number, layerId: number, paramsJson: string): void;
   setLayerVisible(documentId: number, layerId: number, visible: boolean): void;
   setLayerOpacity(documentId: number, layerId: number, opacity: number): void;
   setLayerFillOpacity(documentId: number, layerId: number, opacity: number): void;
   setLayerBlend(documentId: number, layerId: number, mode: string): void;
+  layerBlendIfGet(documentId: number, layerId: number): string;
+  layerBlendIfSet(documentId: number, layerId: number, paramsJson: string): void;
   /** 新建空白像素图层；aboveLayerId=0 表示插到最顶层之上。name 为空则自动命名。返回 JSON 字符串。 */
   createLayer(documentId: number, aboveLayerId: number, name: string): string;
   renameLayer(documentId: number, layerId: number, name: string): void;
@@ -152,11 +169,12 @@ declare const native: {
   getAdjustment(documentId: number, layerId: number): string;
   undo(documentId: number): string;
   redo(documentId: number): string;
-  exportImage(documentId: number, format: string, quality: number): Promise<ArrayBuffer>;
+  exportImage(documentId: number, format: string, quality: number, maxSide?: number): Promise<ArrayBuffer>;
   layerEffects(documentId: number, layerId: number): string;
   updateLayerEffect(documentId: number, layerId: number, paramsJson: string): string;
   updateLayerEffectsBatch(documentId: number, layerId: number, paramsJson: string): string;
   renderPixels(documentId: number, x: number, y: number, w: number, h: number): ArrayBuffer;
+  renderPixelsAsync(documentId: number, x: number, y: number, w: number, h: number): Promise<ArrayBuffer>;
   revision(documentId: number): string;
   /** 设备算力档案：`{"ok":true,"data":{"arch","simd","vectorKernel","vulkan","npu"}}` JSON 字符串。 */
   computeProfile(): string;
@@ -192,6 +210,8 @@ declare const native: {
   vectorPathToSelection(documentId: number, paramsJson: string): string;
   /** D2 智能抠图（1.2.0，传统算法纯离线）：Select Subject + 边缘细化 → 非破坏性图层蒙版。paramsJson: {layer:number, refine?:boolean}。 */
   cutoutRemoveBackground(documentId: number, paramsJson: string): Promise<string>;
+  /** 种子点容差抠图：生成非破坏性图层蒙版。paramsJson: {layer_id, seed_x, seed_y, tolerance?, feather?}。 */
+  cutout(documentId: number, paramsJson: string): Promise<string>;
 };
 
 export default native;

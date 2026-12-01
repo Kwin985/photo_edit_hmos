@@ -595,11 +595,20 @@ pub struct FillCache {
     pub surface: Surface,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilterLayer {
+    pub filter: photocraft_algo::FilterParams,
+    pub blend: BlendMode,
+    pub opacity: f32,
+    pub visible: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayerContent {
     Raster(Surface),
     Group(Group),
     Adjustment(Adjustment),
+    Filter(Vec<FilterLayer>),
     Fill(Fill),
     Text(TextLayer),
     Shape(ShapeLayer),
@@ -612,6 +621,7 @@ impl LayerContent {
             LayerContent::Raster(_) => "Pixel",
             LayerContent::Group(_) => "Group",
             LayerContent::Adjustment(_) => "Adjustment",
+            LayerContent::Filter(_) => "Filter",
             LayerContent::Fill(_) => "Fill",
             LayerContent::Text(_) => "Type",
             LayerContent::Shape(_) => "Shape",

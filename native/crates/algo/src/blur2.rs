@@ -390,21 +390,30 @@ const LENS_LEVELS: usize = 8;
 /// iris shapes. With a depth map the iris radius grows with distance from
 /// the focal plane. Finally optional noise restores grain.
 pub(crate) fn lens_blur(src: &Image, out: Rect, ctx: &Ctx, spec: &LensSpec) -> Vec<f32> {
+    let rmax = spec.radius.clamp(0.0, 100.0);
+    // 大半径金字塔（ImageMagick / libvips 对大 σ 的通行技巧：先缩小 → 小半径模糊 → 双线性放大）。
+    // 光圈半径 ≥ 24px 时 bokeh 已是低频，缩小 2–4× 再模糊视觉上不可分辨，耗时随像素数近似平方下降。
+    // 依赖深度图逐像素插值光圈的情况无法降采样，保持精确路径。
+    if matches!(spec.depth, DepthSource::None) && rmax >= 24.0 {
+        let k = pyramid_factor(src, rmax);
+        if k >= 2 {
+            return lens_blur_pyramid(src, out, ctx, spec, rmax, k);
+        }
+    }
+    lens_blur_exact(src, out, ctx, spec)
+}
+
+/// 降采样档位：半径每 16px 加一档（24–31→2，32–47→3，≥48→4），窗口短边缩后不小于 48px。
+fn pyramid_factor(src: &Image, rmax: f32) -> u32 {
+    let short = src.rect.width().min(src.rect.height()).max(1);
+    let lim = (short / 48).max(1);
+    (((rmax / 16.0) as u32) + 1).clamp(2, 4).min(lim)
+}
+
+/// Specular highlight boost before blurring, on the premultiplied window of `win`.
+fn lens_boost(src: &Image, win: Rect, ctx: &Ctx, spec: &LensSpec) -> Vec<f32> {
     let n = src.ch;
     let cc = ncol(ctx, n);
-    let win = src.rect;
-    let (ww, wh) = (win.width() as usize, win.height() as usize);
-    let rmax = spec.radius.clamp(0.0, 100.0);
-    let blades = spec.blades.clamp(3, 8);
-    let curv = spec.curvature.clamp(0.0, 100.0) / 100.0;
-    let rot = spec.rotation.to_radians();
-    let iris = move |u: f32, v: f32| {
-        let rho = (u * u + v * v).sqrt();
-        let pr = polygon_radius(v.atan2(u), blades, rot - PI / 2.0);
-        rho <= pr + (1.0 - pr) * curv
-    };
-    let levels: Vec<Spans> = (0..=LENS_LEVELS).map(|k| Spans::new(rmax * k as f32 / LENS_LEVELS as f32, iris)).collect();
-    // Specular highlight boost before blurring.
     let mut p = premul_window(src, win, ctx.alpha);
     let boost = spec.brightness.clamp(0.0, 100.0) / 100.0 * 4.0;
     if boost > 0.0 {
@@ -426,6 +435,125 @@ pub(crate) fn lens_blur(src: &Image, out: Rect, ctx: &Ctx, spec: &LensSpec) -> V
             }
         }
     }
+    p
+}
+
+/// 大半径快速路径：预乘窗口 k×k 盒降采样 → 单档光圈均值（半径 / k）→ 双线性放大 → 全分辨率颗粒。
+fn lens_blur_pyramid(src: &Image, out: Rect, ctx: &Ctx, spec: &LensSpec, rmax: f32, k: u32) -> Vec<f32> {
+    let n = src.ch;
+    let cc = ncol(ctx, n);
+    let win = src.rect;
+    let (ww, wh) = (win.width() as usize, win.height() as usize);
+    let k = k as usize;
+    let kf = k as f32;
+    // 1) 高光提亮（与精确路径同一公式），随后 k×k 盒降采样（预乘域）。
+    let p = lens_boost(src, win, ctx, spec);
+    let (dw, dh) = (ww.div_ceil(k), wh.div_ceil(k));
+    let mut q = vec![0.0f32; dw * dh * n];
+    let mut acc = vec![0.0f64; n];
+    for dy in 0..dh {
+        for dx in 0..dw {
+            let (x0, x1) = (dx * k, (dx * k + k).min(ww));
+            let (y0, y1) = (dy * k, (dy * k + k).min(wh));
+            acc.iter_mut().for_each(|v| *v = 0.0);
+            let mut cnt = 0.0f64;
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let base = (yy * ww + xx) * n;
+                    for c in 0..n {
+                        acc[c] += p[base + c] as f64;
+                    }
+                    cnt += 1.0;
+                }
+            }
+            let base = (dy * dw + dx) * n;
+            for c in 0..n {
+                q[base + c] = (acc[c] / cnt) as f32;
+            }
+        }
+    }
+    // 2) 缩小域内的单档光圈均值（无深度图时精确路径也只用最大半径这一档）。
+    let blades = spec.blades.clamp(3, 8);
+    let curv = spec.curvature.clamp(0.0, 100.0) / 100.0;
+    let rot = spec.rotation.to_radians();
+    let iris = move |u: f32, v: f32| {
+        let rho = (u * u + v * v).sqrt();
+        let pr = polygon_radius(v.atan2(u), blades, rot - PI / 2.0);
+        rho <= pr + (1.0 - pr) * curv
+    };
+    let level = Spans::new(rmax / kf, iris);
+    let pre = Prefix::new(&q, dw, dh, n);
+    let (ox0, oy0) = (((out.x0 - win.x0) as usize) / k, ((out.y0 - win.y0) as usize) / k);
+    let (ox1, oy1) = (((out.x1 - win.x0) as usize).div_ceil(k), ((out.y1 - win.y0) as usize).div_ceil(k));
+    let (sw, sh) = (ox1 - ox0, oy1 - oy0);
+    let mut small = vec![0.0f32; sw * sh * n];
+    let mut mean = vec![0.0f64; n];
+    for ly in 0..sh {
+        for lx in 0..sw {
+            pre.mean(&level, (ox0 + lx) as i32, (oy0 + ly) as i32, &mut mean);
+            let base = (ly * sw + lx) * n;
+            for c in 0..n {
+                small[base + c] = mean[c] as f32;
+            }
+        }
+    }
+    // 3) 双线性放大回输出窗口（预乘域插值，边缘钳位），再去预乘、按全分辨率坐标补颗粒。
+    let amount = spec.noise.clamp(0.0, 100.0) / 100.0 * 0.25;
+    let mut res = Vec::with_capacity(out.width() as usize * out.height() as usize * n);
+    let mut px = [0.0f32; MAXC];
+    for y in out.y0..out.y1 {
+        for x in out.x0..out.x1 {
+            // 输出像素中心 (x + 0.5) 映射到缩小域像素索引空间：减 ox0 得数组位置，再减 0.5 对齐像素中心。
+            let fx = ((x - win.x0) as f32 + 0.5) / kf - ox0 as f32 - 0.5;
+            let fy = ((y - win.y0) as f32 + 0.5) / kf - oy0 as f32 - 0.5;
+            let (ix, iy) = (fx.floor(), fy.floor());
+            let (tx, ty) = (fx - ix, fy - iy);
+            let xa = (ix as i32).clamp(0, sw as i32 - 1) as usize;
+            let xb = (ix as i32 + 1).clamp(0, sw as i32 - 1) as usize;
+            let ya = (iy as i32).clamp(0, sh as i32 - 1) as usize;
+            let yb = (iy as i32 + 1).clamp(0, sh as i32 - 1) as usize;
+            for c in 0..n {
+                let top = small[(ya * sw + xa) * n + c] * (1.0 - tx) + small[(ya * sw + xb) * n + c] * tx;
+                let bot = small[(yb * sw + xa) * n + c] * (1.0 - tx) + small[(yb * sw + xb) * n + c] * tx;
+                px[c] = top * (1.0 - ty) + bot * ty;
+            }
+            unpremul_px(&mut px[..n], ctx.alpha);
+            if amount > 0.0 && (!ctx.alpha || px[n - 1] > 0.0) {
+                for (c, v) in px.iter_mut().enumerate().take(cc) {
+                    let ch = if spec.mono { 0 } else { c as u32 };
+                    *v += match spec.distribution {
+                        Distribution::Uniform => (hash01(x, y, ch + 200, spec.seed) - 0.5) * 2.0 * amount,
+                        Distribution::Gaussian => {
+                            let u1 = hash01(x, y, ch * 2 + 301, spec.seed).max(1e-7);
+                            let u2 = hash01(x, y, ch * 2 + 302, spec.seed);
+                            (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos() * amount * 0.5
+                        }
+                    };
+                }
+            }
+            res.extend_from_slice(&px[..n]);
+        }
+    }
+    res
+}
+
+fn lens_blur_exact(src: &Image, out: Rect, ctx: &Ctx, spec: &LensSpec) -> Vec<f32> {
+    let n = src.ch;
+    let cc = ncol(ctx, n);
+    let win = src.rect;
+    let (ww, wh) = (win.width() as usize, win.height() as usize);
+    let rmax = spec.radius.clamp(0.0, 100.0);
+    let blades = spec.blades.clamp(3, 8);
+    let curv = spec.curvature.clamp(0.0, 100.0) / 100.0;
+    let rot = spec.rotation.to_radians();
+    let iris = move |u: f32, v: f32| {
+        let rho = (u * u + v * v).sqrt();
+        let pr = polygon_radius(v.atan2(u), blades, rot - PI / 2.0);
+        rho <= pr + (1.0 - pr) * curv
+    };
+    let levels: Vec<Spans> = (0..=LENS_LEVELS).map(|k| Spans::new(rmax * k as f32 / LENS_LEVELS as f32, iris)).collect();
+    // Specular highlight boost before blurring.
+    let p = lens_boost(src, win, ctx, spec);
     let pre = Prefix::new(&p, ww, wh, n);
     let depth_at = |x: i32, y: i32| -> Option<f32> {
         let d = match spec.depth {

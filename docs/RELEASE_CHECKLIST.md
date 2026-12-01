@@ -1,4 +1,4 @@
-# ArtsPhoto 上架整改清单
+# ArtPhoto 上架整改清单
 
 本清单对应 HarmonyOS 应用市场（AppGallery）上架审核要求。代码侧整改已完成，标记“需人工”的项目必须在提交前补齐。
 
@@ -13,7 +13,7 @@
 | 版本展示 | “关于”页读取 bundleManager 的 versionName | `LegalPage.ets` |
 | 应用信息 | `vendor` 由 `example` 改为 `Kwin` | `AppScope/app.json5` |
 | 代码保护 | release 混淆暂不开启：实测现有规则会破坏 NAPI 方法属性名（`a11 is not callable`）；上架不强制混淆，优先保证可用性 | `entry/build-profile.json5` |
-| 日志清理 | 移除模板 `testTag`/生命周期调试日志，统一 tag 为 `ArtsPhoto` | `EntryAbility.ets` |
+| 日志清理 | 移除模板 `testTag`/生命周期调试日志，统一 tag 为 `ArtPhoto` | `EntryAbility.ets` |
 | 首屏文案 | 字体探测失败不再常驻“中文可能缺失”警告，避免被审核视为异常提示 | `Index.ets` |
 | 启动背景 | 启动窗口背景改为与应用一致的深色 `#0a0b0d`，消除白屏闪烁 | `entry/src/main/resources/**/element/color.json` |
 | 构建兼容 | 优先使用 DevEco 自带 Node 24，规避系统 Node 25 与 hvigor 原生增量清理不兼容（`options.recursive` 报错） | `scripts/build-photocraft.ps1` |
@@ -25,7 +25,7 @@
 
 - 首次启动显示隐私同意弹窗，文案、按钮完整居中；点“不同意”应用退出。
 - 点“同意并继续”后弹窗消失；重启应用不再弹出（同意状态已持久化）。
-- 点击标题进入“关于 ArtsPhoto”，隐私政策正文、用户协议、版本信息、撤回同意按钮均正常渲染。
+- 点击标题进入“关于 ArtPhoto”，隐私政策正文、用户协议、版本信息、撤回同意按钮均正常渲染。
 - 撤回同意后返回主页面，隐私弹窗重新出现。
 - 弹窗显示期间点击下层“打开示例图”不会触发任何操作（遮罩拦截有效）。
 - 同意后打开示例图成功：`1 个图层`、`2400 × 1500 · RGB · 8 位/通道`，release 构建未破坏 NAPI 调用。
@@ -65,7 +65,7 @@ AppGallery 审核驳回三项问题的整改记录：
 
 1. **发布证书与 Profile（已完成）**
    - 已复用 Notepad 的发布证书 `.p12 / .cer`（`keyAlias=qingjian_notepad`），写入 `build-profile.json5` 的 `release` signingConfig。
-   - 新 Profile `docs/launch/artsphotoRelease.p7b` 已就位：`bundle-name=com.kwin.photocraft`、`type=release`，已配置到 `release.material.profile`。
+   - 新 Profile `docs/launch/artphotoRelease.p7b` 已就位：`bundle-name=com.kwin.photocraft`、`type=release`，已配置到 `release.material.profile`。
    - 已实际构建 `build/outputs/release/photocraft-release-signed.app`，`hap-sign-tool verify-app` 通过，Profile 类型为 `release`、`app-identifier` 与 Profile 一致。
    - 仓库中的调试签名与证书绝对路径属于本机配置，**不应作为发布配置提交**。
 
@@ -75,7 +75,7 @@ AppGallery 审核驳回三项问题的整改记录：
    - 开发者全称与联系邮箱已替换为真实信息（代码内常量 `DEVELOPER_NAME` / `CONTACT_EMAIL` 已同步修改）。
 
 3. **应用信息（阻断项）**
-   - 应用名称：`ArtsPhoto`。提交前在 AGC 检索是否重名或近似，避免“名称混淆”驳回。
+   - 应用名称：`ArtPhoto`。提交前在 AGC 检索是否重名或近似，避免“名称混淆”驳回。
    - 应用图标：已统一 AppScope/entry 前景，并产出 `docs/launch/app-icon-1024.png`、`app-icon-216.png`（与包内 `app_icon.png` sha256 相同）。如需更换美术，必须同步更新包内资源与两份 AGC 素材后重新构建。
    - 应用分类：拍摄美化 > 图像美化（2026-11-14 审核驳回后由「工具 > 图片编辑」改报，图像美化为主标签）；内容分级按实际功能申报。
    - 应用简介、功能描述与 7 张真实运行截图已完成（横屏 4 + 竖屏 3，覆盖图层、选区、滤镜、调整）。
@@ -124,8 +124,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-photocraft.ps1
 | --- | --- | --- |
 | 应用介绍 / 一句话简介 | `docs/launch/应用介绍与一句话简介.md` | ✅ 可直接复制到 AGC |
 | 应用图标 1024 / 216 | `docs/launch/app-icon-1024.png` / `app-icon-216.png` | ✅ 与包内 `app_icon.png` sha256 相同 |
-| 横屏截图 4 张 | `docs/launch/screenshots/artsphoto_pc_{1..4}_*.jpg` | ✅ 均 1920×1080，窗口最大化 |
-| 竖屏截图 3 张 | `docs/launch/screenshots/artsphoto_phone_{1..3}_*.jpg` | ✅ 均 1080×1920 |
+| 横屏截图 4 张 | `docs/launch/screenshots/artphoto_pc_{1..4}_*.jpg` | ✅ 均 1920×1080，窗口最大化 |
+| 竖屏截图 3 张 | `docs/launch/screenshots/artphoto_phone_{1..3}_*.jpg` | ✅ 均 1080×1920 |
 | 隐私政策 | `docs/launch/隐私政策.md` | ✅ 待托管公网 URL |
 | 用户协议 | `docs/launch/用户协议.md` | ✅ |
 | 上架指引 | `docs/launch/上架指引-个人开发者.md` | ✅ 含 Notepad 实际驳回经验 |
@@ -136,22 +136,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-photocraft.ps1
 - **颜色通道修复**：`image.createPixelMap` 的 5 处调用补 `srcPixelFormat: RGBA_8888`，修复 R/B 交换导致的画布偏色（实测天空由偏红恢复为蓝紫）。
 - **2in1 窗口最大化**：`EntryAbility.maximizeIf2in1` 在 2in1 设备上调用 `maximize()`，避免 PC 截图露出壁纸/任务栏。
 - **图标同源**：统一 `AppScope` 与 `entry` 的 `foreground.png` / `background.png`，新增 `app_icon.png` 作为启动窗口图标；AGC 素材与包内图标字节同源（当前 sha256 `698fe1490eb08a1d…`）。
-- **图标重绘（2026-11-12）**：由 2×2 方块改为“图层卡片 + 日落照片 + 画笔”，重新生成分层前景/背景、`app_icon.png`、AGC 1024/216；已重新构建并在模拟器桌面确认显示 **ArtsPhoto** 与新图标。
+- **图标重绘（2026-11-12）**：由 2×2 方块改为“图层卡片 + 日落照片 + 画笔”，重新生成分层前景/背景、`app_icon.png`、AGC 1024/216；已重新构建并在模拟器桌面确认显示 **ArtPhoto** 与新图标。
 - **启动/桌面图标分离**：`startWindowIcon` 改为 `$media:app_icon`，删除旧的 152px `startIcon.png`。
 
 ### 仍需人工
 
 1. 隐私政策公网 URL（阻断；开发者名称/邮箱已填写）。
-2. AGC 应用名称（ArtsPhoto）、内容分级、软著（可选）；分类已按审核要求改为「拍摄美化 > 图像美化」。
+2. AGC 应用名称（ArtPhoto）、内容分级、软著（可选）；分类已按审核要求改为「拍摄美化 > 图像美化」。
 3. 整改后发布包已产出（versionCode=1000001，见「一（补充 3）」出包记录）；AGC 上传该 `.app` 前确认包名/证书未被改动。
-4. 若决定把包名同步改为 `com.kwin.artsphoto`，需先改工程包名并重新申请 Profile，再更新全部资料。
+4. 若决定把包名同步改为 `com.kwin.artphoto`，需先改工程包名并重新申请 Profile，再更新全部资料。
 
 ## 六、1.0.1 出包记录（2026-11-19）
 
 - **产物**：`build/outputs/release/photocraft-release-signed.app`（29,650,919 B / 28.28 MB，16:10 构建）
 - **版本**：versionCode **1000002** / versionName **1.0.1**（1.0.0 上架包 1000001 严格递增）；module.json debug=false、buildMode=release；pack.info bundleType=app
-- **验签**：`hap-sign-tool verify-app` success，SHA-256 digest true；叶子证书 `王伟(...),Release`（2026-10-16 ~ 2029-10-16）；Profile 绑定 com.kwin.photocraft（artsphotoRelease.p7b，type=release）
-- **自检**：无 requestPermissions、无网络/统计 SDK；abc 含 ArtsPhoto/王伟/344922772@qq.com/insightIntent/EntryFormAbility/NotoSansCJK；PrivacyGate 零残留
+- **验签**：`hap-sign-tool verify-app` success，SHA-256 digest true；叶子证书 `王伟(...),Release`（2026-10-16 ~ 2029-10-16）；Profile 绑定 com.kwin.photocraft（artphotoRelease.p7b，type=release）
+- **自检**：无 requestPermissions、无网络/统计 SDK；abc 含 ArtPhoto/王伟/344922772@qq.com/insightIntent/EntryFormAbility/NotoSansCJK；PrivacyGate 零残留
 - **构建修复**：删除 `entry/libs/{arm64-v8a,x86_64}/libentry.so`（2026-11-17 为 ohosTest 复制的残留 prebuilt，与 release CMake 产物内容不同触发 `00306049 Duplicated files`；各 HAP 现均用各自 stripped_native_libs 产物）
 - **报告与证据**：`verify-artifacts/release-101-20261119/REPORT.md`
 - **更新内容**：服务卡片（QuickOpenCard 2×2）、insightIntent（CreateNewDocument/OpenSampleImage）、2in1 窗口最大化、C2 条带分块 + C3 只读源包围盒性能优化、B 层交互优化（B1-B7）、D4 内置中文字体、全面审计修复（documentTurn 等）、ArkTS 测试扩容 88 用例（详见上报告）
@@ -192,3 +192,15 @@ Select-String -Path entry\src\main\ets\*.ets,entry\src\main\ets\**\*.ets -Patter
 # 3. 确认构建配置
 Select-String -Path entry\build-profile.json5 -Pattern "abiFilters|obfuscation|enable"
 ```
+
+## 六（补充 4）、1.0.3 出包记录（2026-11-30）
+
+- **产物**：`build/outputs/release/photocraft-release-signed.app`（31,174,873 B / 29.73 MB，18:20 构建）
+- **版本**：versionCode **1000009** / versionName **1.0.3**（商城已上架 1.0.2 收口包 versionCode 1000008 严格递增）；module.json debug=false、buildMode=release；pack.info bundleType=app、deviceType phone/tablet/2in1
+- **名称**：应用名统一为 **ArtPhoto**（桌面名、首页顶栏、关于页、隐私政策与用户协议均同步）
+- **验签**：`hap-sign-tool verify-app` success，SHA-256 digest true；叶子证书 `王伟(2055154120909686977),Release`（2026-10-16 ~ 2029-10-16）；Profile 绑定 com.kwin.photocraft（artphotoRelease.p7b，type=release）
+- **自检**：无 requestPermissions；abc 含 ArtPhoto/王伟/344922772@qq.com/insightIntent/EntryFormAbility；ArtsCompare/ArtsPhoto/NetworkKit/http/https/analytics/PrivacyGate 均零残留；HAP 内 6 个 .so 齐全（arm64-v8a + x86_64 × libc++_shared/libentry/libphotocraft_core）
+- **构建修复**：删除 `entry/libs/arm64-v8a/libentry.so`（ohosTest 测试用 prebuilt，与 release CMake 产物重复触发 `00306049`）；HAP 内 libentry.so 由 stripped_native_libs 正常打入
+- **回归**：同源代码 debug 包真机 BRE-AL80 151/151 hypium PASS（2026-11-30）
+- **报告与证据**：`verify-artifacts/1.0.3-20261130/REPORT.md`
+- **提审**：上传前确认包名/证书未被改动；隐私政策公网 URL 仍为人工阻断项；AGC 应用名称需同步为 ArtPhoto

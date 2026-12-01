@@ -82,7 +82,7 @@ use render::in_blend_space;
 use render::render_tiled_with;
 pub(crate) use render::visible_layers;
 pub use render::{
-    BAND_PIXELS, MAX_RENDER_PIXELS, band_rows_for, cmyk_space, composite_to_surface, flatten, flatten_to_surface, render, render_bands, render_layer,
+    BAND_PIXELS, MAX_RENDER_PIXELS, band_rows_for, cmyk_space, composite_to_surface, composite_to_surface_interruptible, flatten, flatten_to_surface, render, render_bands, render_layer,
     render_layer_in, render_tiled,
 };
 
@@ -158,6 +158,8 @@ impl Buffer {
 
 #[cfg(test)]
 mod soft_shape_tests;
+#[cfg(test)]
+mod filter_layer_tests;
 #[cfg(test)]
 mod stroke_tests;
 #[cfg(test)]

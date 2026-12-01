@@ -1,7 +1,7 @@
 use super::composite::composite_stack_at;
 use super::content::RENDER_TILE;
 use super::ctx::{Ctx, RenderVectorMasks, prepare_effects, prepare_tones};
-use super::{Buffer, Document, Layer, Rect, Surface, adjust, advanced, cmyk, multichannel, native, native_lab, pattern, psblend};
+use super::{Buffer, Document, Layer, LayerContent, Rect, Surface, adjust, advanced, cmyk, multichannel, native, native_lab, pattern, psblend};
 
 /// Every layer the compositor draws, groups before their children: hidden layers and everything
 /// inside hidden groups are left out.
@@ -17,6 +17,37 @@ pub(crate) fn visible_layers(layers: &[Layer]) -> Vec<&Layer> {
     let mut out = Vec::new();
     rec(layers, &mut out);
     out
+}
+
+fn filter_layer_active(layer: &Layer) -> bool {
+    layer.visible
+        && layer.opacity * layer.fill_opacity > 0.0
+        && !layer.mask.as_ref().is_some_and(|mask| {
+            mask.enabled
+                && mask.density >= 1.0
+                && mask.surface.tile_count() == 0
+                && mask.surface.default_pixel().first().is_some_and(|value| *value <= 0.0)
+        })
+}
+
+pub(crate) fn has_active_filter_layers(layers: &[Layer]) -> bool {
+    fn visit(layers: &[Layer]) -> bool {
+        for layer in layers.iter().filter(|layer| filter_layer_active(layer)) {
+            match &layer.content {
+                LayerContent::Filter(filters) if filters.iter().any(|entry| entry.visible && entry.opacity > 0.0) => return true,
+                LayerContent::Filter(_) => {}
+                _ => {
+                    if let Some(children) = layer.children()
+                        && visit(children)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    visit(layers)
 }
 
 /// Composite the whole document over `rect`, in parallel 256² tiles on
@@ -38,6 +69,62 @@ pub fn render_tiled(doc: &Document, rect: Rect, tile: i32) -> Buffer {
 }
 
 pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx) -> Buffer {
+    if !rect.is_empty() && has_active_filter_layers(&doc.layers) && !cx.canvas.is_empty() {
+        let padding = filter_padding(&doc.layers);
+        let area = padding.map_or(cx.canvas, |px| rect.inflate(px).intersect(&cx.canvas));
+        if area != rect {
+            if area.size().area() > MAX_RENDER_PIXELS {
+                if padding.is_none() || rect.height() <= 1 {
+                    return Buffer::transparent(rect);
+                }
+                let middle = rect.y0 + (rect.height() / 2) as i32;
+                let top = render_tiled_with(doc, Rect::new(rect.x0, rect.y0, rect.x1, middle), tile, cx);
+                let bottom = render_tiled_with(doc, Rect::new(rect.x0, middle, rect.x1, rect.y1), tile, cx);
+                let mut out = Buffer::transparent(rect);
+                out.px[..top.px.len()].copy_from_slice(&top.px);
+                out.px[top.px.len()..].copy_from_slice(&bottom.px);
+                return out;
+            }
+            let rendered = render_tiled_impl(doc, area, tile, cx);
+            let overlap = rect.intersect(&area);
+            let mut out = Buffer::transparent(rect);
+            if !overlap.is_empty() && !rendered.rect.is_empty() {
+                let w = overlap.width() as usize;
+                for y in overlap.y0..overlap.y1 {
+                    let src = ((y - area.y0) as usize) * area.width() as usize + (overlap.x0 - area.x0) as usize;
+                    let dst = ((y - rect.y0) as usize) * rect.width() as usize + (overlap.x0 - rect.x0) as usize;
+                    out.px[dst..dst + w].copy_from_slice(&rendered.px[src..src + w]);
+                }
+            }
+            return out;
+        }
+    }
+    render_tiled_impl(doc, rect, tile, cx)
+}
+
+fn filter_padding(layers: &[Layer]) -> Option<i32> {
+    fn visit(layers: &[Layer], padding: &mut i64) -> bool {
+        for layer in layers.iter().filter(|layer| filter_layer_active(layer)) {
+            if let LayerContent::Filter(filters) = &layer.content {
+                for entry in filters.iter().filter(|entry| entry.visible && entry.opacity > 0.0) {
+                    match entry.filter.halo() {
+                        photocraft_algo::Halo::Radius(px) => *padding += i64::from(px),
+                        photocraft_algo::Halo::Bounds => return false,
+                    }
+                }
+            } else if let Some(children) = layer.children()
+                && !visit(children, padding)
+            {
+                return false;
+            }
+        }
+        true
+    }
+    let mut padding = 0;
+    if visit(layers, &mut padding) { Some(padding.clamp(0, i32::MAX as i64) as i32) } else { None }
+}
+
+fn render_tiled_impl(doc: &Document, rect: Rect, tile: i32, cx: &Ctx) -> Buffer {
     let tile = tile.max(1);
     // Lab documents mix Normal blending in CIELAB, as Photoshop does (psblend::LAB_MIX); 32-bit
     // documents don't clip Add / Divide or Hue / Saturation / Color / Luminosity at 1 (psblend::HDR).
@@ -49,16 +136,19 @@ pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx)
     if rect.is_empty() {
         return Buffer::transparent(rect);
     }
+    let filtered = has_active_filter_layers(&doc.layers);
     // Refuse rects too large to hold: an empty buffer, not an allocation failure.
     if u64::from(rect.width()) * u64::from(rect.height()) > MAX_RENDER_PIXELS {
         return Buffer::transparent(Rect::EMPTY);
     }
+    // Neighbourhood filters need the same backdrop across tile and band edges.
+    let tile = if filtered { i32::try_from(rect.width().max(rect.height())).unwrap_or(i32::MAX) } else { tile };
     // A CMYK stack with adjustment layers the inks carry exactly composites on its inks.
-    if let Some(buf) = native::render_cmyk(doc, rect, tile) {
+    if !filtered && let Some(buf) = native::render_cmyk(doc, rect, tile) {
         return buf;
     }
     // A Lab stack with adjustment layers that work on L, a and b composites on its stored values.
-    if let Some(buf) = native_lab::render_lab(doc, rect, tile) {
+    if !filtered && let Some(buf) = native_lab::render_lab(doc, rect, tile) {
         return buf;
     }
     cx.set_fx_clip(rect);
@@ -164,13 +254,20 @@ pub const BAND_PIXELS: u64 = 8 << 20;
 /// a band render in parallel). Peak memory is one band instead of the whole composite, so huge
 /// documents can be exported or displayed without a full-size float copy. `band_rows` of 0 picks
 /// about [`BAND_PIXELS`] per band; bands are whole multiples of [`RENDER_TILE`] rows.
-pub fn render_bands<E>(doc: &Document, rect: Rect, band_rows: i32, mut sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
+pub fn render_bands<E>(doc: &Document, rect: Rect, band_rows: i32, sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
+    render_bands_with(doc, rect, band_rows, None, sink)
+}
+
+fn render_bands_with<E>(doc: &Document, rect: Rect, band_rows: i32, interrupt: Option<&photocraft_raster::Interrupt>, mut sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
     if rect.is_empty() {
         return Ok(());
     }
     // Keep prepared pixels and compiled vector masks across bands without retaining any rendered band.
     let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(doc.pixel_format().mode);
-    let cx = Ctx::for_doc(doc, &patterns);
+    let cx = Ctx::for_doc_with_interrupt(doc, &patterns, interrupt);
+    if has_active_filter_layers(&doc.layers) && filter_padding(&doc.layers).is_none() {
+        return sink(render_tiled_with(doc, rect, RENDER_TILE, &cx));
+    }
     let rows = band_rows_for(rect.width(), band_rows);
     let mut y = rect.y0;
     while y < rect.y1 {
@@ -208,28 +305,58 @@ pub fn flatten_to_surface(doc: &Document, fmt: photocraft_color::PixelFormat, ba
 
 /// [`flatten_to_surface`] over `rect` only (the rest of the surface stays empty).
 pub fn composite_to_surface(doc: &Document, rect: Rect, fmt: photocraft_color::PixelFormat, background: Option<[f32; 3]>) -> Surface {
+    composite_to_surface_impl(doc, rect, fmt, background, None).0
+}
+
+/// Banded [`composite_to_surface`] that returns `None` when `ctl` is cancelled between bands.
+pub fn composite_to_surface_interruptible(
+    doc: &Document,
+    rect: Rect,
+    fmt: photocraft_color::PixelFormat,
+    background: Option<[f32; 3]>,
+    ctl: &photocraft_raster::Interrupt,
+) -> Option<Surface> {
+    let (surface, cancelled) = composite_to_surface_impl(doc, rect, fmt, background, Some(ctl));
+    (!cancelled).then_some(surface)
+}
+
+fn composite_to_surface_impl(
+    doc: &Document,
+    rect: Rect,
+    fmt: photocraft_color::PixelFormat,
+    background: Option<[f32; 3]>,
+    ctl: Option<&photocraft_raster::Interrupt>,
+) -> (Surface, bool) {
+    if ctl.is_some_and(photocraft_raster::Interrupt::cancelled) {
+        return (Surface::new(fmt), true);
+    }
     let paper = background.is_some_and(|bg| bg == [1.0; 3]);
-    if (background.is_none() || paper)
+    if ctl.is_none() && (background.is_none() || paper)
         && let Some(s) = native::flatten_cmyk(doc, rect, fmt, paper)
     {
-        return s;
+        return (s, false);
     }
-    if (background.is_none() || paper)
+    if ctl.is_none() && (background.is_none() || paper)
         && let Some(s) = native_lab::flatten_lab(doc, rect, fmt, paper)
     {
-        return s;
+        return (s, false);
     }
     let space = cmyk_space(doc);
     let to_cmyk = fmt.mode == photocraft_color::ColorMode::Cmyk && doc.mode == photocraft_color::ColorMode::Cmyk;
-    if to_cmyk && cmyk::renders_inks(doc) {
-        return composite_inks_to_surface(doc, rect, fmt, background, space.as_ref());
+    if ctl.is_none() && to_cmyk && cmyk::renders_inks(doc) {
+        return (composite_inks_to_surface(doc, rect, fmt, background, space.as_ref()), false);
     }
     // The composite separates back to CMYK through the document's own profile, the one its
     // pixels were read through.
     let mut s = Surface::new(fmt);
     let n = fmt.channels();
     let empty = s.default_pixel();
-    let _ = render_bands(doc, rect, 0, |band| -> Result<(), ()> {
+    let mut cancelled = false;
+    let _ = render_bands_with(doc, rect, 0, ctl, |band| -> Result<(), ()> {
+        if ctl.is_some_and(photocraft_raster::Interrupt::cancelled) {
+            cancelled = true;
+            return Err(());
+        }
         let band = match background {
             Some(bg) => band.over_background(bg),
             None => band,
@@ -249,7 +376,7 @@ pub fn composite_to_surface(doc: &Document, rect: Rect, fmt: photocraft_color::P
         Ok(())
     });
     s.prune();
-    s
+    (s, cancelled || ctl.is_some_and(photocraft_raster::Interrupt::cancelled))
 }
 
 /// One CMYK pixel's output channels into `data`: its inks (over `paper` when given) and alpha.
@@ -327,6 +454,7 @@ pub fn render_layer(layer: &Layer, rect: Rect) -> Buffer {
             tone_luts: prepare_tones(std::slice::from_ref(layer), 0),
             doc: None,
             layer_keys: Default::default(),
+            interrupt: None,
         },
         advanced::Scope::ROOT,
     );

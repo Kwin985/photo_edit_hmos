@@ -351,8 +351,8 @@ pub(super) fn path_to_selection(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mode = match p.get("mode") {
         None => SelectionMode::Replace,
-        Some(Value::String(v)) if matches!(v.as_str(), "replace" | "add" | "subtract" | "intersect") => SelectionMode::parse(v),
-        _ => return Err(bad("path.toSelection", "`mode` must be replace, add, subtract or intersect")),
+        Some(Value::String(v)) if matches!(v.as_str(), "replace" | "add" | "subtract" | "intersect" | "xor") => SelectionMode::parse(v),
+        _ => return Err(bad("path.toSelection", "`mode` must be replace, add, subtract, intersect or xor")),
     };
     let area = s.active().ok_or(EngineError::NoDocument)?.doc.bounds();
     let mut mask = vector::fill_rasterizer(&path, vector::DEFAULT_TOLERANCE).render(area);

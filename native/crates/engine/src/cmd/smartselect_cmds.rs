@@ -107,6 +107,8 @@ fn quick_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let size = f(p, "size", 30.0).clamp(1.0, 5000.0);
     let m = match p.get("mode").and_then(Value::as_str).unwrap_or("add") {
         "subtract" => SelectionMode::Subtract,
+        "intersect" => SelectionMode::Intersect,
+        "xor" => SelectionMode::Xor,
         "replace" | "new" => SelectionMode::Replace,
         _ => SelectionMode::Add,
     };

@@ -60,6 +60,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) doc: Option<&'a Document>,
     /// Effect-map identities of this render's document layers (see [`LayerKeys`]).
     pub(crate) layer_keys: LayerKeys,
+    pub(crate) interrupt: Option<&'a photocraft_raster::Interrupt<'a>>,
 }
 
 /// Memo of [`layer_identity`] for the layers of the document being rendered. The identity depends
@@ -116,6 +117,10 @@ fn doc_layer_addresses(doc: &Document) -> std::collections::HashSet<usize> {
 
 impl<'a> Ctx<'a> {
     pub(crate) fn for_doc(doc: &'a Document, patterns: &'a pattern::PreparedPatterns<'a>) -> Self {
+        Self::for_doc_with_interrupt(doc, patterns, None)
+    }
+
+    pub(crate) fn for_doc_with_interrupt(doc: &'a Document, patterns: &'a pattern::PreparedPatterns<'a>, interrupt: Option<&'a photocraft_raster::Interrupt>) -> Self {
         Self {
             doc: Some(doc),
             canvas: doc.bounds(),
@@ -130,6 +135,7 @@ impl<'a> Ctx<'a> {
             fx_over_budget: fx_over_budget(&doc.layers, doc.bounds()),
             layer_keys: Default::default(),
             tone_luts: prepare_tones(&doc.layers, 0),
+            interrupt,
         }
     }
 

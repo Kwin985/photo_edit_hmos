@@ -4,10 +4,34 @@
  * 与 Document.test.ets 同口径：内存文档 + finally close，不依赖设备 UI。
  */
 import { describe, it, expect } from '@ohos/hypium';
+import { image } from '@kit.ImageKit';
 import {
   Engine, DocumentInfo, LayerInfo, LayerMaskInfo, SelectionInfo,
-  LevelsAdjustmentInfo, CurvesAdjustmentInfo, CurvePointInfo
+  LevelsAdjustmentInfo, CurvesAdjustmentInfo, CurvePointInfo, HueRangeInfo, defaultSelectiveAdjustments, BlendIfRangeInfo
 } from '../../../main/ets/engine/Engine';
+
+interface FilterParamsSpec {
+  filter: string;
+  radius?: number;
+}
+
+interface FilterLayerSpec {
+  filter: FilterParamsSpec;
+  blend: string;
+  opacity: number;
+  visible: boolean;
+}
+
+interface FilterLayerUpdate {
+  filters: FilterLayerSpec[];
+}
+
+interface DecodedPng {
+  width: number;
+  height: number;
+  stride: number;
+  pixels: ArrayBuffer;
+}
 
 function messageOf(action: () => void): string {
   try {
@@ -89,6 +113,22 @@ function pixelsEqual(left: ArrayBuffer, right: ArrayBuffer): boolean {
     }
   }
   return true;
+}
+
+async function decodePng(bytes: ArrayBuffer): Promise<DecodedPng> {
+  const source: image.ImageSource = await image.createImageSource(bytes);
+  const map: image.PixelMap = await source.createPixelMap({
+    desiredPixelFormat: image.PixelMapFormat.RGBA_8888
+  });
+  try {
+    const info: image.ImageInfo = map.getImageInfoSync();
+    const pixels: ArrayBuffer = new ArrayBuffer(map.getPixelBytesNumber());
+    map.readAllPixelsToBufferSync(pixels);
+    return { width: info.size.width, height: info.size.height, stride: info.stride, pixels };
+  } finally {
+    map.release();
+    source.release();
+  }
 }
 
 export default function advancedTest() {
@@ -292,6 +332,75 @@ export default function advancedTest() {
       });
     });
 
+    it('asyncRenderMatchesSyncAndDropsSupersededRequests', 0, async () => {
+      await withDocumentAsync(160, 120, 'async-render', async (id: number) => {
+        const syncPreview = Engine.preview(id, 64);
+        const preview = await Engine.previewAsync(id, 64);
+        expect(pixelsEqual(preview, syncPreview)).assertTrue();
+
+        const syncPixels = Engine.renderPixels(id, 8, 12, 40, 36);
+        const pixels = await Engine.renderPixelsAsync(id, 8, 12, 40, 36);
+        expect(pixelsEqual(pixels, syncPixels)).assertTrue();
+
+        const stalePreview = Engine.previewAsync(id, 32);
+        const latestPreview = Engine.previewAsync(id, 64);
+        expect((await stalePreview).byteLength).assertEqual(0);
+        expect(pixelsEqual(await latestPreview, syncPreview)).assertTrue();
+
+        const stalePixels = Engine.renderPixelsAsync(id, 0, 0, 20, 20);
+        const latestPixels = Engine.renderPixelsAsync(id, 8, 12, 40, 36);
+        expect((await stalePixels).byteLength).assertEqual(0);
+        expect(pixelsEqual(await latestPixels, syncPixels)).assertTrue();
+      });
+    });
+
+    it('asyncRenderCancellationIsScopedToDocumentAndChannel', 0, async () => {
+      await withDocumentAsync(160, 120, 'async-render-a', async (a: number) => {
+        const createdB = Engine.newDocument(160, 120, 'async-render-b');
+        try {
+          const b = createdB.id;
+          const syncA = Engine.preview(a, 64);
+          const syncB = Engine.preview(b, 64);
+          const staleA = Engine.previewAsync(a, 32);
+          const latestB = Engine.previewAsync(b, 64);
+          const latestA = Engine.previewAsync(a, 64);
+          expect((await staleA).byteLength).assertEqual(0);
+          expect(pixelsEqual(await latestA, syncA)).assertTrue();
+          expect(pixelsEqual(await latestB, syncB)).assertTrue();
+
+          const concurrentPreview = Engine.previewAsync(a, 64);
+          const concurrentPixels = Engine.renderPixelsAsync(a, 8, 12, 40, 36);
+          expect(pixelsEqual(await concurrentPreview, syncA)).assertTrue();
+          expect((await concurrentPixels).byteLength).assertEqual(40 * 36 * 4);
+
+          const pixelsB = Engine.renderPixels(b, 4, 6, 40, 36);
+          const pixelsA = Engine.renderPixels(a, 0, 0, 20, 20);
+          const pixelsFromA = Engine.renderPixelsAsync(a, 0, 0, 20, 20);
+          const latestPixelsB = Engine.renderPixelsAsync(b, 4, 6, 40, 36);
+          expect(pixelsEqual(await pixelsFromA, pixelsA)).assertTrue();
+          expect(pixelsEqual(await latestPixelsB, pixelsB)).assertTrue();
+
+          const pending = Engine.renderPixelsAsync(a, 8, 12, 40, 36);
+          const invalid = await messageOfAsync(async () => {
+            await Engine.renderPixelsAsync(a, 0, 0, 0, 20);
+          });
+          expect(invalid.indexOf('invalid or oversized render rectangle') >= 0).assertTrue();
+          expect((await pending).byteLength).assertEqual(40 * 36 * 4);
+        } finally {
+          Engine.close(createdB.id);
+        }
+      });
+    });
+
+    it('closeCancelsPendingAsyncRenders', 0, async () => {
+      const created = Engine.newDocument(256, 256, 'async-render-close');
+      const preview = Engine.previewAsync(created.id, 256);
+      const pixels = Engine.renderPixelsAsync(created.id, 0, 0, 128, 128);
+      Engine.close(created.id);
+      expect((await preview).byteLength).assertEqual(0);
+      expect((await pixels).byteLength).assertEqual(0);
+    });
+
     it('exportPngReturnsBytes', 0, async () => {
       await withDocumentAsync(40, 30, 'export', async (id: number) => {
         const png: ArrayBuffer = await Engine.exportImage(id, 'png', 90);
@@ -321,6 +430,130 @@ export default function advancedTest() {
         expect(Engine.revision(id)).assertEqual(before + 1);
         Engine.undo(id);
         expect(Engine.revision(id)).assertEqual(before + 2);
+      });
+    });
+  });
+
+  describe('BlendIfTest', () => {
+    it('blendIfRoundTripPixelsValidationNoopAndHistory', 0, () => {
+      withDocument(32, 24, 'blend-if-api', (id: number) => {
+        const layerId: number = Engine.info(id).layers[0].id;
+        const initial = Engine.layerBlendIfGet(id, layerId);
+        expect(initial.supported).assertTrue();
+        expect(initial.channels.join(',')).assertEqual('Gray,Red,Green,Blue');
+        expect(initial.ranges[0].thisLayer.join(',')).assertEqual('0,0,255,255');
+        const before: ArrayBuffer = Engine.renderPixels(id, 0, 0, 32, 24);
+
+        const ranges: BlendIfRangeInfo[] = initial.ranges.map((range: BlendIfRangeInfo) => {
+          const copy: BlendIfRangeInfo = {
+            thisLayer: range.thisLayer.slice(),
+            underlying: range.underlying.slice()
+          };
+          return copy;
+        });
+        ranges[0].thisLayer = [0, 0, 254, 254];
+        ranges[1].underlying = [16, 32, 220, 240];
+        Engine.setLayerBlendIf(id, layerId, JSON.stringify({ ranges }));
+        const edited = Engine.layerBlendIfGet(id, layerId);
+        expect(edited.ranges[0].thisLayer.join(',')).assertEqual('0,0,254,254');
+        expect(edited.ranges[1].underlying.join(',')).assertEqual('16,32,220,240');
+        expect(pixelsEqual(Engine.renderPixels(id, 0, 0, 32, 24), before)).assertFalse();
+
+        const revision: number = Engine.revision(id);
+        Engine.setLayerBlendIf(id, layerId, JSON.stringify({ ranges }));
+        expect(Engine.revision(id)).assertEqual(revision);
+        const invalid = messageOf(() => {
+          Engine.setLayerBlendIf(id, layerId, '{"ranges":[{"thisLayer":[80,40,200,220],"underlying":[0,0,255,255]}]}');
+        });
+        expect(invalid.indexOf('blackLow') >= 0).assertTrue();
+        expect(Engine.revision(id)).assertEqual(revision);
+
+        Engine.undo(id);
+        expect(Engine.layerBlendIfGet(id, layerId).ranges[0].thisLayer.join(',')).assertEqual('0,0,255,255');
+        Engine.redo(id);
+        expect(Engine.layerBlendIfGet(id, layerId).ranges[0].thisLayer.join(',')).assertEqual('0,0,254,254');
+        Engine.setLayerBlendIf(id, layerId, JSON.stringify({ ranges: [] }));
+        expect(Engine.layerBlendIfGet(id, layerId).ranges[0].thisLayer.join(',')).assertEqual('0,0,255,255');
+      });
+    });
+  });
+
+  describe('FilterLayerExportTest', () => {
+    it('filterLayerCreateEditUndoAndInvalidEdit', 0, () => {
+      withDocument(64, 48, 'filter-layer-api', (id: number) => {
+        const backgroundId: number = Engine.info(id).layers[0].id;
+        Engine.paintStroke(id, backgroundId,
+          '{"size":12,"hardness":1,"opacity":1,"flow":1,"spacing":0.1,"pressureSize":false,"erase":false,"color":[0,0,0,1]}',
+          '[{"x":16,"y":24},{"x":48,"y":24}]');
+        const before: ArrayBuffer = Engine.renderPixels(id, 0, 0, 64, 48);
+        const created = Engine.filterLayerCreate(id, backgroundId,
+          '{"filter":{"filter":"gaussianBlur","radius":2},"blend":"Normal","opacity":1}');
+        const layerId: number = created.layerId;
+        const initial = Engine.filterLayerGet(id, layerId);
+        expect(initial.filters.length).assertEqual(1);
+        expect(initial.filters[0].blend).assertEqual('Normal');
+        expect(initial.opacity).assertEqual(1);
+        expect(pixelsEqual(Engine.renderPixels(id, 0, 0, 64, 48), before)).assertFalse();
+
+        const update: FilterLayerUpdate = {
+          filters: [
+            { filter: { filter: 'gaussianBlur', radius: 3 }, blend: 'Screen', opacity: 0.5, visible: true },
+            { filter: { filter: 'invert' }, blend: 'Normal', opacity: 0.25, visible: false }
+          ]
+        };
+        Engine.filterLayerSet(id, layerId, JSON.stringify(update));
+        const edited = Engine.filterLayerGet(id, layerId);
+        expect(edited.filters.length).assertEqual(2);
+        expect(edited.filters[0].blend).assertEqual('Screen');
+        expect(edited.filters[0].opacity).assertEqual(0.5);
+        expect(edited.filters[1].visible).assertFalse();
+
+        const revision: number = Engine.revision(id);
+        const message = messageOf(() => {
+          Engine.filterLayerSet(id, layerId, '{"filters":[]}');
+        });
+        expect(message.indexOf('at least one filter') >= 0).assertTrue();
+        expect(Engine.revision(id)).assertEqual(revision);
+        expect(Engine.filterLayerGet(id, layerId).filters.length).assertEqual(2);
+
+        Engine.undo(id);
+        expect(Engine.info(id).layers.length).assertEqual(2);
+        expect(Engine.filterLayerGet(id, layerId).filters.length).assertEqual(1);
+        Engine.undo(id);
+        expect(Engine.info(id).layers.length).assertEqual(1);
+        expect(pixelsEqual(Engine.renderPixels(id, 0, 0, 64, 48), before)).assertTrue();
+        Engine.redo(id);
+        expect(Engine.info(id).layers.length).assertEqual(2);
+      });
+    });
+
+    it('scaledPngHonorsMaxSideWithoutUpscaling', 0, async () => {
+      await withDocumentAsync(80, 40, 'scaled-export', async (id: number) => {
+        const scaled: ArrayBuffer = await Engine.exportImage(id, 'png', 90, 20);
+        const head = new Uint8Array(scaled);
+        expect(head[0]).assertEqual(0x89);
+        expect(head[1]).assertEqual(0x50);
+        const width: number = (head[16] << 24) | (head[17] << 16) | (head[18] << 8) | head[19];
+        const height: number = (head[20] << 24) | (head[21] << 16) | (head[22] << 8) | head[23];
+        expect(width).assertEqual(20);
+        expect(height).assertEqual(10);
+        const noUpscale: DecodedPng = await decodePng(await Engine.exportImage(id, 'png', 90, 1000));
+        const full: DecodedPng = await decodePng(await Engine.exportImage(id, 'png', 90));
+        expect(noUpscale.width).assertEqual(80);
+        expect(noUpscale.height).assertEqual(40);
+        expect(noUpscale.width).assertEqual(full.width);
+        expect(noUpscale.height).assertEqual(full.height);
+        expect(noUpscale.stride).assertEqual(full.stride);
+        expect(pixelsEqual(noUpscale.pixels, full.pixels)).assertTrue();
+      });
+    });
+
+    it('scaledPsdExportIsRejected', 0, async () => {
+      await withDocumentAsync(40, 30, 'scaled-psd', async (id: number) => {
+        const message = await messageOfAsync(async () => {
+          await Engine.exportImage(id, 'psd', 90, 20);
+        });
+        expect(message.indexOf('does not support scaled output') >= 0).assertTrue();
       });
     });
   });
@@ -609,6 +842,68 @@ export default function advancedTest() {
       });
     });
 
+    it('adjustmentUsesSelectionAsEditableMask', 0, () => {
+      withDocument(60, 40, 'adj-local-mask', (id: number) => {
+        const before: ArrayBuffer = Engine.renderPixels(id, 0, 0, 60, 40);
+        Engine.select(id, '{"kind":"rect","x0":10,"y0":10,"x1":30,"y1":30}');
+        Engine.addAdjustment(id, 'invert', '{}');
+        const layerId: number = findAdjustmentLayerId(Engine.info(id));
+        const mask: LayerMaskInfo = Engine.layerMaskGet(id, layerId);
+        expect(mask.present).assertTrue();
+        expect(Engine.selectionInfo(id).active).assertFalse();
+
+        const pixel = (pixels: ArrayBuffer, x: number, y: number): number => {
+          return new Uint8Array(pixels)[(y * 60 + x) * 4];
+        };
+        const local: ArrayBuffer = Engine.renderPixels(id, 0, 0, 60, 40);
+        expect(pixel(before, 20, 20)).assertEqual(255);
+        expect(pixel(local, 20, 20)).assertEqual(0);
+        expect(pixel(local, 40, 20)).assertEqual(255);
+
+        const zeroMask: LayerMaskInfo = Engine.layerMaskSet(id, layerId, '{"density":0}');
+        expect(zeroMask.present).assertTrue();
+        expect(zeroMask.enabled).assertTrue();
+        expect(zeroMask.density).assertEqual(0);
+        const zeroPixels: ArrayBuffer = Engine.renderPixels(id, 0, 0, 60, 40);
+        const zeroBytes: Uint8Array = new Uint8Array(zeroPixels);
+        let zeroMismatch: number = 0;
+        for (let i: number = 0; i < zeroBytes.length; i++) {
+          const expected: number = i % 4 === 3 ? 255 : 0;
+          if (zeroBytes[i] !== expected) {
+            zeroMismatch++;
+          }
+        }
+        expect(zeroMismatch).assertEqual(0);
+
+        const fullMask: LayerMaskInfo = Engine.layerMaskSet(id, layerId, '{"density":1}');
+        expect(fullMask.density).assertEqual(1);
+        expect(pixelsEqual(Engine.renderPixels(id, 0, 0, 60, 40), local)).assertTrue();
+
+        const halfMask: LayerMaskInfo = Engine.layerMaskSet(id, layerId, '{"density":0.5}');
+        expect(halfMask.density).assertEqual(0.5);
+        const halfMaskRead: LayerMaskInfo = Engine.layerMaskGet(id, layerId);
+        expect(halfMaskRead.present).assertTrue();
+        expect(halfMaskRead.enabled).assertTrue();
+        expect(halfMaskRead.density).assertEqual(0.5);
+        const half: ArrayBuffer = Engine.renderPixels(id, 0, 0, 60, 40);
+        expect(pixel(half, 20, 20)).assertEqual(0);
+        expect(Math.abs(pixel(half, 40, 20) - 127) <= 2).assertTrue();
+        Engine.undo(id);
+        expect(pixelsEqual(Engine.renderPixels(id, 0, 0, 60, 40), local)).assertTrue();
+
+        const stableRevision: number = Engine.revision(id);
+        const message = messageOf(() => {
+          Engine.layerMaskApply(id, layerId);
+        });
+        expect(message.indexOf('apply layer mask supports pixel layers only') >= 0).assertTrue();
+        expect(Engine.revision(id)).assertEqual(stableRevision);
+        Engine.layerMaskRemove(id, layerId);
+        const unmasked: ArrayBuffer = Engine.renderPixels(id, 0, 0, 60, 40);
+        expect(pixel(unmasked, 20, 20)).assertEqual(0);
+        expect(pixel(unmasked, 40, 20)).assertEqual(0);
+      });
+    });
+
     it('adjustmentRoundTrip', 0, () => {
       withDocument(60, 40, 'adj-read', (id: number) => {
         Engine.addAdjustment(id, 'brightnessContrast', '{"brightness":0.25,"contrast":-0.5}');
@@ -627,6 +922,124 @@ export default function advancedTest() {
         });
         expect(message.indexOf('unsupported adjustment: glow') >= 0).assertTrue();
         expect(Engine.info(id).layers.length).assertEqual(1);
+      });
+    });
+
+    it('whiteBalanceRoundTripEditAndRenders', 0, () => {
+      withDocument(60, 40, 'wb', (id: number) => {
+        const before: ArrayBuffer = Engine.renderPixels(id, 0, 0, 60, 40);
+        Engine.addAdjustment(id, 'whiteBalance', '{"temperature":80,"tint":-15}');
+        const layerId: number = Engine.info(id).layers[0].id;
+        const adjustment = Engine.adjustment(id, layerId);
+        expect(adjustment.type).assertEqual('whiteBalance');
+        expect(adjustment.temperature).assertEqual(80);
+        expect(adjustment.tint).assertEqual(-15);
+        expect(pixelsEqual(Engine.renderPixels(id, 0, 0, 60, 40), before)).assertFalse();
+        Engine.updateAdjustment(id, layerId, '{"temperature":-60,"tint":30}');
+        const updated = Engine.adjustment(id, layerId);
+        expect(updated.temperature).assertEqual(-60);
+        expect(updated.tint).assertEqual(30);
+      });
+    });
+
+    it('colorBalanceChannelMixerAndPhotoFilterRoundTrip', 0, () => {
+      withDocument(60, 40, 'adj-more', (id: number) => {
+        Engine.addAdjustment(id, 'colorBalance', '{"shadows":[10,0,-5],"midtones":[0,20,0],"highlights":[-30,0,15],"preserveLuminosity":true}');
+        const balance = Engine.adjustment(id, Engine.info(id).layers[0].id);
+        expect(balance.type).assertEqual('colorBalance');
+        expect(balance.midtones ? balance.midtones[1] : 0).assertEqual(20);
+        Engine.addAdjustment(id, 'channelMixer', '{"matrix":[[80,20,0,0],[0,100,0,0],[0,0,100,0]],"monochrome":false}');
+        const mixer = Engine.adjustment(id, Engine.info(id).layers[0].id);
+        expect(mixer.type).assertEqual('channelMixer');
+        expect(mixer.matrix ? mixer.matrix[0][1] : 0).assertEqual(20);
+        Engine.addAdjustment(id, 'photoFilter', '{"color":[1.0,0.83,0.28],"density":40,"preserveLuminosity":true}');
+        const filter = Engine.adjustment(id, Engine.info(id).layers[0].id);
+        expect(filter.type).assertEqual('photoFilter');
+        expect(filter.density).assertEqual(40);
+        expect(Engine.info(id).layers.length).assertEqual(4);
+      });
+    });
+
+    it('blackWhiteGradientMapAndColorLookupRoundTrip', 0, () => {
+      withDocument(60, 40, 'adj-color', (id: number) => {
+        const backgroundId: number = Engine.info(id).layers[0].id;
+        Engine.paintStroke(id, backgroundId,
+          '{"size":12,"hardness":1,"opacity":1,"flow":1,"spacing":0.1,"pressureSize":false,"erase":false,"color":[0.8,0.4,0.2,1]}',
+          '[{"x":10,"y":20},{"x":50,"y":20}]');
+        const before: ArrayBuffer = Engine.renderPixels(id, 0, 0, 60, 40);
+        Engine.addAdjustment(id, 'blackWhite', '{"weights":[70,20,50,-10,90,130],"tinted":true,"tintColor":[0.9,0.7,0.5]}');
+        const blackWhite = Engine.adjustment(id, findAdjustmentLayerId(Engine.info(id)));
+        expect(blackWhite.type).assertEqual('blackWhite');
+        expect(blackWhite.weights ? blackWhite.weights[0] : 0).assertEqual(70);
+        expect(blackWhite.tinted).assertTrue();
+        expect(Math.abs((blackWhite.tintColor ? blackWhite.tintColor[1] : 0) - 0.7) < 0.001).assertTrue();
+        expect(pixelsEqual(Engine.renderPixels(id, 0, 0, 60, 40), before)).assertFalse();
+        Engine.updateAdjustment(id, findAdjustmentLayerId(Engine.info(id)), '{"weights":[40,60,40,60,20,80],"tinted":false,"tintColor":[0.882,0.827,0.702]}');
+        expect(Engine.adjustment(id, findAdjustmentLayerId(Engine.info(id))).tinted).assertFalse();
+
+        Engine.addAdjustment(id, 'gradientMap', '{"stops":[{"location":0,"color":[0.1,0.2,0.3]},{"location":1,"color":[0.8,0.7,0.6]}],"reverse":true,"dither":true}');
+        const gradient = Engine.adjustment(id, findAdjustmentLayerId(Engine.info(id)));
+        expect(gradient.type).assertEqual('gradientMap');
+        expect(gradient.gradientStops ? gradient.gradientStops.length : 0).assertEqual(2);
+        expect(gradient.reverse).assertTrue();
+        expect(gradient.dither).assertTrue();
+
+        Engine.addAdjustment(id, 'colorLookup', '{"lut":"dayForNight","lookupTetrahedral":true,"dither":true}');
+        const lookup = Engine.adjustment(id, findAdjustmentLayerId(Engine.info(id)));
+        expect(lookup.type).assertEqual('colorLookup');
+        expect(lookup.lut).assertEqual('dayForNight');
+        expect(lookup.lookupSize).assertEqual(33);
+        expect(lookup.lookupTetrahedral).assertTrue();
+        expect(lookup.dither).assertTrue();
+        Engine.updateAdjustment(id, findAdjustmentLayerId(Engine.info(id)), '{"lut":"warm","lookupTetrahedral":false,"dither":false}');
+        const updated = Engine.adjustment(id, findAdjustmentLayerId(Engine.info(id)));
+        expect(updated.lut).assertEqual('warm');
+        expect(updated.lookupTetrahedral).assertFalse();
+        expect(Engine.info(id).layers.length).assertEqual(4);
+      });
+    });
+
+    it('hueRangesAndSelectiveColorRoundTrip', 0, () => {
+      withDocument(60, 40, 'adj-selective', (id: number) => {
+        const before: ArrayBuffer = Engine.renderPixels(id, 0, 0, 60, 40);
+        const ranges: HueRangeInfo[] = [
+          { hue: 20, saturation: 35, lightness: -10, bounds: [-30, 0, 30, 60] },
+          { hue: -15, saturation: 25, lightness: 5, bounds: [15, 45, 75, 105] },
+          { hue: 0, saturation: 0, lightness: 0, bounds: [75, 105, 135, 165] },
+          { hue: 0, saturation: 0, lightness: 0, bounds: [135, 165, 195, 225] },
+          { hue: 0, saturation: 0, lightness: 0, bounds: [195, 225, 255, 285] },
+          { hue: 0, saturation: 0, lightness: 0, bounds: [255, 285, 315, 345] }
+        ];
+        Engine.addAdjustment(id, 'hueSaturation', JSON.stringify({
+          hue: 0, saturation: 0, lightness: 0, colorize: false, ranges
+        }));
+        const hue = Engine.adjustment(id, findAdjustmentLayerId(Engine.info(id)));
+        expect(hue.hueRanges?.length).assertEqual(6);
+        expect(hue.hueRanges ? hue.hueRanges[0].hue : 0).assertEqual(20);
+        expect(hue.hueRanges ? hue.hueRanges[1].saturation : 0).assertEqual(25);
+        expect(hue.hueRanges ? hue.hueRanges[0].bounds[0] : 0).assertEqual(-30);
+
+        const adjustments: number[][] = defaultSelectiveAdjustments();
+        adjustments[0] = [15, -20, 35, -5];
+        adjustments[6] = [-10, 5, -15, 20];
+        adjustments[8] = [40, 25, -30, 10];
+        Engine.addAdjustment(id, 'selectiveColor', JSON.stringify({ relative: false, adjustments }));
+        const selective = Engine.adjustment(id, findAdjustmentLayerId(Engine.info(id)));
+        expect(selective.type).assertEqual('selectiveColor');
+        expect(selective.selectiveRelative).assertFalse();
+        expect(selective.selectiveAdjustments?.length).assertEqual(9);
+        expect(selective.selectiveAdjustments ? selective.selectiveAdjustments[0][1] : 0).assertEqual(-20);
+        expect(selective.selectiveAdjustments ? selective.selectiveAdjustments[8][2] : 0).assertEqual(-30);
+        expect(pixelsEqual(Engine.renderPixels(id, 0, 0, 60, 40), before)).assertFalse();
+
+        adjustments[6] = [5, -10, 20, -30];
+        Engine.updateAdjustment(id, findAdjustmentLayerId(Engine.info(id)),
+          JSON.stringify({ method: 'absolute', whites: adjustments[6] }));
+        const updated = Engine.adjustment(id, findAdjustmentLayerId(Engine.info(id)));
+        expect(updated.selectiveRelative).assertFalse();
+        expect(updated.selectiveAdjustments ? updated.selectiveAdjustments[6][3] : 0).assertEqual(-30);
+        expect(updated.selectiveAdjustments ? updated.selectiveAdjustments[0][0] : 0).assertEqual(15);
+        expect(Engine.info(id).layers.length).assertEqual(3);
       });
     });
 
@@ -823,6 +1236,9 @@ export default function advancedTest() {
         expect(meta.depth.length > 0).assertTrue();
         expect(meta.selection).assertFalse();
         expect(meta.iccBytes).assertEqual(0);
+        expect(meta.iccName).assertEqual('');
+        expect(meta.iccColorSpace).assertEqual('');
+        expect(meta.iccManaged).assertFalse();
         expect(meta.xmp).assertFalse();
         expect(meta.exif === undefined).assertTrue();
       } finally {

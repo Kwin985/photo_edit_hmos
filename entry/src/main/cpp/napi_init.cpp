@@ -33,6 +33,7 @@ PcBuffer *pc_redo_steps(void *session, uint64_t id, uint32_t steps);
 PcBuffer *pc_close(void *session, uint64_t id);
 PcBuffer *pc_info(void *session, uint64_t id);
 PcBuffer *pc_preview_size(void *session, uint64_t id, uint32_t max_side, uint32_t *width, uint32_t *height);
+PcBuffer *pc_preview_buffer(void *session, uint64_t id, uint32_t max_side, PcBuffer **out);
 PcBuffer *pc_preview(void *session, uint64_t id, uint32_t max_side, uint8_t *out, size_t capacity);
 PcBuffer *pc_layer_thumbnail(void *session, uint64_t id, uint64_t layer, uint32_t side, PcBuffer **out);
 PcBuffer *pc_render(void *session, uint64_t id, int32_t x, int32_t y, int32_t w, int32_t h, PcBuffer **out);
@@ -51,14 +52,20 @@ PcBuffer *pc_vector_path_edit(void *session, uint64_t id, const uint8_t *params,
 PcBuffer *pc_vector_path_rasterize(void *session, uint64_t id, const uint8_t *params, size_t params_len);
 PcBuffer *pc_vector_path_to_selection(void *session, uint64_t id, const uint8_t *params, size_t params_len);
 PcBuffer *pc_cutout_remove_background(void *session, uint64_t id, const uint8_t *params, size_t params_len);
+PcBuffer *pc_cutout(void *session, uint64_t id, const uint8_t *params, size_t params_len);
 PcBuffer *pc_font_register(const uint8_t *data, size_t data_len);
 PcBuffer *pc_text_create(void *session, uint64_t id, const uint8_t *params, size_t params_len);
 PcBuffer *pc_layer_edit_get(void *session, uint64_t id, uint64_t layer);
 PcBuffer *pc_layer_edit_apply(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
+PcBuffer *pc_filter_layer_create(void *session, uint64_t id, uint64_t above, const uint8_t *params, size_t params_len);
+PcBuffer *pc_filter_layer_get(void *session, uint64_t id, uint64_t layer);
+PcBuffer *pc_filter_layer_set(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
 PcBuffer *pc_layer_visible(void *session, uint64_t id, uint64_t layer, bool visible);
 PcBuffer *pc_layer_opacity(void *session, uint64_t id, uint64_t layer, float opacity);
 PcBuffer *pc_layer_fill_opacity(void *session, uint64_t id, uint64_t layer, float opacity);
 PcBuffer *pc_layer_blend(void *session, uint64_t id, uint64_t layer, const uint8_t *mode, size_t mode_len);
+PcBuffer *pc_layer_blend_if_get(void *session, uint64_t id, uint64_t layer);
+PcBuffer *pc_layer_blend_if_set(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
 PcBuffer *pc_layer_create(void *session, uint64_t id, uint64_t above, const uint8_t *name, size_t name_len);
 PcBuffer *pc_layer_rename(void *session, uint64_t id, uint64_t layer, const uint8_t *name, size_t name_len);
 PcBuffer *pc_layer_move(void *session, uint64_t id, uint64_t layer, int32_t delta);
@@ -73,6 +80,7 @@ PcBuffer *pc_adjustment_get(void *session, uint64_t id, uint64_t layer);
 PcBuffer *pc_undo(void *session, uint64_t id);
 PcBuffer *pc_redo(void *session, uint64_t id);
 PcBuffer *pc_export(void *session, uint64_t id, const uint8_t *format, size_t format_len, uint8_t quality, PcBuffer **out);
+PcBuffer *pc_export_scaled(void *session, uint64_t id, const uint8_t *format, size_t format_len, uint8_t quality, uint32_t max_side, PcBuffer **out);
 PcBuffer *pc_layer_effects_get(void *session, uint64_t id, uint64_t layer);
 PcBuffer *pc_layer_effects_apply(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
 PcBuffer *pc_layer_effects_apply_batch(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
@@ -215,7 +223,7 @@ uint64_t GetU64(napi_env env, napi_value value) {
     return 0;
 }
 
-enum class AsyncOp { Open, Export, Filter, Cutout, CopyVisible, Histogram };
+enum class AsyncOp { Open, Export, Filter, Cutout, CutoutSeed, CopyVisible, Histogram, PreviewAsync, RenderPixelsAsync };
 struct FilterJobState;
 
 // 入参在 JS 线程拷入，execute 线程只调 pc_*（Session 已线程安全），complete 回 JS 线程 resolve/reject。
@@ -234,6 +242,12 @@ struct AsyncWork {
     std::string result;
     PcBuffer *bytes = nullptr;
     std::shared_ptr<FilterJobState> filterJob;
+    std::shared_ptr<std::atomic<bool>> renderCancelled;
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t w = 0;
+    int32_t h = 0;
+    uint32_t side = 1024;
 };
 
 struct FilterJobState {
@@ -245,6 +259,40 @@ struct FilterJobState {
 std::mutex g_filterJobsMutex;
 std::unordered_map<uint64_t, std::shared_ptr<FilterJobState>> g_filterJobs;
 uint32_t g_nextFilterJob = 1;
+std::mutex g_renderJobsMutex;
+using RenderJobs = std::unordered_map<uint64_t, std::shared_ptr<std::atomic<bool>>>;
+RenderJobs g_latestPreviews;
+RenderJobs g_latestPixels;
+
+void RegisterRenderJob(RenderJobs &jobs, uint64_t document,
+                       const std::shared_ptr<std::atomic<bool>> &job) {
+    std::lock_guard<std::mutex> lock(g_renderJobsMutex);
+    auto &latest = jobs[document];
+    if (latest != nullptr) {
+        latest->store(true, std::memory_order_release);
+    }
+    latest = job;
+}
+
+void FinishRenderJob(RenderJobs &jobs, uint64_t document,
+                     const std::shared_ptr<std::atomic<bool>> &job) {
+    std::lock_guard<std::mutex> lock(g_renderJobsMutex);
+    auto item = jobs.find(document);
+    if (item != jobs.end() && item->second == job) {
+        jobs.erase(item);
+    }
+}
+
+void CancelDocumentRenderJobs(uint64_t document) {
+    std::lock_guard<std::mutex> lock(g_renderJobsMutex);
+    for (auto *jobs : {&g_latestPreviews, &g_latestPixels}) {
+        auto item = jobs->find(document);
+        if (item != jobs->end()) {
+            item->second->store(true, std::memory_order_release);
+            jobs->erase(item);
+        }
+    }
+}
 
 std::shared_ptr<FilterJobState> RegisterFilterJob(uint64_t &job) {
     std::lock_guard<std::mutex> lock(g_filterJobsMutex);
@@ -296,8 +344,13 @@ void AsyncExecute(napi_env env, void *data) {
                                            w->data.data(), w->data.size()));
             break;
         case AsyncOp::Export:
-            w->result = TakeString(pc_export(session, w->id, reinterpret_cast<const uint8_t *>(w->format.data()), w->format.size(),
-                                             w->quality, &w->bytes));
+            if (w->side == 0) {
+                w->result = TakeString(pc_export(session, w->id, reinterpret_cast<const uint8_t *>(w->format.data()), w->format.size(),
+                                                 w->quality, &w->bytes));
+            } else {
+                w->result = TakeString(pc_export_scaled(session, w->id, reinterpret_cast<const uint8_t *>(w->format.data()), w->format.size(),
+                                                        w->quality, w->side, &w->bytes));
+            }
             break;
         case AsyncOp::Filter:
             w->result = TakeString(pc_filter_apply_with(session, w->id, w->layer,
@@ -308,26 +361,73 @@ void AsyncExecute(napi_env env, void *data) {
             w->result = TakeString(pc_cutout_remove_background(session, w->id,
                                                                reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
             break;
+        case AsyncOp::CutoutSeed:
+            w->result = TakeString(pc_cutout(session, w->id,
+                                            reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
+            break;
         case AsyncOp::CopyVisible:
             w->result = TakeString(pc_copy_visible(session, w->id));
             break;
         case AsyncOp::Histogram:
             w->result = TakeString(pc_histogram(session, w->id));
             break;
+        case AsyncOp::PreviewAsync: {
+            if (w->renderCancelled->load(std::memory_order_acquire)) {
+                w->result = "{\"ok\":true,\"data\":{}}";
+                break;
+            }
+            w->result = TakeString(pc_preview_buffer(session, w->id, w->side, &w->bytes));
+            break;
+        }
+        case AsyncOp::RenderPixelsAsync:
+            if (!w->renderCancelled->load(std::memory_order_acquire)) {
+                w->result = TakeString(pc_render_pixels(session, w->id, w->x, w->y, w->w, w->h, &w->bytes));
+            } else {
+                w->result = "{\"ok\":true,\"data\":{}}";
+            }
+            break;
     }
+}
+
+void ResolveAsyncBytes(napi_env env, napi_deferred deferred, const void *data, size_t length) {
+    napi_value buffer = nullptr;
+    void *out = nullptr;
+    napi_status allocated = napi_create_arraybuffer(env, length, &out, &buffer);
+    if (allocated != napi_ok || buffer == nullptr) {
+        napi_value error = nullptr;
+        napi_create_string_utf8(env, "could not allocate a result buffer", NAPI_AUTO_LENGTH, &error);
+        napi_reject_deferred(env, deferred, error);
+        return;
+    }
+    if (length > 0) {
+        std::memcpy(out, data, length);
+    }
+    napi_resolve_deferred(env, deferred, buffer);
 }
 
 void AsyncComplete(napi_env env, napi_status status, void *data) {
     AsyncWork *w = static_cast<AsyncWork *>(data);
     if (w->op == AsyncOp::Filter) {
         UnregisterFilterJob(w->job);
+    } else if (w->op == AsyncOp::PreviewAsync) {
+        FinishRenderJob(g_latestPreviews, w->id, w->renderCancelled);
+    } else if (w->op == AsyncOp::RenderPixelsAsync) {
+        FinishRenderJob(g_latestPixels, w->id, w->renderCancelled);
     }
     auto reject = [&](const std::string &message) {
         napi_value error = nullptr;
         napi_create_string_utf8(env, message.c_str(), message.size(), &error);
         napi_reject_deferred(env, w->deferred, error);
     };
-    if (status != napi_ok) {
+    const bool renderCancelled =
+        (w->op == AsyncOp::PreviewAsync || w->op == AsyncOp::RenderPixelsAsync) &&
+        w->renderCancelled->load(std::memory_order_acquire);
+    if (renderCancelled) {
+        if (w->bytes != nullptr) {
+            pc_buffer_free(w->bytes);
+        }
+        ResolveAsyncBytes(env, w->deferred, nullptr, 0);
+    } else if (status != napi_ok) {
         if (w->bytes != nullptr) {
             pc_buffer_free(w->bytes);
         }
@@ -341,19 +441,15 @@ void AsyncComplete(napi_env env, napi_status status, void *data) {
         if (w->bytes == nullptr) {
             reject("engine returned no bytes");
         } else {
-            napi_value buffer = nullptr;
-            void *out = nullptr;
-            napi_status alloc = napi_create_arraybuffer(env, w->bytes->len, &out, &buffer);
-            if (alloc != napi_ok || buffer == nullptr) {
-                pc_buffer_free(w->bytes);
-                reject("could not allocate a result buffer");
-            } else {
-                if (w->bytes->len > 0) {
-                    std::memcpy(out, w->bytes->ptr, w->bytes->len);
-                }
-                pc_buffer_free(w->bytes);
-                napi_resolve_deferred(env, w->deferred, buffer);
-            }
+            ResolveAsyncBytes(env, w->deferred, w->bytes->ptr, w->bytes->len);
+            pc_buffer_free(w->bytes);
+        }
+    } else if (w->op == AsyncOp::PreviewAsync || w->op == AsyncOp::RenderPixelsAsync) {
+        if (w->bytes == nullptr) {
+            reject("engine returned no bytes");
+        } else {
+            ResolveAsyncBytes(env, w->deferred, w->bytes->ptr, w->bytes->len);
+            pc_buffer_free(w->bytes);
         }
     } else {
         napi_value result = nullptr;
@@ -392,6 +488,11 @@ napi_value QueueAsync(napi_env env, AsyncWork *w) {
         napi_delete_async_work(env, w->work);
         discard();
         return promise;
+    }
+    if (w->op == AsyncOp::PreviewAsync) {
+        RegisterRenderJob(g_latestPreviews, w->id, w->renderCancelled);
+    } else if (w->op == AsyncOp::RenderPixelsAsync) {
+        RegisterRenderJob(g_latestPixels, w->id, w->renderCancelled);
     }
     return promise;
 }
@@ -503,10 +604,12 @@ napi_value Close(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-    std::string result = TakeString(pc_close(Session(), GetU64(env, argv[0])));
+    const uint64_t document = GetU64(env, argv[0]);
+    std::string result = TakeString(pc_close(Session(), document));
     if (!IsOk(result)) {
         return Throw(env, ErrorOf(result));
     }
+    CancelDocumentRenderJobs(document);
     return nullptr;
 }
 
@@ -554,6 +657,59 @@ napi_value Preview(napi_env env, napi_callback_info info) {
         return Throw(env, ErrorOf(rendered));
     }
     return result;
+}
+
+napi_value PreviewAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 2) {
+        return Throw(env, "previewAsync(documentId, maxSide) needs two arguments");
+    }
+    int32_t side = 1024;
+    if (napi_get_value_int32(env, argv[1], &side) != napi_ok) {
+        return Throw(env, "previewAsync: maxSide must be a number");
+    }
+    const uint64_t document = GetU64(env, argv[0]);
+    if (document == 0) {
+        return Throw(env, "previewAsync: documentId must be a positive integer");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::PreviewAsync;
+    w->id = document;
+    w->side = static_cast<uint32_t>(std::max<int32_t>(1, std::min<int32_t>(8192, side)));
+    w->renderCancelled = std::make_shared<std::atomic<bool>>(false);
+    return QueueAsync(env, w);
+}
+
+napi_value RenderPixelsAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value argv[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 5) {
+        return Throw(env, "renderPixelsAsync(documentId, x, y, w, h) needs five arguments");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::RenderPixelsAsync;
+    w->id = GetU64(env, argv[0]);
+    if (napi_get_value_int32(env, argv[1], &w->x) != napi_ok ||
+        napi_get_value_int32(env, argv[2], &w->y) != napi_ok ||
+        napi_get_value_int32(env, argv[3], &w->w) != napi_ok ||
+        napi_get_value_int32(env, argv[4], &w->h) != napi_ok) {
+        delete w;
+        return Throw(env, "renderPixelsAsync: rectangle values must be integers");
+    }
+    if (w->id == 0) {
+        delete w;
+        return Throw(env, "renderPixelsAsync: documentId must be a positive integer");
+    }
+    if (w->w <= 0 || w->h <= 0 ||
+        static_cast<uint64_t>(static_cast<uint32_t>(w->w)) * static_cast<uint32_t>(w->h) > (16u << 20)) {
+        delete w;
+        return Throw(env, "renderPixelsAsync: invalid or oversized render rectangle");
+    }
+    w->renderCancelled = std::make_shared<std::atomic<bool>>(false);
+    return QueueAsync(env, w);
 }
 
 napi_value LayerThumbnail(napi_env env, napi_callback_info info) {
@@ -903,6 +1059,23 @@ napi_value CutoutRemoveBackground(napi_env env, napi_callback_info info) {
     return QueueAsync(env, w);
 }
 
+napi_value Cutout(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 2) {
+        return Throw(env, "cutout(documentId, paramsJson) needs two arguments");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::CutoutSeed;
+    w->id = GetU64(env, argv[0]);
+    if (!GetString(env, argv[1], w->params)) {
+        delete w;
+        return Throw(env, "cutout: paramsJson must be a string");
+    }
+    return QueueAsync(env, w);
+}
+
 napi_value LayerEditGet(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2] = {nullptr, nullptr};
@@ -938,6 +1111,62 @@ napi_value LayerEditApply(napi_env env, napi_callback_info info) {
     napi_value out = nullptr;
     napi_create_string_utf8(env, result.c_str(), result.size(), &out);
     return out;
+}
+
+napi_value FilterLayerCreate(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 3) {
+        return Throw(env, "filterLayerCreate(documentId, aboveLayerId, paramsJson) needs three arguments");
+    }
+    std::string params;
+    if (!GetString(env, argv[2], params)) {
+        return Throw(env, "filterLayerCreate: paramsJson must be a string");
+    }
+    std::string result = TakeString(pc_filter_layer_create(Session(), GetU64(env, argv[0]), GetU64(env, argv[1]),
+                                                           reinterpret_cast<const uint8_t *>(params.data()), params.size()));
+    if (!IsOk(result)) {
+        return Throw(env, ErrorOf(result));
+    }
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, result.c_str(), result.size(), &out);
+    return out;
+}
+
+napi_value FilterLayerGet(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 2) {
+        return Throw(env, "filterLayerGet(documentId, layerId) needs two arguments");
+    }
+    std::string result = TakeString(pc_filter_layer_get(Session(), GetU64(env, argv[0]), GetU64(env, argv[1])));
+    if (!IsOk(result)) {
+        return Throw(env, ErrorOf(result));
+    }
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, result.c_str(), result.size(), &out);
+    return out;
+}
+
+napi_value FilterLayerSet(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 3) {
+        return Throw(env, "filterLayerSet(documentId, layerId, paramsJson) needs three arguments");
+    }
+    std::string params;
+    if (!GetString(env, argv[2], params)) {
+        return Throw(env, "filterLayerSet: paramsJson must be a string");
+    }
+    std::string result = TakeString(pc_filter_layer_set(Session(), GetU64(env, argv[0]), GetU64(env, argv[1]),
+                                                        reinterpret_cast<const uint8_t *>(params.data()), params.size()));
+    if (!IsOk(result)) {
+        return Throw(env, ErrorOf(result));
+    }
+    return nullptr;
 }
 
 napi_value LayerVisible(napi_env env, napi_callback_info info) {
@@ -989,6 +1218,41 @@ napi_value LayerBlend(napi_env env, napi_callback_info info) {
     }
     std::string result = TakeString(pc_layer_blend(Session(), GetU64(env, argv[0]), GetU64(env, argv[1]),
                                                    reinterpret_cast<const uint8_t *>(mode.data()), mode.size()));
+    if (!IsOk(result)) {
+        return Throw(env, ErrorOf(result));
+    }
+    return nullptr;
+}
+
+napi_value LayerBlendIfGet(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 2) {
+        return Throw(env, "layerBlendIfGet(documentId, layerId) needs two arguments");
+    }
+    std::string result = TakeString(pc_layer_blend_if_get(Session(), GetU64(env, argv[0]), GetU64(env, argv[1])));
+    if (!IsOk(result)) {
+        return Throw(env, ErrorOf(result));
+    }
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, result.c_str(), result.size(), &out);
+    return out;
+}
+
+napi_value LayerBlendIfSet(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 3) {
+        return Throw(env, "layerBlendIfSet(documentId, layerId, paramsJson) needs three arguments");
+    }
+    std::string params;
+    if (!GetString(env, argv[2], params)) {
+        return Throw(env, "layerBlendIfSet: paramsJson must be a string");
+    }
+    std::string result = TakeString(pc_layer_blend_if_set(Session(), GetU64(env, argv[0]), GetU64(env, argv[1]),
+                                                           reinterpret_cast<const uint8_t *>(params.data()), params.size()));
     if (!IsOk(result)) {
         return Throw(env, ErrorOf(result));
     }
@@ -1230,17 +1494,22 @@ napi_value Redo(napi_env env, napi_callback_info info) {
 }
 
 napi_value ExportImage(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    size_t argc = 4;
+    napi_value argv[4] = {nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     AsyncWork *w = new AsyncWork();
     w->op = AsyncOp::Export;
+    w->side = 0;
     w->id = GetU64(env, argv[0]);
     w->format = "png";
     GetString(env, argv[1], w->format);
     int32_t quality = 90;
     napi_get_value_int32(env, argv[2], &quality);
-    w->quality = static_cast<uint8_t>(quality);
+    w->quality = static_cast<uint8_t>(quality < 1 ? 1 : (quality > 100 ? 100 : quality));
+    int32_t maxSide = 0;
+    if (argc > 3 && napi_get_value_int32(env, argv[3], &maxSide) == napi_ok && maxSide > 0) {
+        w->side = static_cast<uint32_t>(maxSide);
+    }
     return QueueAsync(env, w);
 }
 
@@ -1704,6 +1973,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"close", nullptr, Close, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"info", nullptr, Info, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"preview", nullptr, Preview, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"previewAsync", nullptr, PreviewAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerThumbnail", nullptr, LayerThumbnail, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"render", nullptr, Render, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"paintStroke", nullptr, PaintStroke, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -1720,12 +1990,18 @@ napi_value Init(napi_env env, napi_value exports) {
         {"vectorPathRasterize", nullptr, VectorPathRasterize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"vectorPathToSelection", nullptr, VectorPathToSelection, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cutoutRemoveBackground", nullptr, CutoutRemoveBackground, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cutout", nullptr, Cutout, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerEditGet", nullptr, LayerEditGet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerEditApply", nullptr, LayerEditApply, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"filterLayerCreate", nullptr, FilterLayerCreate, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"filterLayerGet", nullptr, FilterLayerGet, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"filterLayerSet", nullptr, FilterLayerSet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setLayerVisible", nullptr, LayerVisible, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setLayerOpacity", nullptr, LayerOpacity, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setLayerFillOpacity", nullptr, LayerFillOpacity, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setLayerBlend", nullptr, LayerBlend, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"layerBlendIfGet", nullptr, LayerBlendIfGet, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"layerBlendIfSet", nullptr, LayerBlendIfSet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"createLayer", nullptr, LayerCreate, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"renameLayer", nullptr, LayerRename, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"moveLayer", nullptr, LayerMove, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -1747,6 +2023,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"updateLayerEffect", nullptr, UpdateLayerEffect, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"updateLayerEffectsBatch", nullptr, UpdateLayerEffectsBatch, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"renderPixels", nullptr, RenderPixels, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"renderPixelsAsync", nullptr, RenderPixelsAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"revision", nullptr, Revision, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"computeProfile", nullptr, ComputeProfile, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"configureMemory", nullptr, ConfigureMemory, nullptr, nullptr, nullptr, napi_default, nullptr},

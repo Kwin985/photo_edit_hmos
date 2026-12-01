@@ -248,6 +248,9 @@ pub enum ContentM {
     Adjustment {
         adjustment: Adjustment,
     },
+    Filter {
+        filters: Vec<photocraft_doc::FilterLayer>,
+    },
     Fill {
         fill: Fill,
     },

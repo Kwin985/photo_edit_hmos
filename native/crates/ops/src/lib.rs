@@ -800,6 +800,32 @@ fn merge_ids(into: &mut Vec<LayerId>, from: &[LayerId]) {
     }
 }
 
+/// Incremental unique pixel-byte accounting for a set of documents.
+#[derive(Default)]
+pub struct UniquePixelBytes {
+    seen: HashSet<usize>,
+    bytes: usize,
+}
+
+impl UniquePixelBytes {
+    pub fn add(&mut self, doc: &Document) {
+        self.bytes = self.bytes.saturating_add(tile_bytes(doc, &mut self.seen));
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// Bytes of unique shared pixel allocations across `documents`, counting `Arc` aliases once.
+pub fn unique_document_bytes<'a>(documents: impl IntoIterator<Item = &'a Document>) -> usize {
+    let mut memory = UniquePixelBytes::default();
+    for doc in documents {
+        memory.add(doc);
+    }
+    memory.bytes()
+}
+
 /// Bytes of the pixel tiles of `doc` (layers, masks, fill caches, smart filter masks, alpha channels, selection) and the
 /// embedded contents of its smart objects not already in `seen`.
 fn tile_bytes(doc: &Document, seen: &mut HashSet<usize>) -> usize {

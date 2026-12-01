@@ -506,6 +506,10 @@ impl Ex<'_> {
                     regenerated.extend(w);
                 }
             }
+            LayerContent::Filter(_) => {
+                self.warnings.push(format!("layer \"{}\": filter layer rasterized during export", l.name));
+                regenerated.clear();
+            }
             LayerContent::Fill(f) => fill_rule(&mut raw, &mut regenerated, f),
             LayerContent::Shape(sh) => {
                 if let Some(f) = &sh.fill {
@@ -977,7 +981,7 @@ impl Ex<'_> {
             self.smart.docs.insert(uuid.clone(), d);
         }
         if !self.smart.known.contains(&uuid) && !self.smart.add.iter().any(|f| f.uuid == uuid) {
-            self.smart.add.push(crate::linked::LinkedFile { uuid: uuid.clone(), file_name: name, bytes: data });
+            self.smart.add.push(crate::linked::LinkedFile { uuid: uuid.clone(), file_name: name, bytes: data.to_vec() });
         }
         Ok(Source { uuid, size, dpi })
     }
@@ -1037,6 +1041,10 @@ impl Ex<'_> {
                     self.records.push(r);
                 }
                 LayerContent::Adjustment(_) => {
+                    let r = self.record(l, extra, None);
+                    self.records.push(r);
+                }
+                LayerContent::Filter(_) => {
                     let r = self.record(l, extra, None);
                     self.records.push(r);
                 }

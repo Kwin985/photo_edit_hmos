@@ -702,6 +702,21 @@ pub fn write(adj: &Adjustment) -> Vec<([u8; 4], Vec<u8>)> {
         Adjustment::ChannelMixer { matrix, monochrome } => {
             return block(b"mixr", encode::channel_mixer(matrix, *monochrome));
         }
+        // WhiteBalance is not a Photoshop record; export as the closest live Photo Filter so the
+        // .psd keeps a valid adjustment carrying (approximately) the same cast. The native
+        // manifest keeps the exact sliders.
+        Adjustment::WhiteBalance { temperature, tint } => {
+            let (color, density) = if *temperature != 0.0 && (temperature.abs() >= tint.abs() || *tint == 0.0) {
+                let c = if *temperature > 0.0 { [1.0f32, 0.86, 0.51] } else { [0.63, 0.82, 1.0] };
+                (c, (*temperature * 0.9).abs().clamp(0.0, 100.0))
+            } else if *tint != 0.0 {
+                let c = if *tint > 0.0 { [1.0f32, 0.55, 0.9] } else { [0.6, 1.0, 0.6] };
+                (c, (*tint * 0.8).abs().clamp(0.0, 100.0))
+            } else {
+                ([1.0f32, 0.86, 0.51], 0.0)
+            };
+            return block(b"phfl", encode::photo_filter(color, density, true));
+        }
         Adjustment::Unsupported { psd_key, raw } => {
             let k = psd_key.as_bytes();
             if k.len() == 4 {

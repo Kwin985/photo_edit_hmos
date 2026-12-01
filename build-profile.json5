@@ -21,7 +21,7 @@
           "certpath": "D:/HarmonyApp/HarmonyNotepad/docs/launch/qingjian_notepad.cer",
           "keyAlias": "qingjian_notepad",
           "keyPassword": "0000001B548E9C05D30B9B9B1930B23BC689AD72E93DB8E97D5D945CC5E8591D35AA4A60C75C110F93E7BD",
-          "profile": "D:/HarmonyApp/photocraft/docs/launch/artsphotoRelease.p7b",
+          "profile": "D:/HarmonyApp/photocraft/docs/launch/artphotoRelease.p7b",
           "signAlg": "SHA256withECDSA",
           "storeFile": "D:/HarmonyApp/HarmonyNotepad/docs/launch/screenshots/qingjian_notepad.p12",
           "storePassword": "0000001BB22C03A9D13FD70F50B7A73DFB67D34880B86C361A6855A9EE4878F9457F3A6B256BB4118E2D55"

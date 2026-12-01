@@ -1,5 +1,5 @@
 /**
- * 2x2 服务卡片：ArtsPhoto 最近文档
+ * 2x2 服务卡片：ArtPhoto 最近文档
  * 打开文档后，主界面将最近文档路径保存到 preferences（recentFiles）。
  * 卡片点击后进入主界面，主界面 Panel 区域展示最近文档列表。
  * 近场文件流转：通过 HarmonyOS 系统分享（system share）跨设备传输。
@@ -90,7 +90,7 @@ struct RecentDocsCard {
         Row({ space: 8 }) {
           this.LensMark(30)
           Column({ space: 1 }) {
-            Text('ArtsPhoto')
+            Text('ArtPhoto')
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
               .fontColor(Color.White)

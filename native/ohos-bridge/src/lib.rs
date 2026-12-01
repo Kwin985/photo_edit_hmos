@@ -8,27 +8,31 @@
 //! same buffer type.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use photocraft_color::blend::{BlendMode, composite};
-use photocraft_color::{Color, ColorMode, SampleType};
+use photocraft_color::{Color, ColorMode, PixelFormat, SampleType};
+use photocraft_cms::{Builtin, ColorSpace, Profile, Transform, TransformOptions};
 use photocraft_compose::masks::{combined_mask, feather_sigma};
-use photocraft_compose::{Buffer, render_layer_in};
+use photocraft_compose::{render_layer_in};
 use photocraft_raster::{from_rgba_into, to_rgba, Rgba8Image, Surface};
 use photocraft_doc::adjust::{CurvePoint, HueRange, LevelsChannel, ToneSpace};
 use photocraft_doc::text::{AntiAlias, TextShape};
 use photocraft_doc::vector::{LiveShape, ShapeLayer, ShapeStroke, Subpath};
 use photocraft_doc::{
-    Adjustment, Bevel, BevelStyle, BevelTechnique, Contour, Document, Effect, Effects, Fill, FxCommon, FxPaint, Glow, GlowSource, GlowTechnique, Gradient, GradientStyle,
+    Adjustment, Bevel, BevelStyle, BevelTechnique, BlendIf, BlendRange, Contour, Document, Effect, Effects, Fill, FilterLayer, FxCommon, FxPaint, Glow, GlowSource, GlowTechnique, Gradient, GradientStyle,
     Knot, Layer, LayerContent, LayerMask, Path, PathOp, StrokeFx, StrokePosition, TextLayer,
 };
 use photocraft_geom::{Affine, Point, Rect};
 
 use photocraft_algo::selection::{self, SelectionMode};
 use photocraft_algo::{FilterParams, apply_in_with, output_area};
+use photocraft_codecs::{ChannelLayout, Format as CodecFormat, Image as CodecImage};
 use photocraft_paint::{apply_stroke, BrushSettings, Stroke, StrokePoint};
 use photocraft_text::TextEngine;
 use photocraft_vector::{flatten::validate_shape, render_shape, shapes::live_path};
@@ -36,6 +40,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const MAX_UNDO: usize = 24;
+const DEFAULT_HISTORY_BUDGET: usize = 192 << 20;
+static HISTORY_BUDGET: AtomicUsize = AtomicUsize::new(DEFAULT_HISTORY_BUDGET);
 const MAX_PREVIEW_SIDE: u32 = 8192;
 const MAX_RENDER_PIXELS: u64 = 16 << 20;
 
@@ -99,15 +105,7 @@ impl DocEntry {
 
     /// 压入变更前快照并记录操作标签；淘汰最旧、清空重做、递增 revision 的规则与旧版一致。
     fn checkpoint_named(&mut self, label: &str) {
-        self.undo.push(self.doc.clone());
-        self.undo_labels.push(label.to_string());
-        if self.undo.len() > MAX_UNDO {
-            self.undo.remove(0);
-            self.undo_labels.remove(0);
-        }
-        self.redo.clear();
-        self.redo_labels.clear();
-        self.bump_revision();
+        self.record_undo(self.doc.clone(), label);
     }
 
     /// 用调用方提供的**变更前**文档快照压入撤销栈并记录标签。淘汰最旧、清空重做、递增
@@ -118,7 +116,11 @@ impl DocEntry {
     /// `pc_document_resize_canvas`）：这类入口无法沿用"先记账后写"的顺序，否则撤销栈里存的
     /// 是裁剪/缩放之后的文档，`pc_undo` 会把"还原"变成"再裁一次"。
     fn checkpoint_snapshot_named(&mut self, before: Document, label: &str) {
-        self.undo.push(before);
+        self.record_undo(before, label);
+    }
+
+    fn record_undo(&mut self, snapshot: Document, label: &str) {
+        self.undo.push(snapshot);
         self.undo_labels.push(label.to_string());
         if self.undo.len() > MAX_UNDO {
             self.undo.remove(0);
@@ -126,7 +128,31 @@ impl DocEntry {
         }
         self.redo.clear();
         self.redo_labels.clear();
+        self.trim_history(HISTORY_BUDGET.load(Ordering::Relaxed));
         self.bump_revision();
+    }
+
+    /// Keep current pixels plus the newest undo snapshots within budget, always retaining the latest undo.
+    fn trim_history(&mut self, max_bytes: usize) -> usize {
+        if max_bytes == 0 || self.undo.len() <= 1 {
+            return 0;
+        }
+        let mut memory = photocraft_ops::UniquePixelBytes::default();
+        memory.add(&self.doc);
+        let mut keep = 0usize;
+        for snapshot in self.undo.iter().rev() {
+            memory.add(snapshot);
+            if memory.bytes() > max_bytes && keep > 0 {
+                break;
+            }
+            keep += 1;
+        }
+        let dropped = self.undo.len() - keep;
+        if dropped > 0 {
+            self.undo.drain(..dropped);
+            self.undo_labels.drain(..dropped);
+        }
+        dropped
     }
 
     /// Increments the document revision without wrapping: `u64::MAX` is unreachable in practice
@@ -353,6 +379,75 @@ fn layer_json(layer: &Layer, depth: u32) -> Value {
     })
 }
 
+fn blend_if_channels(mode: ColorMode) -> &'static [&'static str] {
+    match mode {
+        ColorMode::Rgb => &["Gray", "Red", "Green", "Blue"],
+        ColorMode::Grayscale | ColorMode::Duotone => &["Gray", "Channel"],
+        _ => &[],
+    }
+}
+
+fn blend_if_range_json(range: BlendRange) -> Value {
+    let [black_low, black_high, white_low, white_high] = range.to_bytes();
+    json!([black_low, black_high, white_low, white_high])
+}
+
+fn blend_if_json(blend_if: &BlendIf, mode: ColorMode) -> Value {
+    let channels = blend_if_channels(mode);
+    let ranges = channels
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let [this_layer, underlying] = blend_if.get(i);
+            json!({
+                "thisLayer": blend_if_range_json(this_layer),
+                "underlying": blend_if_range_json(underlying),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "supported": !channels.is_empty(), "channels": channels, "ranges": ranges })
+}
+
+fn parse_blend_if_range(value: &Value, label: &str) -> Result<BlendRange, String> {
+    let values = value.as_array().ok_or_else(|| format!("{label} must be an array of four integers"))?;
+    if values.len() != 4 {
+        return Err(format!("{label} must be an array of four integers"));
+    }
+    let mut bytes = [0u8; 4];
+    for (i, value) in values.iter().enumerate() {
+        let level = value.as_u64().filter(|v| *v <= 255).ok_or_else(|| format!("{label} values must be integers in 0..255"))?;
+        bytes[i] = level as u8;
+    }
+    let range = BlendRange::from_bytes(bytes);
+    if range.black[0] > range.black[1] || range.black[1] > range.white[0] || range.white[0] > range.white[1] {
+        return Err(format!("{label} must satisfy blackLow <= blackHigh <= whiteLow <= whiteHigh"));
+    }
+    Ok(range)
+}
+
+fn parse_blend_if(value: &Value, mode: ColorMode) -> Result<BlendIf, String> {
+    if value.is_null() {
+        return Ok(BlendIf::default());
+    }
+    let channels = blend_if_channels(mode);
+    if channels.is_empty() {
+        return Err("Blend If is not applied in this color mode".to_string());
+    }
+    let object = value.as_object().ok_or_else(|| "Blend If parameters must be an object".to_string())?;
+    let values = object.get("ranges").and_then(Value::as_array).ok_or_else(|| "Blend If ranges must be an array".to_string())?;
+    if values.len() > channels.len() {
+        return Err(format!("Blend If supports at most {} channels", channels.len()));
+    }
+    let mut blend_if = BlendIf::default();
+    for (i, value) in values.iter().enumerate() {
+        let pair = value.as_object().ok_or_else(|| format!("Blend If channel {i} must contain thisLayer and underlying"))?;
+        let this_layer = parse_blend_if_range(pair.get("thisLayer").ok_or_else(|| "missing thisLayer range".to_string())?, "thisLayer")?;
+        let underlying = parse_blend_if_range(pair.get("underlying").ok_or_else(|| "missing underlying range".to_string())?, "underlying")?;
+        blend_if.set(i, [this_layer, underlying]);
+    }
+    Ok(blend_if)
+}
+
 fn adjustment_json(adj: &Adjustment) -> Value {
     match adj {
         Adjustment::BrightnessContrast { brightness, contrast, legacy } => {
@@ -379,13 +474,53 @@ fn adjustment_json(adj: &Adjustment) -> Value {
         Adjustment::Vibrance { vibrance, saturation } => {
             json!({ "type": "vibrance", "vibrance": vibrance, "saturation": saturation })
         }
-        Adjustment::HueSaturation { hue, saturation, lightness, colorize, .. } => {
-            json!({ "type": "hueSaturation", "hue": hue, "saturation": saturation, "lightness": lightness, "colorize": colorize })
+        Adjustment::HueSaturation { hue, saturation, lightness, colorize, ranges } => {
+            json!({
+                "type": "hueSaturation", "hue": hue, "saturation": saturation, "lightness": lightness, "colorize": colorize,
+                "ranges": ranges.iter().map(|r| json!({ "hue": r.hue, "saturation": r.saturation, "lightness": r.lightness, "bounds": r.bounds })).collect::<Vec<_>>()
+            })
         }
-        Adjustment::BlackWhite { weights, tint } => json!({ "type": "blackWhite", "weights": weights, "tint": tint }),
+        Adjustment::SelectiveColor { relative, adjustments } => {
+            json!({ "type": "selectiveColor", "relative": relative, "adjustments": adjustments })
+        }
+        Adjustment::BlackWhite { weights, tint } => json!({
+            "type": "blackWhite",
+            "weights": weights,
+            "tinted": tint.is_some(),
+            "tintColor": tint
+        }),
+        Adjustment::GradientMap { stops, reverse, dither } => json!({
+            "type": "gradientMap",
+            "stops": stops.iter().map(|(location, color)| json!({ "location": location, "color": color })).collect::<Vec<_>>(),
+            "reverse": reverse,
+            "dither": dither
+        }),
+        Adjustment::ColorLookup { name, size, tetrahedral, dither, .. } => {
+            let lut = photocraft_cms::lutfile::BUILTIN.iter().find(|(_, label)| *label == name).map(|(id, _)| *id);
+            json!({
+                "type": "colorLookup",
+                "lookupName": name,
+                "lut": lut,
+                "lookupSize": size,
+                "lookupTetrahedral": tetrahedral,
+                "dither": dither
+            })
+        }
         Adjustment::Invert => json!({ "type": "invert" }),
         Adjustment::Posterize { levels } => json!({ "type": "posterize", "levels": levels }),
         Adjustment::Threshold { level } => json!({ "type": "threshold", "level": level }),
+        Adjustment::WhiteBalance { temperature, tint } => {
+            json!({ "type": "whiteBalance", "temperature": temperature, "tint": tint })
+        }
+        Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
+            json!({ "type": "colorBalance", "shadows": shadows, "midtones": midtones, "highlights": highlights, "preserveLuminosity": preserve_luminosity })
+        }
+        Adjustment::ChannelMixer { matrix, monochrome } => {
+            json!({ "type": "channelMixer", "matrix": matrix, "monochrome": monochrome })
+        }
+        Adjustment::PhotoFilter { color, density, preserve_luminosity } => {
+            json!({ "type": "photoFilter", "color": color, "density": density, "preserveLuminosity": preserve_luminosity })
+        }
         other => json!({ "type": "other", "label": format!("{other:?}") }),
     }
 }
@@ -583,7 +718,132 @@ fn parse_curve_channels(params: &Value, key: &str) -> Result<[Vec<CurvePoint>; 3
     }
 }
 
+/// 三通道数组参数（色彩平衡的暗部/中间调/高光各 −100…100）。缺失时为中性 [0,0,0]。
+fn rgb_axis(params: &Value, key: &str) -> Result<[f32; 3], String> {
+    match params.get(key) {
+        None => Ok([0.0; 3]),
+        Some(Value::Array(cells)) if cells.len() >= 3 => {
+            let mut out = [0.0f32; 3];
+            for (c, cell) in cells.iter().enumerate().take(3) {
+                out[c] = cell.as_f64().unwrap_or(0.0) as f32;
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("adjustment {key} must be an array of three numbers")),
+    }
+}
+
+fn adjustment_color(p: &Value, key: &str, default: [f32; 3]) -> Result<[f32; 3], String> {
+    let Some(value) = p.get(key) else { return Ok(default) };
+    let cells = value.as_array().filter(|a| a.len() >= 3).ok_or_else(|| format!("adjustment {key} must be an array of three numbers"))?;
+    let mut color = default;
+    for (c, cell) in cells.iter().take(3).enumerate() {
+        color[c] = (cell.as_f64().ok_or_else(|| format!("adjustment {key} must contain numbers"))? as f32).clamp(0.0, 1.0);
+    }
+    Ok(color)
+}
+
+const HUE_RANGE_KEYS: [&str; 6] = ["reds", "yellows", "greens", "cyans", "blues", "magentas"];
+const SELECTIVE_RANGE_KEYS: [&str; 9] = ["reds", "yellows", "greens", "cyans", "blues", "magentas", "whites", "neutrals", "blacks"];
+
+fn parse_hue_range(params: &Value, default: &HueRange) -> Result<HueRange, String> {
+    let hue = finite_number(params, "hue", default.hue)?.clamp(-180.0, 180.0);
+    let saturation = finite_number(params, "saturation", default.saturation)?.clamp(-100.0, 100.0);
+    let lightness = finite_number(params, "lightness", default.lightness)?.clamp(-100.0, 100.0);
+    let mut bounds = default.bounds;
+    if let Some(value) = params.get("bounds").or_else(|| params.get("range")) {
+        let cells = value.as_array().filter(|a| a.len() == 4).ok_or_else(|| "hue range bounds must contain four numbers".to_string())?;
+        for (slot, cell) in bounds.iter_mut().zip(cells) {
+            *slot = cell.as_f64().filter(|v| v.is_finite()).ok_or_else(|| "hue range bounds must contain finite numbers".to_string())? as f32;
+        }
+    }
+    Ok(HueRange { hue, saturation, lightness, bounds: HueRange::canonical_bounds(bounds) })
+}
+
+fn parse_hue_ranges(params: &Value, base: Option<&Adjustment>) -> Result<[HueRange; 6], String> {
+    let mut ranges = match base {
+        Some(Adjustment::HueSaturation { ranges, .. }) => ranges.clone(),
+        _ => HueRange::defaults(),
+    };
+    if let Some(value) = params.get("ranges") {
+        let items = value.as_array().filter(|a| a.len() == 6).ok_or_else(|| "hueSaturation ranges must contain six entries".to_string())?;
+        for (range, item) in ranges.iter_mut().zip(items) {
+            let item = item.as_object().ok_or_else(|| "hueSaturation range must be an object".to_string())?;
+            *range = parse_hue_range(&Value::Object(item.clone()), range)?;
+        }
+    }
+    for (index, key) in HUE_RANGE_KEYS.iter().enumerate() {
+        if let Some(item) = params.get(*key) {
+            let item = item.as_object().ok_or_else(|| format!("hueSaturation {key} must be an object"))?;
+            let next = parse_hue_range(&Value::Object(item.clone()), &ranges[index])?;
+            ranges[index] = next;
+        }
+    }
+    Ok(ranges)
+}
+
+fn parse_axis4(params: &Value, key: &str, default: [f32; 4]) -> Result<[f32; 4], String> {
+    let Some(value) = params.get(key) else { return Ok(default) };
+    let cells = value.as_array().filter(|a| a.len() == 4).ok_or_else(|| format!("selectiveColor {key} must contain four numbers"))?;
+    let mut out = default;
+    for (slot, cell) in out.iter_mut().zip(cells) {
+        *slot = (cell.as_f64().filter(|v| v.is_finite()).ok_or_else(|| format!("selectiveColor {key} must contain finite numbers"))? as f32).clamp(-100.0, 100.0);
+    }
+    Ok(out)
+}
+
+fn parse_selective_color(params: &Value, base: Option<&Adjustment>) -> Result<Adjustment, String> {
+    let (mut relative, mut adjustments) = match base {
+        Some(Adjustment::SelectiveColor { relative, adjustments }) => (*relative, *adjustments),
+        _ => (true, [[0.0f32; 4]; 9]),
+    };
+    if let Some(value) = params.get("adjustments") {
+        let rows = value.as_array().filter(|a| a.len() == 9).ok_or_else(|| "selectiveColor adjustments must contain nine rows".to_string())?;
+        for (row, value) in adjustments.iter_mut().zip(rows) {
+            *row = parse_axis4(&json!({ "adjustment": value }), "adjustment", [0.0; 4])?;
+        }
+    }
+    for (index, key) in SELECTIVE_RANGE_KEYS.iter().enumerate() {
+        adjustments[index] = parse_axis4(params, key, adjustments[index])?;
+    }
+    relative = match params.get("method") {
+        None => params.get("relative").and_then(Value::as_bool).unwrap_or(relative),
+        Some(Value::String(method)) if method == "relative" => true,
+        Some(Value::String(method)) if method == "absolute" => false,
+        Some(_) => return Err("selectiveColor method must be relative or absolute".to_string()),
+    };
+    Ok(Adjustment::SelectiveColor { relative, adjustments })
+}
+
+fn gradient_stops(p: &Value) -> Result<Vec<(f32, [f32; 3])>, String> {
+    let Some(value) = p.get("stops") else {
+        return Ok(vec![(0.0, [0.0; 3]), (1.0, [1.0; 3])]);
+    };
+    let stops = value.as_array().filter(|a| (2..=64).contains(&a.len())).ok_or_else(|| "gradientMap stops must contain 2..=64 entries".to_string())?;
+    let mut out = Vec::with_capacity(stops.len());
+    for stop in stops {
+        let (location, color) = match stop {
+            Value::Array(pair) if pair.len() == 2 => (&pair[0], &pair[1]),
+            Value::Object(o) => (o.get("location").ok_or_else(|| "gradientMap stop is missing location".to_string())?, o.get("color").ok_or_else(|| "gradientMap stop is missing color".to_string())?),
+            _ => return Err("gradientMap stops must be [location, color] pairs".to_string()),
+        };
+        let location = location.as_f64().filter(|v| v.is_finite()).ok_or_else(|| "gradientMap stop location must be a number".to_string())? as f32;
+        let mut rgb = [0.0f32; 3];
+        let cells = color.as_array().filter(|a| a.len() >= 3).ok_or_else(|| "gradientMap stop color must be an array of three numbers".to_string())?;
+        for (c, cell) in cells.iter().take(3).enumerate() {
+            rgb[c] = (cell.as_f64().ok_or_else(|| "gradientMap stop color must contain numbers".to_string())? as f32).clamp(0.0, 1.0);
+        }
+        out.push((location.clamp(0.0, 1.0), rgb));
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(out)
+}
+
 fn build_adjustment(kind: &str, p: &Value) -> Result<Adjustment, String> {
+    build_adjustment_from(kind, p, None)
+}
+
+fn build_adjustment_from(kind: &str, p: &Value, base: Option<&Adjustment>) -> Result<Adjustment, String> {
     if !p.is_object() {
         return Err("adjustment parameters must be an object".to_string());
     }
@@ -627,12 +887,41 @@ fn build_adjustment(kind: &str, p: &Value) -> Result<Adjustment, String> {
             saturation: number(p, "saturation", 0.0),
             lightness: number(p, "lightness", 0.0),
             colorize: p.get("colorize").and_then(Value::as_bool).unwrap_or(false),
-            ranges: HueRange::defaults(),
+            ranges: parse_hue_ranges(p, base)?,
         }),
-        "blackWhite" => Ok(Adjustment::BlackWhite {
-            weights: [0.4, 0.6, 0.4, 0.6, 0.4, 0.6],
-            tint: None,
+        "selectiveColor" => parse_selective_color(p, base),
+        "blackWhite" => {
+            let mut weights = [40.0f32, 60.0, 40.0, 60.0, 20.0, 80.0];
+            if let Some(value) = p.get("weights") {
+                let values = value.as_array().filter(|a| a.len() == 6).ok_or_else(|| "blackWhite weights must contain six numbers".to_string())?;
+                for (weight, value) in weights.iter_mut().zip(values) {
+                    *weight = (value.as_f64().ok_or_else(|| "blackWhite weights must contain numbers".to_string())? as f32).clamp(-200.0, 300.0);
+                }
+            }
+            let tinted = p.get("tinted").or_else(|| p.get("tint")).and_then(Value::as_bool).unwrap_or(false);
+            let tint = tinted.then(|| adjustment_color(p, "tintColor", [0.882, 0.827, 0.702])).transpose()?;
+            Ok(Adjustment::BlackWhite { weights, tint })
+        }
+        "gradientMap" => Ok(Adjustment::GradientMap {
+            stops: gradient_stops(p)?,
+            reverse: p.get("reverse").and_then(Value::as_bool).unwrap_or(false),
+            dither: p.get("dither").and_then(Value::as_bool).unwrap_or(false),
         }),
+        "colorLookup" => {
+            let id = p.get("lut").and_then(Value::as_str).unwrap_or("");
+            let file = if id.is_empty() || id == "none" { None } else { Some(photocraft_cms::lutfile::builtin(id).ok_or_else(|| format!("unknown look `{id}`"))?) };
+            let name = file.as_ref().map(|f| f.title.clone()).unwrap_or_default();
+            let size = file.as_ref().map_or(0, |f| f.size as u32);
+            let lut = file.map(|f| std::sync::Arc::new(f.data));
+            Ok(Adjustment::ColorLookup {
+                name,
+                lut,
+                size,
+                tetrahedral: p.get("lookupTetrahedral").or_else(|| p.get("tetrahedral")).and_then(Value::as_bool).unwrap_or(false),
+                dither: p.get("dither").and_then(Value::as_bool).unwrap_or(false),
+                source: None,
+            })
+        }
         "invert" => Ok(Adjustment::Invert),
         "posterize" => Ok(Adjustment::Posterize {
             levels: number(p, "levels", 4.0).clamp(2.0, 255.0) as u32,
@@ -640,6 +929,58 @@ fn build_adjustment(kind: &str, p: &Value) -> Result<Adjustment, String> {
         "threshold" => Ok(Adjustment::Threshold {
             level: number(p, "level", 0.5).clamp(0.0, 1.0),
         }),
+        "whiteBalance" => Ok(Adjustment::WhiteBalance {
+            temperature: number(p, "temperature", 0.0).clamp(-100.0, 100.0),
+            tint: number(p, "tint", 0.0).clamp(-100.0, 100.0),
+        }),
+        "colorBalance" => Ok(Adjustment::ColorBalance {
+            shadows: rgb_axis(p, "shadows")?,
+            midtones: rgb_axis(p, "midtones")?,
+            highlights: rgb_axis(p, "highlights")?,
+            preserve_luminosity: p.get("preserveLuminosity").and_then(Value::as_bool).unwrap_or(true),
+        }),
+        "channelMixer" => {
+            let mut matrix = [[0.0f32; 4]; 3];
+            match p.get("matrix") {
+                None => {}
+                Some(Value::Array(rows)) => {
+                    for (r, row) in rows.iter().enumerate().take(3) {
+                        match row {
+                            Value::Array(cells) => {
+                                for (c, cell) in cells.iter().enumerate().take(4) {
+                                    matrix[r][c] = cell.as_f64().unwrap_or(0.0) as f32;
+                                }
+                            }
+                            _ => return Err("channelMixer matrix rows must be arrays".to_string()),
+                        }
+                    }
+                }
+                Some(_) => return Err("channelMixer matrix must be an array of three rows".to_string()),
+            }
+            for row in &mut matrix {
+                for cell in row.iter_mut() {
+                    *cell = cell.clamp(-100.0, 100.0);
+                }
+            }
+            Ok(Adjustment::ChannelMixer {
+                matrix,
+                monochrome: p.get("monochrome").and_then(Value::as_bool).unwrap_or(false),
+            })
+        }
+        "photoFilter" => {
+            // 滤镜色 0…1（默认 Photoshop Warming 85 的深黄），密度 0…100%。
+            let mut color = [1.0f32, 0.83, 0.28];
+            if let Some(Value::Array(cells)) = p.get("color") {
+                for (c, cell) in cells.iter().enumerate().take(3) {
+                    color[c] = (cell.as_f64().unwrap_or(color[c] as f64) as f32).clamp(0.0, 1.0);
+                }
+            }
+            Ok(Adjustment::PhotoFilter {
+                color,
+                density: number(p, "density", 25.0).clamp(0.0, 100.0),
+                preserve_luminosity: p.get("preserveLuminosity").and_then(Value::as_bool).unwrap_or(true),
+            })
+        }
         other => Err(format!("unsupported adjustment: {other}")),
     }
 }
@@ -653,10 +994,227 @@ fn layer_name(kind: &str) -> &'static str {
         "vibrance" => "Vibrance",
         "hueSaturation" => "Hue/Saturation",
         "blackWhite" => "Black & White",
+        "gradientMap" => "Gradient Map",
+        "colorLookup" => "Color Lookup",
         "invert" => "Invert",
         "posterize" => "Posterize",
+        "whiteBalance" => "White Balance",
+        "colorBalance" => "Color Balance",
+        "channelMixer" => "Channel Mixer",
+        "photoFilter" => "Photo Filter",
         "threshold" => "Threshold",
         _ => "Adjustment",
+    }
+}
+
+#[cfg(test)]
+mod adjustment_wiring_tests {
+    use super::*;
+
+    fn round_trip(kind: &str, params: Value) -> Adjustment {
+        let built = build_adjustment(kind, &params).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let json = adjustment_json(&built);
+        assert_eq!(json["type"], kind, "kind {kind} must serialize under its own tag");
+        build_adjustment(kind, &json).unwrap_or_else(|e| panic!("{kind} readback: {e}"))
+    }
+
+    #[test]
+    fn white_balance_round_trips() {
+        let adj = round_trip("whiteBalance", json!({ "temperature": 35.0, "tint": -12.5 }));
+        match adj {
+            Adjustment::WhiteBalance { temperature, tint } => {
+                assert!((temperature - 35.0).abs() < 1e-4);
+                assert!((tint + 12.5).abs() < 1e-4);
+            }
+            _ => panic!("whiteBalance"),
+        }
+    }
+
+    #[test]
+    fn color_balance_round_trips() {
+        let adj = round_trip(
+            "colorBalance",
+            json!({ "shadows": [-20, 0, 30], "midtones": [10, -5, 0], "highlights": [0, 15, -10], "preserveLuminosity": true }),
+        );
+        match adj {
+            Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
+                assert_eq!(shadows, [-20.0, 0.0, 30.0]);
+                assert_eq!(midtones, [10.0, -5.0, 0.0]);
+                assert_eq!(highlights, [0.0, 15.0, -10.0]);
+                assert!(preserve_luminosity);
+            }
+            _ => panic!("colorBalance"),
+        }
+    }
+
+    #[test]
+    fn channel_mixer_round_trips_and_clamps() {
+        let adj = round_trip(
+            "channelMixer",
+            json!({ "matrix": [[100, 0, -150, 0], [0, 100, 0, 0], [0, 0, 100, 0]], "monochrome": false }),
+        );
+        match adj {
+            Adjustment::ChannelMixer { matrix, monochrome } => {
+                assert_eq!(matrix[0], [100.0, 0.0, -100.0, 0.0]);
+                assert_eq!(matrix[1], [0.0, 100.0, 0.0, 0.0]);
+                assert!(!monochrome);
+            }
+            _ => panic!("channelMixer"),
+        }
+    }
+
+    #[test]
+    fn photo_filter_round_trips() {
+        let adj = round_trip("photoFilter", json!({ "color": [1.0, 0.83, 0.28], "density": 25, "preserveLuminosity": true }));
+        match adj {
+            Adjustment::PhotoFilter { color, density, preserve_luminosity } => {
+                assert!((color[0] - 1.0).abs() < 1e-4);
+                assert!((density - 25.0).abs() < 1e-4);
+                assert!(preserve_luminosity);
+            }
+            _ => panic!("photoFilter"),
+        }
+    }
+
+    #[test]
+    fn black_white_round_trips_weights_and_tint() {
+        let adj = round_trip("blackWhite", json!({
+            "weights": [70, 20, 50, -10, 90, 130],
+            "tinted": true,
+            "tintColor": [0.9, 0.7, 0.5]
+        }));
+        match adj {
+            Adjustment::BlackWhite { weights, tint } => {
+                assert_eq!(weights, [70.0, 20.0, 50.0, -10.0, 90.0, 130.0]);
+                let tint = tint.unwrap();
+                assert!((tint[0] - 0.9).abs() < 1e-6 && (tint[1] - 0.7).abs() < 1e-6);
+            }
+            _ => panic!("blackWhite"),
+        }
+    }
+
+    #[test]
+    fn gradient_map_round_trips_stops_and_flags() {
+        let adj = round_trip("gradientMap", json!({
+            "stops": [[0, [0.1, 0.2, 0.3]], [1, [0.8, 0.7, 0.6]]],
+            "reverse": true,
+            "dither": true
+        }));
+        match adj {
+            Adjustment::GradientMap { stops, reverse, dither } => {
+                assert_eq!(stops.len(), 2);
+                assert_eq!(stops[0].0, 0.0);
+                assert!((stops[1].1[0] - 0.8).abs() < 1e-6);
+                assert!(reverse && dither);
+            }
+            _ => panic!("gradientMap"),
+        }
+    }
+
+    #[test]
+    fn color_lookup_round_trips_builtin_metadata() {
+        let adj = round_trip("colorLookup", json!({ "lut": "dayForNight", "lookupTetrahedral": true, "dither": true }));
+        match adj {
+            Adjustment::ColorLookup { name, lut, size, tetrahedral, dither, .. } => {
+                assert_eq!(name, "Day for Night");
+                assert_eq!(size, 33);
+                assert!(lut.is_some() && tetrahedral && dither);
+            }
+            _ => panic!("colorLookup"),
+        }
+    }
+
+    #[test]
+    fn hue_saturation_round_trips_six_ranges_and_bounds() {
+        let adj = round_trip("hueSaturation", json!({
+            "hue": 12, "saturation": -20, "lightness": 8, "colorize": false,
+            "ranges": [
+                { "hue": 15, "saturation": 30, "lightness": -10, "bounds": [350, 375, 405, 435] },
+                { "hue": -5, "saturation": 0, "lightness": 0, "bounds": [15, 45, 75, 105] },
+                { "hue": 0, "saturation": 0, "lightness": 0, "bounds": [75, 105, 135, 165] },
+                { "hue": 0, "saturation": 0, "lightness": 0, "bounds": [135, 165, 195, 225] },
+                { "hue": 0, "saturation": 0, "lightness": 0, "bounds": [195, 225, 255, 285] },
+                { "hue": 0, "saturation": 0, "lightness": 0, "bounds": [255, 285, 315, 345] }
+            ]
+        }));
+        match adj {
+            Adjustment::HueSaturation { hue, saturation, lightness, ranges, .. } => {
+                assert_eq!(hue, 12.0);
+                assert_eq!(saturation, -20.0);
+                assert_eq!(lightness, 8.0);
+                assert_eq!(ranges[0].hue, 15.0);
+                assert_eq!(ranges[0].saturation, 30.0);
+                assert_eq!(ranges[0].bounds, [-10.0, 15.0, 45.0, 75.0]);
+                assert_eq!(ranges[1].bounds, [15.0, 45.0, 75.0, 105.0]);
+            }
+            _ => panic!("hueSaturation"),
+        }
+        let legacy = build_adjustment("hueSaturation", &json!({
+            "reds": { "hue": 25, "saturation": 45, "lightness": -15, "range": [-30, 0, 30, 60] }
+        })).unwrap_or_else(|e| panic!("{e}"));
+        match legacy {
+            Adjustment::HueSaturation { ref ranges, .. } => {
+                assert_eq!(ranges[0].hue, 25.0);
+                assert_eq!(ranges[0].saturation, 45.0);
+                assert_eq!(ranges[0].bounds, [-30.0, 0.0, 30.0, 60.0]);
+            }
+            _ => panic!("hueSaturation"),
+        }
+        let updated = build_adjustment_from("hueSaturation", &json!({ "reds": { "saturation": 60 } }), Some(&legacy))
+            .unwrap_or_else(|e| panic!("{e}"));
+        match updated {
+            Adjustment::HueSaturation { ranges, .. } => {
+                assert_eq!(ranges[0].hue, 25.0);
+                assert_eq!(ranges[0].saturation, 60.0);
+                assert_eq!(ranges[0].bounds, [-30.0, 0.0, 30.0, 60.0]);
+            }
+            _ => panic!("hueSaturation"),
+        }
+    }
+
+    #[test]
+    fn selective_color_round_trips_all_nine_ranges() {
+        let mut adjustments = [[0.0f32; 4]; 9];
+        adjustments[0] = [15.0, -20.0, 35.0, -5.0];
+        adjustments[6] = [-10.0, 5.0, -15.0, 20.0];
+        adjustments[8] = [40.0, 25.0, -30.0, 10.0];
+        let adj = round_trip("selectiveColor", json!({ "relative": false, "adjustments": adjustments }));
+        match adj {
+            Adjustment::SelectiveColor { relative, adjustments: actual } => {
+                assert!(!relative);
+                assert_eq!(actual, adjustments);
+            }
+            _ => panic!("selectiveColor"),
+        }
+        let legacy = build_adjustment("selectiveColor", &json!({
+            "method": "absolute", "reds": [-5, 10, 15, -20], "whites": [5, -10, 20, -30]
+        })).unwrap_or_else(|e| panic!("{e}"));
+        match legacy {
+            Adjustment::SelectiveColor { relative, adjustments: actual } => {
+                assert!(!relative);
+                assert_eq!(actual[0], [-5.0, 10.0, 15.0, -20.0]);
+                assert_eq!(actual[6], [5.0, -10.0, 20.0, -30.0]);
+            }
+            _ => panic!("selectiveColor"),
+        }
+        let updated = build_adjustment_from("selectiveColor", &json!({ "blacks": [5, 10, -15, 20] }), Some(&legacy))
+            .unwrap_or_else(|e| panic!("{e}"));
+        match updated {
+            Adjustment::SelectiveColor { relative, adjustments: actual } => {
+                assert!(!relative);
+                assert_eq!(actual[0], [-5.0, 10.0, 15.0, -20.0]);
+                assert_eq!(actual[6], [5.0, -10.0, 20.0, -30.0]);
+                assert_eq!(actual[8], [5.0, 10.0, -15.0, 20.0]);
+            }
+            _ => panic!("selectiveColor"),
+        }
+        assert!(build_adjustment("selectiveColor", &json!({ "reds": [0, 0, 0] })).is_err());
+        assert!(build_adjustment("selectiveColor", &json!({ "reds": [0, "bad", 0, 0] })).is_err());
+    }
+
+    #[test]
+    fn unknown_adjustment_kind_still_rejected() {
+        assert!(build_adjustment("sepia", &json!({})).is_err());
     }
 }
 
@@ -668,8 +1226,74 @@ fn preview_bytes(img: Rgba8Image) -> Vec<u8> {
     out
 }
 
-fn buffer_bytes(buf: Buffer) -> Vec<u8> {
-    preview_bytes(buf.to_rgba8())
+#[derive(Clone)]
+struct DisplayTransformEntry {
+    bytes: Arc<Vec<u8>>,
+    transform: Option<Arc<Transform>>,
+}
+
+static DISPLAY_TRANSFORMS: OnceLock<Mutex<HashMap<u64, DisplayTransformEntry>>> = OnceLock::new();
+
+fn display_transform(doc: &Document) -> Option<Arc<Transform>> {
+    if doc.mode != ColorMode::Rgb {
+        return None;
+    }
+    let bytes = doc.icc_profile.as_ref()?;
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let key = hasher.finish();
+    let cache = DISPLAY_TRANSFORMS.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && hit.bytes.as_slice() == bytes.as_slice()
+    {
+        return hit.transform.clone();
+    }
+    let srgb = Builtin::Srgb.profile();
+    let transform = match Profile::parse(bytes.as_slice()) {
+        Ok(profile) if profile.color_space == ColorSpace::Rgb && profile.content_hash() != srgb.content_hash() => {
+            photocraft_cms::cached(&profile, srgb, TransformOptions { precise_float: false, ..Default::default() }).ok()
+        }
+        _ => None,
+    };
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 32 {
+        cache.clear();
+    }
+    cache.insert(key, DisplayTransformEntry { bytes: Arc::new(bytes.as_slice().to_vec()), transform: transform.clone() });
+    transform
+}
+
+fn display_rgba8(doc: &Document, mut img: Rgba8Image) -> Rgba8Image {
+    if let Some(transform) = display_transform(doc) {
+        let row_bytes = (img.width as usize).saturating_mul(4).max(1);
+        let band_bytes = row_bytes.saturating_mul(256);
+        for band in img.pixels.chunks_mut(band_bytes) {
+            let src = band.to_vec();
+            let mut dst = vec![0u8; src.len()];
+            transform.convert_u8(&src, 4, &mut dst, 4, true);
+            band.copy_from_slice(&dst);
+        }
+    }
+    img
+}
+
+fn display_f32(doc: &Document, pixels: &mut [[f32; 4]]) {
+    if let Some(transform) = display_transform(doc) {
+        transform.apply(pixels.as_flattened_mut(), 4);
+    }
+}
+
+fn icc_details(doc: &Document) -> (String, String, bool) {
+    let Some(bytes) = doc.icc_profile.as_ref() else {
+        return (String::new(), String::new(), false);
+    };
+    match Profile::parse(bytes.as_slice()) {
+        Ok(profile) => {
+            let managed = doc.mode == ColorMode::Rgb && profile.color_space == ColorSpace::Rgb;
+            (profile.description, format!("{:?}", profile.color_space), managed)
+        }
+        Err(_) => ("无效 ICC".to_string(), "未知".to_string(), false),
+    }
 }
 
 /// Creates a session. Every session owns its documents and history.
@@ -700,6 +1324,8 @@ pub extern "C" fn pc_configure_memory(dir_ptr: *const u8, dir_len: usize, spill_
         let dir = String::from_utf8_lossy(dir_bytes).to_string();
         let mut warnings: Vec<String> = Vec::new();
         let spill = usize::try_from(spill_budget).unwrap_or(usize::MAX);
+        let history = if spill == 0 { DEFAULT_HISTORY_BUDGET } else { (spill / 2).clamp(64 << 20, 512 << 20) };
+        HISTORY_BUDGET.store(history, Ordering::Relaxed);
         let spill_dir = (!dir.is_empty() && spill > 0).then(|| std::path::PathBuf::from(&dir));
         if let Err(e) = photocraft_raster::spill::configure(spill_dir.as_deref(), spill) {
             warnings.push(format!("spill disabled: {e}"));
@@ -1108,6 +1734,39 @@ pub extern "C" fn pc_preview_size(
     })
 }
 
+/// Renders `[width u32][height u32][RGBA8]` into an owned buffer under one document read lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_preview_buffer(
+    session: *mut Session,
+    id: u64,
+    max_side: u32,
+    out: *mut *mut PcBuffer,
+) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        if out.is_null() {
+            return fail("null preview output");
+        }
+        // SAFETY: live session pointer and caller-provided output slot.
+        let s = unsafe { &*session };
+        let entry = match s.entry(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let entry_guard = entry.read().unwrap_or_else(|e| e.into_inner());
+        let side = max_side.clamp(1, MAX_PREVIEW_SIDE);
+        let img = display_rgba8(&entry_guard.doc, photocraft_compose::thumbnail(&entry_guard.doc, side));
+        let bytes = preview_bytes(img);
+        let width = u32::from_le_bytes(bytes[..4].try_into().expect("preview width header"));
+        let height = u32::from_le_bytes(bytes[4..8].try_into().expect("preview height header"));
+        // SAFETY: out is a caller-provided slot.
+        unsafe { *out = PcBuffer::from_vec(bytes) };
+        ok(json!({ "width": width, "height": height }))
+    })
+}
+
 /// Renders a downscaled preview directly into caller-owned `[width u32][height u32][RGBA8]` storage.
 #[unsafe(no_mangle)]
 pub extern "C" fn pc_preview(
@@ -1133,7 +1792,7 @@ pub extern "C" fn pc_preview(
         let entry_guard = entry.read().unwrap_or_else(|e| e.into_inner());
         let entry = &*entry_guard;
         let side = max_side.clamp(1, MAX_PREVIEW_SIDE);
-        let img = photocraft_compose::thumbnail(&entry.doc, side);
+        let img = display_rgba8(&entry.doc, photocraft_compose::thumbnail(&entry.doc, side));
         let width = img.width;
         let height = img.height;
         let required = match 8usize.checked_add(img.pixels.len()) {
@@ -1208,6 +1867,7 @@ pub extern "C" fn pc_layer_thumbnail(session: *mut Session, id: u64, layer: u64,
                 img.pixels[o + 3] = quant(px[3]);
             }
         }
+        let img = display_rgba8(&entry.doc, img);
         if !out.is_null() {
             // SAFETY: out is a caller-provided slot.
             unsafe { *out = PcBuffer::from_vec(preview_bytes(img)) };
@@ -1241,7 +1901,7 @@ pub extern "C" fn pc_render(session: *mut Session, id: u64, x: i32, y: i32, w: i
         let buf = photocraft_compose::render(&entry.doc, rect);
         if !out.is_null() {
             // SAFETY: out is a caller-provided slot.
-            unsafe { *out = PcBuffer::from_vec(buffer_bytes(buf)) };
+            unsafe { *out = PcBuffer::from_vec(preview_bytes(display_rgba8(&entry.doc, buf.to_rgba8()))) };
         }
         ok(json!({ "width": w, "height": h }))
     })
@@ -1270,7 +1930,7 @@ pub extern "C" fn pc_render_pixels(session: *mut Session, id: u64, x: i32, y: i3
         let entry_guard = entry.read().unwrap_or_else(|e| e.into_inner());
         let entry = &*entry_guard;
         let rect = Rect::new(x, y, x.saturating_add(w), y.saturating_add(h));
-        let img = photocraft_compose::render(&entry.doc, rect).to_rgba8();
+        let img = display_rgba8(&entry.doc, photocraft_compose::render(&entry.doc, rect).to_rgba8());
         // `compose` returns an empty image when a rectangle is too large to allocate; a size
         // mismatch means the bytes cannot back a `PixelMap` of the requested region.
         if img.width != w as u32 || img.height != h as u32 {
@@ -1310,7 +1970,8 @@ pub extern "C" fn pc_histogram(session: *mut Session, id: u64) -> *mut PcBuffer 
         let rect = Rect::new(0, 0, doc.size.width as i32, doc.size.height as i32);
         let mut total = photocraft_algo::histogram::RgbHistogram::default();
         // 256 行/条带：10000px 宽时峰值约 41 MB，且超宽画布不会让默认条带高度摊到 1 行以下。
-        let rendered = photocraft_compose::render_bands(&doc, rect, 256, |band| {
+        let rendered = photocraft_compose::render_bands(&doc, rect, 256, |mut band| {
+            display_f32(&doc, &mut band.px);
             let part = photocraft_algo::histogram::RgbHistogram::from_rgba(&band.px);
             for (dst, src) in total.channels.iter_mut().zip(&part.channels) {
                 for (a, b) in dst.iter_mut().zip(src) {
@@ -1382,6 +2043,7 @@ pub extern "C" fn pc_metadata(session: *mut Session, id: u64) -> *mut PcBuffer {
             }),
             _ => Value::Null,
         };
+        let (icc_name, icc_color_space, icc_managed) = icc_details(doc);
         ok(json!({
             "name": doc.name,
             "width": doc.size.width,
@@ -1392,6 +2054,9 @@ pub extern "C" fn pc_metadata(session: *mut Session, id: u64) -> *mut PcBuffer {
             "layers": count_doc_layers(&doc.layers),
             "selection": doc.selection.is_some(),
             "iccBytes": doc.icc_profile.as_ref().map(|p| p.len()).unwrap_or(0),
+            "iccName": icc_name,
+            "iccColorSpace": icc_color_space,
+            "iccManaged": icc_managed,
             "xmp": doc.metadata.xmp.is_some(),
             "exif": exif,
         }))
@@ -1500,6 +2165,128 @@ mod metadata_api_tests {
 
         pc_close(session, doc);
         pc_session_free(session);
+    }
+}
+
+#[cfg(test)]
+mod icc_display_tests {
+    #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+    use super::*;
+
+    fn take_bytes(buf: *mut PcBuffer, ctx: &str) -> Vec<u8> {
+        assert!(!buf.is_null(), "{ctx}: expected a buffer");
+        let bytes = unsafe {
+            let b = &*buf;
+            std::slice::from_raw_parts(b.ptr, b.len).to_vec()
+        };
+        pc_buffer_free(buf);
+        bytes
+    }
+
+    fn read_json(buf: *mut PcBuffer, ctx: &str) -> Value {
+        serde_json::from_slice(&take_bytes(buf, ctx)).unwrap_or_else(|e| panic!("{ctx}: {e}"))
+    }
+
+    fn fixture() -> (*mut Session, u64, u64) {
+        let session = pc_session_new();
+        let created = read_json(pc_document_new(session, 2, 2, b"icc".as_ptr(), 3), "new");
+        assert_eq!(created["ok"].as_bool(), Some(true), "{created}");
+        let doc = created["data"]["id"].as_u64().expect("document id");
+        let info = read_json(pc_info(session, doc), "info");
+        let layer = info["data"]["layers"][0]["id"].as_u64().expect("layer id");
+        (session, doc, layer)
+    }
+
+    fn with_doc(session: *mut Session, doc: u64, f: impl FnOnce(&mut Document)) {
+        let session = unsafe { &*session };
+        let entry = session.entry(doc).expect("document");
+        let mut entry = entry.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut entry.doc);
+    }
+
+    fn fill_and_tag(session: *mut Session, doc: u64, layer: u64, icc: Option<Vec<u8>>) {
+        with_doc(session, doc, |document| {
+            document.icc_profile = icc.map(Arc::new);
+            let layer = find_layer_mut(&mut document.layers, layer).expect("layer");
+            if let LayerContent::Raster(surface) = &mut layer.content {
+                surface.fill_rect(Rect::new(0, 0, 2, 2), &[59.0 / 255.0, 105.0 / 255.0, 171.0 / 255.0, 153.0 / 255.0]);
+            }
+        });
+    }
+
+    #[test]
+    fn embedded_rgb_profile_drives_render_preview_histogram_and_metadata() {
+        let (session, doc, layer) = fixture();
+        let p3 = Builtin::DisplayP3.profile().to_bytes();
+        fill_and_tag(session, doc, layer, Some(p3.as_ref().clone()));
+
+        let src = [59u8, 105, 171, 153];
+        let mut expected = [0u8; 4];
+        let transform = Transform::new(Builtin::DisplayP3.profile(), Builtin::Srgb.profile(), Default::default(), true).expect("P3 to sRGB");
+        transform.convert_u8(&src, 4, &mut expected, 4, true);
+        assert_ne!(expected, src, "fixture must change under the display transform");
+
+        let mut rendered = std::ptr::null_mut();
+        let state = read_json(pc_render_pixels(session, doc, 0, 0, 2, 2, &mut rendered), "render pixels");
+        assert_eq!(state["ok"].as_bool(), Some(true), "{state}");
+        let pixels = take_bytes(rendered, "render pixels");
+        assert_eq!(pixels.len(), 16);
+        for pixel in pixels.chunks_exact(4) {
+            assert_eq!(pixel, expected, "render must use the embedded profile");
+        }
+
+        let mut raw = std::ptr::null_mut();
+        let state = read_json(pc_render(session, doc, 0, 0, 2, 2, &mut raw), "render");
+        assert_eq!(state["ok"].as_bool(), Some(true), "{state}");
+        let raw = take_bytes(raw, "render");
+        assert_eq!(&raw[8..], &pixels[..], "render and renderPixels must agree");
+
+        let mut preview = [0u8; 8 + 16];
+        let state = read_json(pc_preview(session, doc, 2, preview.as_mut_ptr(), preview.len()), "preview");
+        assert_eq!(state["ok"].as_bool(), Some(true), "{state}");
+        assert_eq!(&preview[8..], &pixels[..], "preview must use the same display transform");
+
+        let histogram = read_json(pc_histogram(session, doc), "histogram");
+        assert_eq!(histogram["ok"].as_bool(), Some(true), "{histogram}");
+        let mut expected_pixels = vec![[59.0f32 / 255.0, 105.0 / 255.0, 171.0 / 255.0, 153.0 / 255.0]; 4];
+        let float_transform = Transform::with_options(
+            Builtin::DisplayP3.profile(),
+            Builtin::Srgb.profile(),
+            TransformOptions { precise_float: false, ..Default::default() },
+        )
+        .expect("float transform");
+        float_transform.apply(expected_pixels.as_flattened_mut(), 4);
+        let expected_histogram = photocraft_algo::histogram::RgbHistogram::from_rgba(&expected_pixels);
+        for channel in 0..3 {
+            assert_eq!(histogram["data"]["rgb"][channel], json!(&expected_histogram.channels[channel][..]), "histogram channel {channel}");
+        }
+
+        let metadata = read_json(pc_metadata(session, doc), "metadata");
+        assert_eq!(metadata["ok"].as_bool(), Some(true), "{metadata}");
+        assert_eq!(metadata["data"]["iccColorSpace"].as_str(), Some("Rgb"));
+        assert_eq!(metadata["data"]["iccManaged"].as_bool(), Some(true));
+        assert!(metadata["data"]["iccName"].as_str().unwrap_or_default().contains("Display P3"));
+
+        pc_close(session, doc);
+        pc_session_free(session);
+    }
+
+    #[test]
+    fn missing_invalid_and_srgb_profiles_leave_pixels_unchanged() {
+        for icc in [None, Some(vec![1u8, 2, 3, 4]), Some(Builtin::Srgb.profile().to_bytes().to_vec())] {
+            let (session, doc, layer) = fixture();
+            fill_and_tag(session, doc, layer, icc);
+            let mut rendered = std::ptr::null_mut();
+            let state = read_json(pc_render_pixels(session, doc, 0, 0, 2, 2, &mut rendered), "render pixels");
+            assert_eq!(state["ok"].as_bool(), Some(true), "{state}");
+            let pixels = take_bytes(rendered, "render pixels");
+            for pixel in pixels.chunks_exact(4) {
+                assert_eq!(pixel, &[59, 105, 171, 153], "unmanaged or sRGB input must stay unchanged");
+            }
+            pc_close(session, doc);
+            pc_session_free(session);
+        }
     }
 }
 
@@ -3373,9 +4160,9 @@ fn layer_mask_json(layer: &Layer) -> Value {
     }
 }
 
-/// 可挂蒙版的图层类型（`C-MASK-API@1 §D` 第 5 条）：像素 / 形状 / 文字。
+/// 可挂蒙版的图层类型（`C-MASK-API@1 §D` 第 5 条）：像素 / 形状 / 文字 / 调整。
 fn mask_capable(content: &LayerContent) -> bool {
-    matches!(content, LayerContent::Raster(_) | LayerContent::Shape(_) | LayerContent::Text(_))
+    matches!(content, LayerContent::Raster(_) | LayerContent::Shape(_) | LayerContent::Text(_) | LayerContent::Adjustment(_) | LayerContent::Filter(_))
 }
 
 /// 用当前选区构造蒙版值（`C-MASK-API@1 §E.4`）：`reveal` 取选区覆盖值，`hide` 取补值；
@@ -3448,7 +4235,7 @@ fn apply_mask_pixels(layer: &Layer, doc: &Document) -> Result<Surface, String> {
 }
 
 /// 读取图层蒙版状态。只读：不 checkpoint、不改 revision、不改文档（`C-MASK-API@1 §E.1`）。
-/// 对任何存在的图层都成功（组/调整/填充层返回 `present=false`）。
+/// 对任何存在的图层都成功（组/填充层返回 `present=false`）。
 #[unsafe(no_mangle)]
 pub extern "C" fn pc_layer_mask_get(session: *mut Session, id: u64, layer: u64) -> *mut PcBuffer {
     guard(move || {
@@ -4895,6 +5682,67 @@ pub extern "C" fn pc_layer_fill_opacity(session: *mut Session, id: u64, layer: u
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_layer_blend_if_get(session: *mut Session, id: u64, layer: u64) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry(id) {
+            Ok(entry) => entry,
+            Err(error) => return fail(error),
+        };
+        let entry = entry.read().unwrap_or_else(|e| e.into_inner());
+        let Some(target) = find_layer(&entry.doc.layers, layer) else {
+            return fail("layer not found");
+        };
+        ok(blend_if_json(&target.blend_if, entry.doc.mode))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_layer_blend_if_set(session: *mut Session, id: u64, layer: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let params = match unsafe { slice(params_ptr, params_len) } {
+            Ok(params) => params,
+            Err(error) => return fail(error),
+        };
+        let params: Value = match serde_json::from_slice(params) {
+            Ok(params) => params,
+            Err(error) => return fail(format!("Blend If parameters are invalid: {error}")),
+        };
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry_mut(id) {
+            Ok(entry) => entry,
+            Err(error) => return fail(error),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        if find_layer(&entry.doc.layers, layer).is_none() {
+            return fail("layer not found");
+        }
+        let blend_if = match parse_blend_if(&params, entry.doc.mode) {
+            Ok(blend_if) => blend_if,
+            Err(error) => return fail(error),
+        };
+        let original = find_layer(&entry.doc.layers, layer).map(|target| target.blend_if.clone());
+        if original.as_ref() == Some(&blend_if) {
+            return ok(Value::Null);
+        }
+        entry.checkpoint_named("混合条件");
+        if let Some(target) = find_layer_mut(&mut entry.doc.layers, layer) {
+            target.blend_if = blend_if;
+        }
+        ok(Value::Null)
+    })
+}
+
 /// 新建空白像素图层（桌面版 `layer.new.layer` 的鸿蒙子集）：在 `above` 之上插入一个空 Raster 层。
 ///
 /// `above == 0` 表示插到最顶层之上；`above` 位于组内时插到该组（最外层祖先）之上，不进入组内部。
@@ -4943,6 +5791,156 @@ pub extern "C" fn pc_layer_create(session: *mut Session, id: u64, above: u64, na
         let new_id = layer.id.0;
         entry.doc.layers.insert(index, layer);
         ok(json!({ "layerId": new_id, "info": doc_info(entry) }))
+    })
+}
+
+fn filter_layer_json(layer: &Layer) -> Result<Value, String> {
+    match &layer.content {
+        LayerContent::Filter(filters) => Ok(json!({
+            "filters": filters,
+            "blend": format!("{:?}", layer.blend),
+            "opacity": layer.opacity,
+        })),
+        _ => Err("not a filter layer".into()),
+    }
+}
+
+fn parse_filter_layers(value: &Value) -> Result<Vec<FilterLayer>, String> {
+    let filters = serde_json::from_value::<Vec<FilterLayer>>(value.clone()).map_err(|e| format!("invalid filter layer: {e}"))?;
+    if filters.is_empty() {
+        return Err("filter layer must contain at least one filter".into());
+    }
+    if filters.iter().any(|entry| !entry.opacity.is_finite() || !(0.0..=1.0).contains(&entry.opacity)) {
+        return Err("filter opacity must be between 0 and 1".into());
+    }
+    Ok(filters)
+}
+
+/// Creates a non-destructive filter layer above `above` (zero inserts at the top).
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_filter_layer_create(session: *mut Session, id: u64, above: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let params = match unsafe { slice(params_ptr, params_len) } {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let value: Value = match serde_json::from_slice(params) {
+            Ok(v) => v,
+            Err(e) => return fail(format!("invalid filter layer parameters: {e}")),
+        };
+        let filter = match serde_json::from_value::<FilterParams>(value.get("filter").cloned().unwrap_or(Value::Null)) {
+            Ok(filter) => filter,
+            Err(e) => return fail(format!("invalid filter parameters: {e}")),
+        };
+        let blend = match value.get("blend").and_then(Value::as_str) {
+            Some(name) => match parse_blend_mode(name) {
+                Some(blend) => blend,
+                None => return fail(format!("invalid blend mode: {name}")),
+            },
+            None => BlendMode::Normal,
+        };
+        let opacity = value.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return fail("filter opacity must be between 0 and 1");
+        }
+        let name = value.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        if name.chars().count() > 200 {
+            return fail("layer name is too long");
+        }
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        let index = if above == 0 {
+            entry.doc.layers.len()
+        } else {
+            match entry.doc.layers.iter().position(|l| l.id.0 == above) {
+                Some(i) => i + 1,
+                None => match top_index_containing(&entry.doc.layers, above) {
+                    Some(i) => i + 1,
+                    None => return fail(format!("layer not found: {above}")),
+                },
+            }
+        };
+        let layer_name = if name.is_empty() { "滤镜层".to_string() } else { name.to_string() };
+        entry.checkpoint_named("新建滤镜层");
+        let layer = Layer::new(layer_name, LayerContent::Filter(vec![FilterLayer { filter, blend, opacity, visible: true }]));
+        let new_id = layer.id.0;
+        entry.doc.layers.insert(index, layer);
+        ok(json!({ "layerId": new_id, "info": doc_info(entry) }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_filter_layer_get(session: *mut Session, id: u64, layer: u64) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let entry_guard = entry.read().unwrap_or_else(|e| e.into_inner());
+        match find_layer(&entry_guard.doc.layers, layer) {
+            Some(target) => match filter_layer_json(target) {
+                Ok(data) => ok(data),
+                Err(e) => fail(e),
+            },
+            None => fail("layer not found"),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_filter_layer_set(session: *mut Session, id: u64, layer: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let params = match unsafe { slice(params_ptr, params_len) } {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let value: Value = match serde_json::from_slice(params) {
+            Ok(value) => value,
+            Err(e) => return fail(format!("invalid filter layer parameters: {e}")),
+        };
+        let filters = match value.get("filters").ok_or_else(|| "filters is required".to_string()).and_then(parse_filter_layers) {
+            Ok(filters) => filters,
+            Err(e) => return fail(e),
+        };
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        let unchanged = match find_layer(&entry.doc.layers, layer) {
+            Some(target) => matches!(&target.content, LayerContent::Filter(current) if current == &filters),
+            None => return fail("layer not found"),
+        };
+        if unchanged {
+            return ok(Value::Null);
+        }
+        entry.checkpoint_named("编辑滤镜层");
+        if let Some(target) = find_layer_mut(&mut entry.doc.layers, layer)
+            && let LayerContent::Filter(current) = &mut target.content
+        {
+            *current = filters;
+        }
+        ok(Value::Null)
     })
 }
 
@@ -5327,6 +6325,7 @@ pub extern "C" fn pc_layer_delete(session: *mut Session, id: u64, layer: u64) ->
 }
 
 /// Adds an adjustment layer above every other layer. `params` is a JSON object.
+/// The active selection becomes its reveal mask and is consumed; without a selection it gets a white mask.
 #[unsafe(no_mangle)]
 pub extern "C" fn pc_adjustment_add(
     session: *mut Session,
@@ -5363,11 +6362,28 @@ pub extern "C" fn pc_adjustment_add(
         };
         let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
         let entry = &mut *entry_guard;
+        let had_selection = entry.doc.selection.is_some();
+        let mask = if had_selection {
+            match mask_from_selection(&entry.doc, "reveal") {
+                Ok(mask) => mask,
+                Err(e) => return fail(e),
+            }
+        } else {
+            match mask_at_depth(LayerMask::reveal_all(), entry.doc.depth) {
+                Ok(mask) => mask,
+                Err(e) => return fail(e),
+            }
+        };
         entry.checkpoint();
         let mut layer = Layer::new(layer_name(&kind), LayerContent::Adjustment(adj));
         layer.opacity = 1.0;
-        entry.doc.layers.push(layer.clone());
-        ok(json!({ "layerId": layer.id.0, "info": doc_info(entry) }))
+        layer.mask = Some(mask);
+        let layer_id = layer.id.0;
+        entry.doc.layers.push(layer);
+        if had_selection {
+            entry.doc.selection = None;
+        }
+        ok(json!({ "layerId": layer_id, "info": doc_info(entry) }))
     })
 }
 
@@ -5399,23 +6415,32 @@ pub extern "C" fn pc_adjustment_update(
         };
         let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
         let entry = &mut *entry_guard;
-        let kind = match find_layer(&entry.doc.layers, layer).map(|l| l.content.clone()) {
-            Some(LayerContent::Adjustment(adj)) => match &adj {
-                Adjustment::BrightnessContrast { .. } => "brightnessContrast",
-                Adjustment::Levels { .. } => "levels",
-                Adjustment::Curves { .. } => "curves",
-                Adjustment::Exposure { .. } => "exposure",
-                Adjustment::Vibrance { .. } => "vibrance",
-                Adjustment::HueSaturation { .. } => "hueSaturation",
-                Adjustment::BlackWhite { .. } => "blackWhite",
-                Adjustment::Invert => "invert",
-                Adjustment::Posterize { .. } => "posterize",
-                Adjustment::Threshold { .. } => "threshold",
-                _ => return fail("this adjustment kind is not editable here"),
-            },
+        let current = find_layer(&entry.doc.layers, layer).map(|l| l.content.clone());
+        let base = match &current {
+            Some(LayerContent::Adjustment(adj)) => adj,
             _ => return fail("not an adjustment layer"),
         };
-        let adj = match build_adjustment(kind, &params) {
+        let kind = match base {
+            Adjustment::BrightnessContrast { .. } => "brightnessContrast",
+            Adjustment::Levels { .. } => "levels",
+            Adjustment::Curves { .. } => "curves",
+            Adjustment::Exposure { .. } => "exposure",
+            Adjustment::Vibrance { .. } => "vibrance",
+            Adjustment::HueSaturation { .. } => "hueSaturation",
+            Adjustment::BlackWhite { .. } => "blackWhite",
+            Adjustment::GradientMap { .. } => "gradientMap",
+            Adjustment::SelectiveColor { .. } => "selectiveColor",
+            Adjustment::ColorLookup { .. } => "colorLookup",
+            Adjustment::Invert => "invert",
+            Adjustment::Posterize { .. } => "posterize",
+            Adjustment::Threshold { .. } => "threshold",
+            Adjustment::WhiteBalance { .. } => "whiteBalance",
+            Adjustment::ColorBalance { .. } => "colorBalance",
+            Adjustment::ChannelMixer { .. } => "channelMixer",
+            Adjustment::PhotoFilter { .. } => "photoFilter",
+            _ => return fail("this adjustment kind is not editable here"),
+        };
+        let adj = match build_adjustment_from(kind, &params, Some(base)) {
             Ok(a) => a,
             Err(e) => return fail(e),
         };
@@ -5599,9 +6624,85 @@ pub extern "C" fn pc_redo_steps(session: *mut Session, id: u64, steps: u32) -> *
     })
 }
 
-/// Encodes the document into `out`. `format` is `png`, `jpeg`, `webp`, `tiff` or `psd`.
+fn export_document(doc: &Document, format: &str, quality: u8, max_side: u32) -> Result<(Vec<u8>, Vec<String>), String> {
+    if !matches!(format, "png" | "jpeg" | "jpg" | "webp" | "tiff" | "tif" | "psd" | "psb") {
+        return Err(format!("unsupported export format: {format}"));
+    }
+    if max_side > 0 && matches!(format, "psd" | "psb") {
+        return Err("PSD/PSB export does not support scaled output".into());
+    }
+    if max_side > 0 {
+        let codec_format = match format {
+            "png" => CodecFormat::Png,
+            "jpeg" | "jpg" => CodecFormat::Jpeg,
+            "webp" => CodecFormat::WebP,
+            "tiff" | "tif" => CodecFormat::Tiff,
+            _ => return Err("scaled export supports PNG, JPEG, WebP and TIFF only".into()),
+        };
+        let img = display_rgba8(doc, photocraft_compose::thumbnail(doc, max_side));
+        let mut pixels = img.pixels;
+        if codec_format == CodecFormat::Jpeg {
+            for px in pixels.chunks_exact_mut(4) {
+                let alpha = px[3] as u32;
+                for c in 0..3 {
+                    px[c] = ((px[c] as u32 * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+                }
+                px[3] = 255;
+            }
+        }
+        let layout = if codec_format == CodecFormat::Jpeg { ChannelLayout::Rgb } else { ChannelLayout::Rgba };
+        let data = if layout == ChannelLayout::Rgb {
+            pixels.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]).collect()
+        } else {
+            pixels
+        };
+        let mut image = CodecImage::from_u8(img.width, img.height, layout, data).map_err(|e| format!("{e}"))?;
+        image.meta.dpi = Some((doc.resolution_dpi, doc.resolution_dpi));
+        let mut opts = photocraft_codecs::EncodeOptions::default();
+        opts.jpeg_quality = quality.clamp(1, 100);
+        opts.webp_quality = quality.clamp(1, 100);
+        opts.webp_lossless = false;
+        let bytes = photocraft_codecs::encode(&image, codec_format, &opts).map_err(|e| format!("{e}"))?;
+        return Ok((bytes, Vec::new()));
+    }
+    let mut opts = photocraft_io::ExportOptions::default();
+    opts.encode.jpeg_quality = quality.clamp(1, 100);
+    opts.encode.webp_quality = quality.clamp(1, 100);
+    // codecs 默认 lossless=true 会让质量滑块空转；应用导出统一走有损 VP8。
+    opts.encode.webp_lossless = false;
+    let name = format!("export.{format}");
+    photocraft_io::export(doc, &name, &opts).map(|result| (result.bytes, result.warnings)).map_err(|e| format!("{e}"))
+}
+
+/// Encodes the document into `out`. `format` is `png`, `jpeg`, `webp`, `tiff`, `psd` or `psb`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pc_export(session: *mut Session, id: u64, format_ptr: *const u8, format_len: usize, quality: u8, out: *mut *mut PcBuffer) -> *mut PcBuffer {
+    export_with_side(session, id, format_ptr, format_len, quality, 0, out)
+}
+
+/// Encodes a scaled flat image into `out`; `max_side` of zero keeps the full document size.
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_export_scaled(
+    session: *mut Session,
+    id: u64,
+    format_ptr: *const u8,
+    format_len: usize,
+    quality: u8,
+    max_side: u32,
+    out: *mut *mut PcBuffer,
+) -> *mut PcBuffer {
+    export_with_side(session, id, format_ptr, format_len, quality, max_side.min(MAX_PREVIEW_SIDE), out)
+}
+
+fn export_with_side(
+    session: *mut Session,
+    id: u64,
+    format_ptr: *const u8,
+    format_len: usize,
+    quality: u8,
+    max_side: u32,
+    out: *mut *mut PcBuffer,
+) -> *mut PcBuffer {
     guard(move || {
         if session.is_null() {
             return fail("null session");
@@ -5610,11 +6711,6 @@ pub extern "C" fn pc_export(session: *mut Session, id: u64, format_ptr: *const u
             Ok(b) => String::from_utf8_lossy(b).to_lowercase(),
             Err(e) => return fail(e),
         };
-        // 格式出口闭环（FMT-EXPORT@1）：显式接受 psb；io 层把 .psb 映射为 force_psb=true，
-        // 与 psd 超出 2GB 自动降级 PSB 共用同一条编码路径。
-        if !matches!(format.as_str(), "png" | "jpeg" | "jpg" | "webp" | "tiff" | "tif" | "psd" | "psb") {
-            return fail(format!("unsupported export format: {format}"));
-        }
         // SAFETY: live session pointer.
         let s = unsafe { &*session };
         let entry = match s.entry(id) {
@@ -5622,22 +6718,15 @@ pub extern "C" fn pc_export(session: *mut Session, id: u64, format_ptr: *const u
             Err(e) => return fail(e),
         };
         let entry_guard = entry.read().unwrap_or_else(|e| e.into_inner());
-        let entry = &*entry_guard;
-        let mut opts = photocraft_io::ExportOptions::default();
-        opts.encode.jpeg_quality = quality.clamp(1, 100);
-        opts.encode.webp_quality = quality.clamp(1, 100);
-        // codecs 默认 lossless=true 会让质量滑块空转；应用导出统一走有损 VP8。
-        opts.encode.webp_lossless = false;
-        let name = format!("export.{format}");
-        match photocraft_io::export(&entry.doc, &name, &opts) {
-            Ok(result) => {
+        match export_document(&entry_guard.doc, &format, quality, max_side) {
+            Ok((bytes, warnings)) => {
                 if !out.is_null() {
                     // SAFETY: out is a caller-provided slot.
-                    unsafe { *out = PcBuffer::from_vec(result.bytes) };
+                    unsafe { *out = PcBuffer::from_vec(bytes) };
                 }
-                ok(json!({ "warnings": result.warnings }))
+                ok(json!({ "warnings": warnings }))
             }
-            Err(e) => fail(format!("{e}")),
+            Err(e) => fail(e),
         }
     })
 }
@@ -10325,7 +11414,7 @@ mod mask_api_tests {
                 .unwrap_or_else(|| panic!("pc_shape_create: 期望 data.layerId, 实际 {state}"))
         }
 
-        /// 新建调整层并返回 id（E9 构造「不可挂蒙版」目标，语义等同组/填充层）。
+        /// 新建调整层并返回 id；当前选区会成为蒙版，否则添加白色蒙版。
         fn create_adjustment(&self, kind: &str) -> u64 {
             let params = "{}";
             let state = read_json(
@@ -10840,8 +11929,7 @@ mod mask_api_tests {
 
     /// E9：12 组非法调用全部 `ok=false`、错误文本逐字匹配（`C-MASK-API@1 §D`）、`revision` 不变。
     ///
-    /// 说明：样本图没有组图层，第 12 组用 `pc_adjustment_add` 构造调整层（与「组/填充层」同属
-    /// `mask_capable == false` 的不可挂蒙版目标），语义等价、未伪造结果。
+    /// 说明：样本图没有组图层，第 12 组用 `pc_layer_group` 构造组（`mask_capable == false`）。
     #[test]
     fn e9_invalid_params_leave_document_untouched() {
         let ctx = open_sample();
@@ -10939,12 +12027,20 @@ mod mask_api_tests {
         assert_rev_unchanged(&ctx, "e9 形状层 apply", rev);
         groups += 1;
 
-        // 12) layer cannot take a pixel mask（调整层；样本图无组图层，语义等价）
-        let adjustment = ctx.create_adjustment("brightnessContrast");
+        // 12) layer cannot take a pixel mask（样本图无组图层，用 base 构造组）
+        let ids = format!("[{base}]");
+        let grouped = read_json(
+            pc_layer_group(ctx.session, ctx.doc, ids.as_bytes().as_ptr(), ids.len(), b"G".as_ptr(), 1),
+            "e9 group",
+        );
+        assert_ok(&grouped, "e9 group");
+        let group_id = grouped["data"]["groupId"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("e9 group: 期望 data.groupId, 实际 {grouped}"));
         let rev = ctx.rev();
-        let state = ctx.add_raw(adjustment, "reveal");
-        assert_err(&state, "e9 调整层 add", "layer cannot take a pixel mask");
-        assert_rev_unchanged(&ctx, "e9 调整层 add", rev);
+        let state = ctx.add_raw(group_id, "reveal");
+        assert_err(&state, "e9 组 add", "layer cannot take a pixel mask");
+        assert_rev_unchanged(&ctx, "e9 组 add", rev);
         groups += 1;
 
         eprintln!("e9 非法子用例={groups}（其中 get 调用 2 次），每次失败后 revision 均保持不变");
@@ -11226,16 +12322,32 @@ mod mask_api_tests {
         eprintln!("e13 text add/set/remove ok, apply rejected; rev={rev0}->{rev1}");
     }
 
-    /// E14：组与调整层不可挂像素蒙版（`mask_capable=false`）。
+    /// E14：组不可挂像素蒙版；调整层可挂、可编辑，但不可烘焙。
     #[test]
-    fn e14_group_and_adjustment_reject_pixel_mask() {
+    fn e14_group_rejects_mask_and_adjustment_supports_mask() {
         let ctx = open_sample();
         let base = sample_base_layer(&ctx);
         let adjustment = ctx.create_adjustment("brightnessContrast");
+        let initial = ctx.mask_data(adjustment, "e14 调整层初始白蒙版");
+        assert_bool(&initial, "present", true, "e14 调整层初始白蒙版");
+
+        let tuned = ctx.set(adjustment, r#"{"density":0.5,"feather":4}"#);
+        assert_num(&tuned["data"], "density", 0.5, "e14 调整层 set density");
+        assert_num(&tuned["data"], "feather", 4.0, "e14 调整层 set feather");
+        ctx.select_rect(SELECT_RECT);
+        let filled = ctx.fill(adjustment, "reveal");
+        assert_bool(&filled["data"], "present", true, "e14 调整层 fill");
+        assert_num(&filled["data"], "density", 0.5, "e14 fill 保留 density");
+        assert_num(&filled["data"], "feather", 4.0, "e14 fill 保留 feather");
+        let selection = ctx.selection_data("e14 fill 后选区");
+        assert_bool(&selection, "active", true, "e14 fill 不清除选区");
+
+        ctx.remove(adjustment);
+        ctx.add(adjustment, "hide");
         let rev = ctx.rev();
-        let state = ctx.add_raw(adjustment, "reveal");
-        assert_err(&state, "e14 调整层 add", "layer cannot take a pixel mask");
-        assert_rev_unchanged(&ctx, "e14 调整层 add", rev);
+        let state = ctx.apply_raw(adjustment);
+        assert_err(&state, "e14 调整层 apply", "apply layer mask supports pixel layers only");
+        assert_rev_unchanged(&ctx, "e14 调整层 apply", rev);
 
         let ids = format!("[{base}]");
         let grouped = read_json(
@@ -11250,7 +12362,79 @@ mod mask_api_tests {
         let state = ctx.add_raw(group_id, "hide");
         assert_err(&state, "e14 组 add", "layer cannot take a pixel mask");
         assert_rev_unchanged(&ctx, "e14 组 add", rev);
-        eprintln!("e14 adjustment/group reject pixel mask, group id={group_id}");
+        eprintln!("e14 adjustment mask add/set/fill/remove ok, apply rejected; group id={group_id}");
+    }
+
+    /// E16：新增调整层把当前选区转成蒙版并消费选区；撤销/重做恢复完整局部语义。
+    #[test]
+    fn e16_adjustment_add_masks_selection_and_consumes_it() {
+        let ctx = open_sample();
+        let baseline = ctx.render(EDGE_REGION, "e16 无调整基线");
+        ctx.select_rect(SELECT_RECT);
+        let rev = ctx.rev();
+        let adjustment = ctx.create_adjustment("invert");
+        assert_eq!(ctx.rev(), rev + 1, "e16 新增调整层应恰好一次 checkpoint");
+
+        let mask = ctx.mask_data(adjustment, "e16 选区蒙版");
+        assert_bool(&mask, "present", true, "e16 选区蒙版 present");
+        assert_num(&mask, "density", 1.0, "e16 选区蒙版 density");
+        assert_num(&mask, "feather", 0.0, "e16 选区蒙版 feather");
+        let selection = ctx.selection_data("e16 新增后选区");
+        assert_bool(&selection, "active", false, "e16 选区应被消费");
+
+        let local = ctx.render(EDGE_REGION, "e16 局部反相");
+        let inside = assert_differs("e16 选区内核必须变化", EDGE_REGION, &baseline, &local);
+        let _ = assert_mean_at_most("e16 选区外核必须保持", EDGE_REGION, &baseline, &local, outside_selection_core, 0.0);
+        assert!(inside.changed > 0, "e16 选区内核必须存在实际像素差异");
+
+        ctx.undo("e16 undo 新增调整层");
+        let restored = ctx.render(EDGE_REGION, "e16 undo 后");
+        assert_same("e16 undo 应恢复原图", EDGE_REGION, &baseline, &restored);
+        let selection = ctx.selection_data("e16 undo 后选区");
+        assert_bool(&selection, "active", true, "e16 undo 应恢复选区");
+
+        let redone = read_json(pc_redo(ctx.session, ctx.doc), "e16 redo 新增调整层");
+        assert_ok(&redone, "e16 redo 新增调整层");
+        let repeated = ctx.render(EDGE_REGION, "e16 redo 后");
+        assert_same("e16 redo 应恢复局部反相", EDGE_REGION, &local, &repeated);
+
+        let inverted_baseline: Vec<u8> = baseline
+            .chunks_exact(4)
+            .flat_map(|px| px[..3].iter().map(|&v| 255 - v).chain(std::iter::once(px[3])).collect::<Vec<_>>())
+            .collect();
+        let zero = ctx.set(adjustment, r#"{"density":0}"#);
+        assert_num(&zero["data"], "density", 0.0, "e16 调整层蒙版零密度");
+        let zero_px = ctx.render(EDGE_REGION, "e16 零密度局部反相");
+        let zero_diff = assert_mean_at_most("e16 零密度应全图应用反相", EDGE_REGION, &inverted_baseline, &zero_px, |_, _| true, 1.0);
+        ctx.set(adjustment, r#"{"density":1}"#);
+
+        let state = ctx.set(adjustment, r#"{"density":0.5}"#);
+        assert_num(&state["data"], "density", 0.5, "e16 调整层蒙版半密度");
+        let read = ctx.mask_data(adjustment, "e16 半密度回读");
+        assert_num(&read, "density", 0.5, "e16 半密度回读 density");
+        assert_bool(&read, "enabled", true, "e16 半密度回读 enabled");
+        let half = ctx.render(EDGE_REGION, "e16 半密度局部反相");
+        let _ = assert_mean_at_most("e16 半密度选区内仍完整反相", EDGE_REGION, &local, &half, in_selection_core, 0.0);
+        let outside_expected: Vec<u8> = baseline
+            .chunks_exact(4)
+            .flat_map(|px| {
+                let mixed = px[..3].iter().map(|&v| ((u16::from(v) + u16::from(255 - v)) / 2) as u8);
+                mixed.chain(std::iter::once(px[3])).collect::<Vec<_>>()
+            })
+            .collect();
+        let mixed = assert_mean_at_most(
+            "e16 半密度选区外应混合原图与反相图",
+            EDGE_REGION,
+            &outside_expected,
+            &half,
+            outside_selection_core,
+            1.0,
+        );
+        for (x, y) in [(200, 200), (60, 60)] {
+            let i = ((y - EDGE_REGION.1) as usize * EDGE_REGION.2 as usize + (x - EDGE_REGION.0) as usize) * 4;
+            eprintln!("e16 ({x},{y}) baseline={:?} local={:?} half={:?}", &baseline[i..i + 4], &local[i..i + 4], &half[i..i + 4]);
+        }
+        eprintln!("e16 selection->adjustment mask: inside_changed={} zero_mean_error={:.4} outside_half_mean_error={:.4} rev={rev}->{}", inside.changed, zero_diff.mean, mixed.mean, ctx.rev());
     }
 
     /// E15：羽化上限 1000 仍可用（不 panic、过渡带存在、撤销可回 0）。
@@ -12121,6 +13305,38 @@ mod canvas_api_tests {
         assert_export_size(&c, (2600, 1700), "e10 resize 后导出");
 
         eprintln!("e10 export 2400x1500 -> 320x300 -> 2400x1500 -> 2600x1700 ok=true");
+    }
+
+    #[test]
+    fn e10b_scaled_export_preserves_aspect_and_supports_flat_formats() {
+        let c = Ctx::open("e10b");
+        assert_ok(&c.crop(CROP_RECT, "e10b crop"), "e10b: crop");
+        for format in ["png", "jpeg", "webp", "tiff"] {
+            let mut out: *mut PcBuffer = std::ptr::null_mut();
+            let ctx = format!("e10b scaled {format}");
+            let state = read_json(
+                pc_export_scaled(c.session, c.doc, format.as_ptr(), format.len(), 90, 128, &mut out),
+                &ctx,
+            );
+            assert_ok(&state, &ctx);
+            let bytes = take_bytes(out, &ctx);
+            let image = photocraft_codecs::decode(&bytes).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!((image.width(), image.height()), (128, 120), "{ctx}: scaled size");
+        }
+        for format in ["psd", "psb"] {
+            let mut out: *mut PcBuffer = std::ptr::null_mut();
+            let state = read_json(
+                pc_export_scaled(c.session, c.doc, format.as_ptr(), format.len(), 90, 128, &mut out),
+                "e10b scaled PSD rejection",
+            );
+            assert_eq!(state["ok"].as_bool(), Some(false), "e10b: {format} scaling must fail: {state}");
+            assert!(out.is_null(), "e10b: rejected {format} must not produce bytes");
+        }
+        let mut out: *mut PcBuffer = std::ptr::null_mut();
+        let state = read_json(pc_export_scaled(c.session, c.doc, b"png".as_ptr(), 3, 90, 1000, &mut out), "e10b no upscale");
+        assert_ok(&state, "e10b no upscale");
+        let image = photocraft_codecs::decode(&take_bytes(out, "e10b no upscale")).expect("decode no-upscale PNG");
+        assert_eq!((image.width(), image.height()), CROP_SIZE, "e10b: export must not upscale");
     }
 
     // E11 / 格式出口闭环（FMT-EXPORT@1）：UI 宣称的六种格式都应编码成功，
@@ -13236,6 +14452,24 @@ mod boundary_regression_tests {
     }
 
     #[test]
+    fn owned_preview_has_exact_header_and_pixel_length() {
+        for (width, height, side, expected) in [(80, 40, 20, (20, 10)), (40, 80, 20, (10, 20)), (32, 24, 64, (32, 24))] {
+            let fixture = Fixture::new(width, height);
+            let mut rendered = std::ptr::null_mut();
+            ok(pc_preview_buffer(fixture.session, fixture.doc, side, &mut rendered), "owned preview");
+            let bytes = PcBuffer::into_vec(rendered).expect("owned preview bytes");
+            assert_eq!(bytes.len(), 8 + expected.0 as usize * expected.1 as usize * 4);
+            assert_eq!(&bytes[..4], &(expected.0 as u32).to_le_bytes());
+            assert_eq!(&bytes[4..8], &(expected.1 as u32).to_le_bytes());
+            assert!(bytes[8..].iter().all(|byte| *byte == 255));
+
+            let mut caller = vec![0u8; bytes.len()];
+            ok(pc_preview(fixture.session, fixture.doc, side, caller.as_mut_ptr(), caller.len()), "caller preview");
+            assert_eq!(bytes, caller);
+        }
+    }
+
+    #[test]
     fn levels_and_curves_round_trip_render_and_undo() {
         let fixture = Fixture::new(4, 4);
         let levels = br#"{
@@ -13561,6 +14795,92 @@ mod boundary_regression_tests {
         );
         assert_eq!(fixture.state(), before);
     }
+
+    #[test]
+    fn blend_if_api_validates_edits_and_preserves_undo_history() {
+        let fixture = Fixture::new(16, 16);
+        let initial = ok(pc_layer_blend_if_get(fixture.session, fixture.doc, fixture.background), "get default Blend If");
+        assert_eq!(initial["data"]["supported"], true);
+        assert_eq!(initial["data"]["channels"], json!(["Gray", "Red", "Green", "Blue"]));
+        assert_eq!(initial["data"]["ranges"][0]["thisLayer"], json!([0, 0, 255, 255]));
+
+        let mut before_raw = std::ptr::null_mut();
+        ok(pc_render(fixture.session, fixture.doc, 0, 0, 16, 16, &mut before_raw), "render before Blend If");
+        let before_pixels = take(before_raw);
+        let revision = fixture.revision();
+        let params = json!({"ranges":[
+            {"thisLayer":[0,0,254,254],"underlying":[0,0,255,255]},
+            {"thisLayer":[0,0,255,255],"underlying":[0,0,255,255]},
+            {"thisLayer":[0,0,255,255],"underlying":[0,0,255,255]},
+            {"thisLayer":[0,0,255,255],"underlying":[0,0,255,255]}
+        ]})
+        .to_string();
+        ok(pc_layer_blend_if_set(fixture.session, fixture.doc, fixture.background, params.as_ptr(), params.len()), "set Blend If");
+        assert_eq!(fixture.revision(), revision + 1);
+        let got = ok(pc_layer_blend_if_get(fixture.session, fixture.doc, fixture.background), "get edited Blend If");
+        assert_eq!(got["data"]["ranges"][0]["thisLayer"], json!([0, 0, 254, 254]));
+        let mut after_raw = std::ptr::null_mut();
+        ok(pc_render(fixture.session, fixture.doc, 0, 0, 16, 16, &mut after_raw), "render after Blend If");
+        assert_ne!(take(after_raw), before_pixels);
+
+        let state = fixture.state();
+        let invalid = json!({"ranges":[{"thisLayer":[80,40,200,220],"underlying":[0,0,255,255]}]}).to_string();
+        fail(pc_layer_blend_if_set(fixture.session, fixture.doc, fixture.background, invalid.as_ptr(), invalid.len()), "crossed Blend If sliders", "blackLow");
+        assert_eq!(fixture.state(), state);
+        ok(pc_layer_blend_if_set(fixture.session, fixture.doc, fixture.background, params.as_ptr(), params.len()), "same Blend If");
+        assert_eq!(fixture.state(), state);
+
+        ok(pc_undo(fixture.session, fixture.doc), "undo Blend If");
+        let got = ok(pc_layer_blend_if_get(fixture.session, fixture.doc, fixture.background), "get undone Blend If");
+        assert_eq!(got["data"]["ranges"][0]["thisLayer"], json!([0, 0, 255, 255]));
+        ok(pc_redo(fixture.session, fixture.doc), "redo Blend If");
+        let got = ok(pc_layer_blend_if_get(fixture.session, fixture.doc, fixture.background), "get redone Blend If");
+        assert_eq!(got["data"]["ranges"][0]["thisLayer"], json!([0, 0, 254, 254]));
+        let reset = "null".to_string();
+        ok(pc_layer_blend_if_set(fixture.session, fixture.doc, fixture.background, reset.as_ptr(), reset.len()), "reset Blend If");
+        let got = ok(pc_layer_blend_if_get(fixture.session, fixture.doc, fixture.background), "get reset Blend If");
+        assert_eq!(got["data"]["ranges"][0]["thisLayer"], json!([0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn filter_layer_api_creates_edits_and_undoes_without_mutating_pixels() {
+        let fixture = Fixture::new(32, 32);
+        let before = fixture.state();
+        let mut raw = std::ptr::null_mut();
+        ok(pc_render(fixture.session, fixture.doc, 0, 0, 32, 32, &mut raw), "render before filter");
+        let before_pixels = take(raw);
+        let create = json!({"filter":{"filter":"gaussianBlur","radius":2.0},"name":"Soft","blend":"Normal","opacity":1});
+        let params = create.to_string();
+        let created = ok(
+            pc_filter_layer_create(fixture.session, fixture.doc, fixture.background, params.as_ptr(), params.len()),
+            "create filter layer",
+        );
+        let id = created["data"]["layerId"].as_u64().expect("filter layer id");
+        assert_eq!(created["data"]["info"]["layers"].as_array().expect("layers").len(), 2);
+        let got = ok(pc_filter_layer_get(fixture.session, fixture.doc, id), "get filter layer");
+        assert_eq!(got["data"]["filters"][0]["filter"]["radius"].as_f64(), Some(2.0));
+        let update = json!({"filters":[{"filter":{"filter":"gaussianBlur","radius":3.0},"blend":"Normal","opacity":0.5,"visible":true}]});
+        let params = update.to_string();
+        ok(pc_filter_layer_set(fixture.session, fixture.doc, id, params.as_ptr(), params.len()), "edit filter layer");
+        let got = ok(pc_filter_layer_get(fixture.session, fixture.doc, id), "get edited filter layer");
+        assert_eq!(got["data"]["filters"][0]["opacity"].as_f64(), Some(0.5));
+        let invalid = json!({"filters":[]}).to_string();
+        fail(pc_filter_layer_set(fixture.session, fixture.doc, id, invalid.as_ptr(), invalid.len()), "empty stack", "at least one");
+        ok(pc_undo(fixture.session, fixture.doc), "undo filter edit");
+        let got = ok(pc_filter_layer_get(fixture.session, fixture.doc, id), "get restored filter layer");
+        assert_eq!(got["data"]["filters"][0]["filter"]["radius"].as_f64(), Some(2.0));
+        ok(pc_undo(fixture.session, fixture.doc), "undo filter create");
+        let mut restored = fixture.info();
+        assert_eq!(restored["data"]["canRedo"].as_bool(), Some(true));
+        assert_eq!(restored["data"]["canUndo"].as_bool(), Some(false));
+        restored["data"]["canRedo"] = before.0["data"]["canRedo"].clone();
+        restored["data"]["canUndo"] = before.0["data"]["canUndo"].clone();
+        assert_eq!(restored, before.0);
+        assert_eq!(fixture.revision(), before.1 + 4);
+        assert_eq!(fixture.layer_ids(), vec![fixture.background]);
+        ok(pc_render(fixture.session, fixture.doc, 0, 0, 32, 32, &mut raw), "render after undo");
+        assert_eq!(take(raw), before_pixels);
+    }
 }
 
 mod concurrency_tests {
@@ -13655,6 +14975,59 @@ mod concurrency_tests {
 }
 
 #[cfg(test)]
+mod history_budget_tests {
+    use super::*;
+
+    fn painted_doc(value: f32) -> Document {
+        let mut doc = Document::new("history", photocraft_geom::Size::new(256, 256), ColorMode::Rgb, SampleType::U8);
+        let mut layer = Layer::raster("Background", doc.pixel_format());
+        if let Some(surface) = layer.surface_mut() {
+            surface.fill_rect(doc.bounds(), &[value, value, value, 1.0]);
+        }
+        doc.layers.push(layer);
+        doc
+    }
+
+    #[test]
+    fn trim_history_keeps_newest_snapshots_within_unique_tile_bytes() {
+        let current = painted_doc(0.1);
+        let tile_bytes = photocraft_ops::unique_document_bytes([&current]);
+        let mut entry = DocEntry::new(current);
+        for i in 0..4 {
+            entry.undo.push(painted_doc(0.2 + i as f32 * 0.1));
+            entry.undo_labels.push(format!("step{}", i + 1));
+        }
+
+        assert_eq!(entry.trim_history(tile_bytes * 2), 3);
+        assert_eq!(entry.undo_labels, ["step4"]);
+        assert!(photocraft_ops::unique_document_bytes([&entry.doc, &entry.undo[0]]) <= tile_bytes * 2);
+    }
+
+    #[test]
+    fn trim_history_counts_copy_on_write_tiles_once() {
+        let current = painted_doc(0.4);
+        let tile_bytes = photocraft_ops::unique_document_bytes([&current]);
+        let mut entry = DocEntry::new(current);
+        entry.undo = vec![entry.doc.clone(), entry.doc.clone(), entry.doc.clone()];
+        entry.undo_labels = vec!["a".into(), "b".into(), "c".into()];
+
+        assert_eq!(entry.trim_history(tile_bytes), 0);
+        assert_eq!(entry.undo.len(), 3);
+    }
+
+    #[test]
+    fn trim_history_always_keeps_the_latest_undo() {
+        let mut entry = DocEntry::new(painted_doc(0.1));
+        entry.undo = vec![painted_doc(0.2), painted_doc(0.3)];
+        entry.undo_labels = vec!["older".into(), "latest".into()];
+
+        assert_eq!(entry.trim_history(1), 1);
+        assert_eq!(entry.undo_labels, ["latest"]);
+        assert_eq!(entry.trim_history(0), 0);
+    }
+}
+
+#[cfg(test)]
 mod memory_tests {
     //! pc_configure_memory 契约：预算生效、0 恢复默认、坏目录只告警。
     //! 预算是进程级全局，全部场景放在一个测试里顺序执行，末尾恢复默认。
@@ -13725,5 +15098,218 @@ mod heic_open_tests {
             let out = open("x.heic", &HEIC[..cut]);
             assert_eq!(out["ok"].as_bool(), Some(false), "cut={cut}: {out}");
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_cutout(session: *mut Session, id: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let params = match unsafe { slice(params_ptr, params_len) } {
+            Ok(bytes) => bytes,
+            Err(error) => return fail(error),
+        };
+        let params: Value = match serde_json::from_slice(params) {
+            Ok(value) => value,
+            Err(error) => return fail(format!("invalid cutout parameters: {error}")),
+        };
+        let layer_id = params.get("layer_id").and_then(Value::as_u64).unwrap_or(0);
+        let seed_x = params.get("seed_x").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let seed_y = params.get("seed_y").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let tolerance = params.get("tolerance").and_then(Value::as_i64).unwrap_or(32).clamp(0, 255) as i32;
+        let feather = params.get("feather").and_then(Value::as_i64).unwrap_or(0).clamp(0, 64) as usize;
+        let session = unsafe { &*session };
+        let doc = match session.entry_mut(id) {
+            Ok(doc) => doc,
+            Err(error) => return fail(error),
+        };
+        let mut entry = doc.write().unwrap_or_else(|error| error.into_inner());
+        let area = match find_layer(&entry.doc.layers, layer_id).map(|layer| &layer.content) {
+            Some(LayerContent::Raster(surface)) => surface.content_bounds().intersect(&entry.doc.bounds()),
+            Some(_) => return fail("layer is not a pixel image"),
+            None => return fail(format!("layer {layer_id} not found")),
+        };
+        if area.is_empty() {
+            return fail("layer is empty");
+        }
+        let local_x = seed_x.saturating_sub(area.x0);
+        let local_y = seed_y.saturating_sub(area.y0);
+        let width = area.width() as i32;
+        let height = area.height() as i32;
+        if local_x < 0 || local_x >= width || local_y < 0 || local_y >= height {
+            return fail("seed point out of bounds");
+        }
+        let (width, height, pixels) = {
+            let Some(LayerContent::Raster(surface)) = find_layer(&entry.doc.layers, layer_id).map(|layer| &layer.content) else {
+                return fail("layer is not a pixel image");
+            };
+            let mut pixels = vec![[0u8; 4]; area.width() as usize * area.height() as usize];
+            surface.read_rgba8_into(area, &mut pixels);
+            (area.width() as usize, area.height() as usize, pixels.into_flattened())
+        };
+        let seed_idx = (local_y as usize * width + local_x as usize) * 4;
+        let seed_color = [pixels[seed_idx], pixels[seed_idx + 1], pixels[seed_idx + 2], pixels[seed_idx + 3]];
+        let tol_sq = (tolerance as i64) * (tolerance as i64);
+        let mut visited = vec![false; width as usize * height as usize];
+        let mut mask = vec![0u8; width as usize * height as usize];
+        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        let seed_pos = local_y as usize * width + local_x as usize;
+        visited[seed_pos] = true;
+        mask[seed_pos] = 255;
+        queue.push_back(seed_pos);
+        while let Some(idx) = queue.pop_front() {
+            let (y, x) = (idx / width as usize, idx % width as usize);
+            for (dy, dx) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+                let ny = y as i32 + dy;
+                let nx = x as i32 + dx;
+                if ny < 0 || ny >= height as i32 || nx < 0 || nx >= width as i32 {
+                    continue;
+                }
+                let nidx = ny as usize * width as usize + nx as usize;
+                if visited[nidx] { continue; }
+                let pidx = nidx * 4;
+                let c = [pixels[pidx], pixels[pidx + 1], pixels[pidx + 2]];
+                let dr = c[0] as i64 - seed_color[0] as i64;
+                let dg = c[1] as i64 - seed_color[1] as i64;
+                let db = c[2] as i64 - seed_color[2] as i64;
+                let dist_sq = dr * dr + dg * dg + db * db;
+                if dist_sq <= tol_sq {
+                    visited[nidx] = true;
+                    mask[nidx] = 255;
+                    queue.push_back(nidx);
+                }
+            }
+        }
+        // Stage 2: Edge refinement - soften boundary where color drifts from seed
+        let mut refined = mask.clone();
+        for y in 1..(height as usize - 1) {
+            for x in 1..(width as usize - 1) {
+                let idx = y * width as usize + x;
+                if mask[idx] == 0 { continue; }
+                let mut has_bg = false;
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        if dy == 1 && dx == 1 { continue; }
+                        let nidx = (y + dy - 1) * width as usize + (x + dx - 1);
+                        if mask[nidx] == 0 { has_bg = true; break; }
+                    }
+                    if has_bg { break; }
+                }
+                if has_bg {
+                    let pidx = idx * 4;
+                    let c = [pixels[pidx], pixels[pidx + 1], pixels[pidx + 2]];
+                    let dr = c[0] as i64 - seed_color[0] as i64;
+                    let dg = c[1] as i64 - seed_color[1] as i64;
+                    let db = c[2] as i64 - seed_color[2] as i64;
+                    let dist_sq = dr * dr + dg * dg + db * db;
+                    if dist_sq > (tol_sq * 2) { refined[idx] = 128; }
+                }
+            }
+        }
+        // Stage 3: Feather (box blur, limited radius for mobile performance)
+        let feather_px = feather;
+        if feather_px > 0 {
+            let radius = feather_px;
+            let ksize = feather_px * 2 + 1;
+            let mut blurred = vec![0u8; width as usize * height as usize];
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let mut sum: u32 = 0;
+                    let mut cnt: u32 = 0;
+                    for dy in 0..ksize {
+                        let ny = y.saturating_sub(radius).saturating_add(dy);
+                        if ny >= height as usize { continue; }
+                        for dx in 0..ksize {
+                            let nx = x.saturating_sub(radius).saturating_add(dx);
+                            if nx >= width as usize { continue; }
+                            let nidx = ny * width as usize + nx;
+                            sum += refined[nidx] as u32;
+                            cnt += 1;
+                        }
+                    }
+                    let idx = y * width as usize + x;
+                    blurred[idx] = (sum / cnt) as u8;
+                }
+            }
+            for i in 0..refined.len() { refined[i] = blurred[i]; }
+        }
+        let mut mask_surface = Surface::with_default(PixelFormat::GRAY8, &[0.0]);
+        for (index, value) in refined.into_iter().enumerate() {
+            let x = area.x0 + (index % width) as i32;
+            let y = area.y0 + (index / width) as i32;
+            mask_surface.write_pixel(x, y, &[value as f32 / 255.0]);
+        }
+        entry.checkpoint_named("抠图");
+        let Some(layer) = find_layer_mut(&mut entry.doc.layers, layer_id) else {
+            return fail(format!("layer {layer_id} not found"));
+        };
+        layer.mask = Some(LayerMask { surface: mask_surface, ..LayerMask::hide_all() });
+        ok(doc_info(&entry))
+    })
+}
+#[cfg(test)]
+mod cutout_tests {
+    #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+    use super::*;
+
+    fn json(buf: *mut PcBuffer) -> Value {
+        serde_json::from_slice(&PcBuffer::into_vec(buf).expect("buffer")).expect("json")
+    }
+
+    fn fixture() -> (*mut Session, u64, u64) {
+        let session = pc_session_new();
+        let created = json(pc_document_new(session, 4, 2, b"cutout".as_ptr(), 6));
+        assert_eq!(created["ok"].as_bool(), Some(true), "{created}");
+        let doc = created["data"]["id"].as_u64().expect("document");
+        let layer = created["data"]["info"]["layers"][0]["id"].as_u64().expect("layer");
+        let entry = unsafe { &*session }.entry(doc).expect("entry");
+        let mut entry = entry.write().unwrap_or_else(|error| error.into_inner());
+        let layer = find_layer_mut(&mut entry.doc.layers, layer).expect("layer");
+        let LayerContent::Raster(surface) = &mut layer.content else { panic!("pixel layer") };
+        for y in 0..2 {
+            for x in 0..4 {
+                let color = if x < 2 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] };
+                surface.write_pixel(x, y, &color);
+            }
+        }
+        (session, doc, layer.id.0)
+    }
+
+    fn apply(session: *mut Session, doc: u64, layer: u64, seed_x: i32, seed_y: i32) -> Value {
+        let params = json!({"layer_id":layer,"seed_x":seed_x,"seed_y":seed_y,"tolerance":0,"feather":0});
+        json(pc_cutout(session, doc, params.to_string().as_ptr(), params.to_string().len()))
+    }
+
+    #[test]
+    fn seed_cutout_creates_an_undoable_mask() {
+        let (session, doc, layer) = fixture();
+        let result = apply(session, doc, layer, 0, 0);
+        assert_eq!(result["ok"].as_bool(), Some(true), "{result}");
+        let mut rendered = std::ptr::null_mut();
+        assert_eq!(json(pc_render_pixels(session, doc, 0, 0, 4, 2, &mut rendered))["ok"].as_bool(), Some(true));
+        let pixels = PcBuffer::into_vec(rendered).expect("pixels");
+        assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+        assert_eq!(&pixels[8..12], &[0, 0, 0, 0]);
+        assert_eq!(json(pc_undo(session, doc))["ok"].as_bool(), Some(true));
+        let mut restored = std::ptr::null_mut();
+        assert_eq!(json(pc_render_pixels(session, doc, 0, 0, 4, 2, &mut restored))["ok"].as_bool(), Some(true));
+        let restored = PcBuffer::into_vec(restored).expect("pixels");
+        assert_eq!(&restored[8..12], &[0, 0, 255, 255]);
+        pc_close(session, doc);
+        pc_session_free(session);
+    }
+
+    #[test]
+    fn invalid_seed_leaves_the_document_unchanged() {
+        let (session, doc, layer) = fixture();
+        let before = json(pc_revision(session, doc));
+        let result = apply(session, doc, layer, 9, 9);
+        assert_eq!(result["ok"].as_bool(), Some(false), "{result}");
+        assert_eq!(json(pc_revision(session, doc)), before);
+        pc_close(session, doc);
+        pc_session_free(session);
     }
 }

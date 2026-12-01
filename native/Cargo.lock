@@ -1898,6 +1898,7 @@ name = "photocraft-compose"
 version = "0.20.1"
 dependencies = [
  "criterion",
+ "photocraft-algo",
  "photocraft-cms",
  "photocraft-color",
  "photocraft-compute",
@@ -1918,6 +1919,7 @@ version = "0.20.1"
 name = "photocraft-doc"
 version = "0.20.1"
 dependencies = [
+ "photocraft-algo",
  "photocraft-color",
  "photocraft-geom",
  "photocraft-raster",
@@ -2006,6 +2008,7 @@ name = "photocraft-ohos-bridge"
 version = "0.20.1"
 dependencies = [
  "photocraft-algo",
+ "photocraft-cms",
  "photocraft-codecs",
  "photocraft-color",
  "photocraft-compose",
@@ -2013,6 +2016,7 @@ dependencies = [
  "photocraft-doc",
  "photocraft-geom",
  "photocraft-io",
+ "photocraft-ops",
  "photocraft-paint",
  "photocraft-raster",
  "photocraft-text",

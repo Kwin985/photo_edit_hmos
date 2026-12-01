@@ -135,6 +135,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
             frame_stroke: g.frame_stroke.clone(),
         },
         LayerContent::Adjustment(a) => ContentM::Adjustment { adjustment: a.clone() },
+        LayerContent::Filter(filters) => ContentM::Filter { filters: filters.clone() },
         LayerContent::Fill(f) => ContentM::Fill { fill: f.clone() },
         LayerContent::Text(t) => ContentM::Text {
             text: t.text.clone(),
@@ -469,6 +470,7 @@ impl Loader<'_> {
                 LayerContent::Group(Group { artboard: artboard.clone(), children, expanded: *expanded, frame_stroke: frame_stroke.clone() })
             }
             ContentM::Adjustment { adjustment } => LayerContent::Adjustment(adjustment.clone()),
+            ContentM::Filter { filters } => LayerContent::Filter(filters.clone()),
             ContentM::Fill { fill } => LayerContent::Fill(fill.clone()),
             ContentM::Text { text, font_family, size_pt, color, transform, cache, psd_raw, runs, paragraphs, shape, orientation, antialias, warp } => {
                 LayerContent::Text(TextLayer {

@@ -1,5 +1,5 @@
 /**
- * 2x2 服务卡片：ArtsPhoto 快速入口（打开示例图 / 新建文档）
+ * 2x2 服务卡片：ArtPhoto 快速入口（打开示例图 / 新建文档）
  * 按钮走 postCardAction router 拉起 EntryAbility 并携带 target，
  * EntryAbility.handleIntent 映射为 quickAction 存入 AppStorage，Index 页 aboutToAppear/onPageShow 分发。
  *
@@ -92,7 +92,7 @@ struct QuickOpenCard {
         Row({ space: 8 }) {
           this.LensMark(30)
           Column({ space: 1 }) {
-            Text('ArtsPhoto')
+            Text('ArtPhoto')
               .fontSize(16)
               .fontWeight(FontWeight.Bold)
               .fontColor(Color.White)

@@ -373,7 +373,7 @@ pub fn composite_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
             }
             acc
         }
-        LayerContent::Adjustment(_) => Rect::EMPTY,
+        LayerContent::Adjustment(_) | LayerContent::Filter(_) => Rect::EMPTY,
         _ => layer_bounds(layer, canvas),
     };
     if own.is_empty() {
@@ -390,18 +390,18 @@ pub fn composite_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
 pub fn change_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
     fn reaches_below(l: &Layer) -> bool {
         match &l.content {
-            LayerContent::Adjustment(_) => !l.clipped,
+            LayerContent::Adjustment(_) | LayerContent::Filter(_) => !l.clipped,
             // Clipped to a base, an adjustment changes only the base's pixels; one with no base
             // beneath it in its list composites as an ordinary adjustment (#6535).
             LayerContent::Group(g) if l.blend == BlendMode::PassThrough => g.children.iter().enumerate().any(|(k, c)| {
                 let orphan =
-                    c.clipped && matches!(c.content, LayerContent::Adjustment(_)) && g.children.get(..k).is_none_or(|below| below.iter().all(|b| b.clipped));
+                    c.clipped && matches!(c.content, LayerContent::Adjustment(_) | LayerContent::Filter(_)) && g.children.get(..k).is_none_or(|below| below.iter().all(|b| b.clipped));
                 orphan || reaches_below(c)
             }),
             _ => false,
         }
     }
-    if matches!(layer.content, LayerContent::Adjustment(_)) || reaches_below(layer) {
+    if matches!(layer.content, LayerContent::Adjustment(_) | LayerContent::Filter(_)) || reaches_below(layer) {
         return None;
     }
     composite_bounds(layer, canvas)
@@ -417,9 +417,9 @@ pub fn change_bounds(layer: &Layer, canvas: Rect) -> Option<Rect> {
 /// adjustment, so showing or hiding one inside can change the whole group.
 pub fn change_bounds_in(layers: &[Layer], k: usize, outer: Option<(&[Layer], usize)>, canvas: Rect) -> Option<Rect> {
     let layer = layers.get(k)?;
-    if layer.clipped && matches!(layer.content, LayerContent::Adjustment(_)) {
+    if layer.clipped && matches!(layer.content, LayerContent::Adjustment(_) | LayerContent::Filter(_)) {
         let base = layers.get(..k)?.iter().rev().find(|l| !l.clipped)?;
-        if matches!(base.content, LayerContent::Adjustment(_)) {
+        if matches!(base.content, LayerContent::Adjustment(_) | LayerContent::Filter(_)) {
             return None;
         }
         if let Some((outer, g)) = outer
@@ -442,8 +442,8 @@ pub fn change_bounds_in(layers: &[Layer], k: usize, outer: Option<(&[Layer], usi
 pub fn transparent_outside(layer: &Layer) -> bool {
     match &layer.content {
         LayerContent::Group(g) => g.children.iter().filter(|c| c.visible).all(transparent_outside),
-        // Fill layers cover the canvas (their bounds); adjustments draw nothing of their own.
-        LayerContent::Fill(_) | LayerContent::Adjustment(_) => true,
+        // Fill layers cover the canvas (their bounds); adjustments and filters draw nothing of their own.
+        LayerContent::Fill(_) | LayerContent::Adjustment(_) | LayerContent::Filter(_) => true,
         _ => layer.surface().is_none_or(|s| s.format().alpha && s.default_pixel().last().is_some_and(|a| *a <= 0.0)),
     }
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::selection::{Region, combine_region, mask_from_surface, surface_from_masks};
 use photocraft_color::{ColorMode, SampleType};
 
-const MODES: [SelectionMode; 4] = [SelectionMode::Replace, SelectionMode::Add, SelectionMode::Subtract, SelectionMode::Intersect];
+const MODES: [SelectionMode; 5] = [SelectionMode::Replace, SelectionMode::Add, SelectionMode::Subtract, SelectionMode::Intersect, SelectionMode::Xor];
 
 // The pre-refactor float formulas, including quantization before the binary operation.
 fn reference(old: Option<&Surface>, mask: &[f32], area: Rect, mode: SelectionMode) -> Option<Surface> {
@@ -21,6 +21,7 @@ fn reference(old: Option<&Surface>, mask: &[f32], area: Rect, mode: SelectionMod
             SelectionMode::Add => p.max(q),
             SelectionMode::Subtract => (p - q).max(0.0),
             SelectionMode::Intersect => p.min(q),
+            SelectionMode::Xor => (p - q).abs(),
         }
     });
     (s.tile_count() > 0).then_some(s)
@@ -28,7 +29,7 @@ fn reference(old: Option<&Surface>, mask: &[f32], area: Rect, mode: SelectionMod
 
 fn reference_band(old: Option<&Surface>, mask: &[f32], area: Rect, mode: SelectionMode) -> Option<Surface> {
     let inside = reference(old, mask, area, mode);
-    let Some(old) = old.filter(|_| matches!(mode, SelectionMode::Add | SelectionMode::Subtract)) else { return inside };
+    let Some(old) = old.filter(|_| matches!(mode, SelectionMode::Add | SelectionMode::Subtract | SelectionMode::Xor)) else { return inside };
     if area.is_empty() {
         return Some(old.clone());
     }
@@ -94,7 +95,7 @@ fn unusual_selection_formats_keep_their_float_behavior() {
                     let expected = inside.pixel(0, 0)[0];
                     let encoded = Surface::with_default(out.format(), &vec![expected; out.channels()]);
                     assert_eq!(out.pixel(0, 0), encoded.pixel(0, 0));
-                    if matches!(mode, SelectionMode::Add | SelectionMode::Subtract) {
+                    if matches!(mode, SelectionMode::Add | SelectionMode::Subtract | SelectionMode::Xor) {
                         assert_eq!(out.pixel(20, 20), old.pixel(20, 20));
                     }
                 }

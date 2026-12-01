@@ -12,6 +12,25 @@ use photocraft_raster::Rgba8Image;
 const MODES: [ColorMode; 4] = [ColorMode::Rgb, ColorMode::Grayscale, ColorMode::Cmyk, ColorMode::Lab];
 
 #[test]
+fn non_destructive_filter_stacks_roundtrip_in_native_documents() {
+    use photocraft_doc::FilterLayer;
+    for mode in MODES {
+        for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+            let mut doc = rich_doc(mode, depth);
+            let filter: FilterLayer = serde_json::from_value(serde_json::json!({
+                "filter": {"filter": "gaussianBlur", "radius": 2.5},
+                "blend": "Screen",
+                "opacity": 0.65,
+                "visible": true
+            })).unwrap();
+            doc.layers.push(Layer::new("Filter stack", LayerContent::Filter(vec![filter])));
+            let bytes = save_to_bytes(&doc, &SaveOptions::default()).unwrap();
+            assert_eq!(load_from_bytes(&bytes).unwrap(), doc);
+        }
+    }
+}
+
+#[test]
 fn gradient_overlay_interpolation_roundtrips_in_native_documents() {
     use photocraft_doc::effects::GradientInterpolation;
     use photocraft_doc::{Color, Effect, FxCommon, Gradient};

@@ -35,6 +35,31 @@ pub(super) fn document_to_psd_nested(doc: &Document, opts: &PsdExportOptions, de
 
 /// Export with a caller-selected PSD size limit; the test suite lowers it to exercise promotion.
 pub(super) fn document_to_psd_sized(doc: &Document, opts: &PsdExportOptions, depth: u32, ctl: &Interrupt, size_limit: u64) -> (PsdFile, Vec<String>) {
+    if doc.walk().iter().any(|(_, _, layer)| matches!(layer.content, LayerContent::Filter(_))) {
+        let mut flat = doc.clone();
+        flat.layers.clear();
+        flat.layer_comps.clear();
+        flat.last_applied_comp = None;
+        flat.last_document_state = None;
+        flat.notes.clear();
+        flat.slices = Default::default();
+        flat.variables = Default::default();
+        flat.timeline = None;
+        flat.text_styles = Default::default();
+        flat.metadata.psd_global_blocks.clear();
+        let surface = if ctl.cancelled() {
+            None
+        } else {
+            photocraft_compose::composite_to_surface_interruptible(doc, doc.bounds(), doc.pixel_format(), None, ctl)
+        };
+        let Some(surface) = surface else {
+            return document_to_psd_sized(&flat, opts, depth, ctl, size_limit);
+        };
+        flat.layers = vec![photocraft_doc::Layer::new("Merged (filter layers rasterized)", LayerContent::Raster(surface))];
+        let (file, mut warnings) = document_to_psd_sized(&flat, opts, depth, ctl, size_limit);
+        warnings.insert(0, "filter layers are not supported by PSD/PSB; the document was rasterized to preserve its appearance".into());
+        return (file, warnings);
+    }
     let layerless_limit = opts.size_limit_psb.then_some(size_limit);
     if doc.mode == ColorMode::Multichannel {
         return crate::multichannel_map::document_to_psd(doc, opts.force_psb, layerless_limit);

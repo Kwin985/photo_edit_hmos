@@ -842,3 +842,59 @@ fn a_cancelled_save_stops_between_the_bands_of_a_layer() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn filter_layers_export_as_a_visually_equivalent_raster_layer() {
+    use photocraft_algo::FilterParams;
+    use photocraft_color::Color;
+    use photocraft_doc::FilterLayer;
+    let mut doc = Document::with_background(
+        "paper",
+        photocraft_geom::Size::new(24, 24),
+        ColorMode::Rgb,
+        SampleType::U8,
+        Color::WHITE,
+    );
+    let mut ink = Layer::raster("ink", doc.pixel_format());
+    ink.surface_mut().unwrap().fill_rect(photocraft_geom::Rect::new(8, 8, 16, 16), &[0.0, 0.0, 0.0, 1.0]);
+    doc.layers.push(ink);
+    doc.layers.push(Layer::new("blur", LayerContent::Filter(vec![FilterLayer {
+        filter: FilterParams::GaussianBlur { radius: 2.0 },
+        blend: photocraft_color::BlendMode::Normal,
+        opacity: 1.0,
+        visible: true,
+    }])));
+    let expected = photocraft_compose::flatten(&doc);
+    let (file, warnings) = document_to_psd_with(&doc, &PsdExportOptions::default());
+    assert!(warnings.iter().any(|warning| warning.contains("rasterized")));
+    assert_eq!(file.layer_info.as_ref().unwrap().layers.len(), 1);
+    let imported = crate::import("filter.psd", &file.to_bytes().unwrap()).unwrap().document;
+    let actual = photocraft_compose::flatten(&imported);
+    assert_eq!(actual.rect, expected.rect);
+    for (a, b) in actual.px.iter().zip(&expected.px) {
+        for c in 0..4 {
+            assert!((a[c] - b[c]).abs() <= 2.0 / 255.0, "{a:?} != {b:?}");
+        }
+    }
+}
+
+#[test]
+fn cancelled_filter_document_export_skips_rasterization() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use photocraft_algo::FilterParams;
+    use photocraft_doc::FilterLayer;
+    let mut doc = document(64, 64);
+    doc.layers.push(Layer::new("blur", LayerContent::Filter(vec![FilterLayer {
+        filter: FilterParams::GaussianBlur { radius: 2.0 },
+        blend: photocraft_color::BlendMode::Normal,
+        opacity: 1.0,
+        visible: true,
+    }])));
+    let cancelled = AtomicBool::new(true);
+    let is_cancelled = || cancelled.load(Ordering::Relaxed);
+    let ctl = Interrupt::cancel_only(&is_cancelled);
+    let (file, _) = document_to_psd_interruptible(&doc, &PsdExportOptions::default(), &ctl);
+    assert!(ctl.cancelled());
+    assert!(file.layer_info.as_ref().is_none_or(|info| info.layers.is_empty()));
+}

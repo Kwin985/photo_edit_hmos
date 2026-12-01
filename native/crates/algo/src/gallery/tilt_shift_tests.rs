@@ -206,6 +206,61 @@ fn tilt_shift_depths_models_selection_and_tile_edges_match_reference() {
 }
 
 #[test]
+fn tilt_shift_large_blur_matches_full_resolution_reference() {
+    let bounds = Rect::new(0, 0, 256, 256);
+    let ctx = Ctx { bounds, mode: ColorMode::Rgb, alpha: true };
+    for blur in [60.0, 120.0, 300.0] {
+        let src = image(bounds.inflate(reach(blur).ceil() as i32), 4);
+        let want = reference::tilt_shift(&src, bounds, &ctx, blur, (0.5, 0.5), 27.0, 0.1, 0.15);
+        let got = tilt_shift(&src, bounds, &ctx, blur, (0.5, 0.5), 27.0, 0.1, 0.15);
+        let mut max_delta = 0.0f32;
+        let mut sum_delta = 0.0f32;
+        for (&got, &want) in got.iter().zip(&want) {
+            let delta = (got - want).abs();
+            assert!(delta <= 0.005, "blur {blur}: {got} != {want}, delta {delta}");
+            max_delta = max_delta.max(delta);
+            sum_delta += delta;
+        }
+        println!("blur {blur}: max delta {max_delta}, mean delta {}", sum_delta / got.len() as f32);
+    }
+}
+
+#[test]
+fn tilt_shift_large_blur_is_independent_of_tile_phase() {
+    let bounds = Rect::new(-3, 5, 253, 261);
+    let mut surface = Surface::new(PixelFormat::RGBA32F);
+    surface.write_region(bounds, &image(bounds, 4).data);
+    let p = params(120.0, (0.5, 0.5), 27.0, 0.1, 0.15);
+    let whole = crate::apply_in(&surface, &p, bounds, bounds, None, bounds);
+    for tile in [512, 64, 97, 128] {
+        let tiled = crate::apply_tiled(&surface, &p, bounds, bounds, None, tile, Some(bounds));
+        let got = tiled.read_region(bounds);
+        let want = whole.read_region(bounds);
+        let mut max_delta = 0.0f32;
+        for (i, (&got, &want)) in got.iter().zip(&want).enumerate() {
+            let delta = (got - want).abs();
+            assert!(delta <= 0.005, "tile {tile}, sample {i}: {got} != {want}, delta {delta}");
+            max_delta = max_delta.max(delta);
+        }
+        println!("tile {tile}: max delta {max_delta}");
+    }
+}
+
+#[test]
+#[ignore = "release profiling; run alone with --nocapture"]
+fn tilt_shift_profile_candidate() {
+    for blur in [15.0, 60.0, 120.0, 300.0] {
+        let out = Rect::new(0, 0, 512, 512);
+        let src = image(out.inflate(reach(blur).ceil() as i32), 4);
+        let ctx = Ctx { bounds: Rect::new(0, 0, 4096, 4096), mode: ColorMode::Rgb, alpha: true };
+        let start = std::time::Instant::now();
+        let result = tilt_shift(&src, out, &ctx, blur, (0.5, 0.5), 27.0, 0.1, 0.15);
+        println!("blur {blur}: candidate {:?}", start.elapsed());
+        std::hint::black_box(result);
+    }
+}
+
+#[test]
 fn tilt_shift_cancellation_preserves_source() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let bounds = Rect::new(0, 0, 512, 256);

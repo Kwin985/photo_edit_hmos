@@ -92,11 +92,13 @@ fn load_selection_operations_and_invert() {
     rect(&mut s, 10, 0, 20, 20, "replace");
     s.execute("select.loadSelection", json!({"channel": "Alpha 1", "operation": "intersect"})).unwrap();
     assert_eq!((sel_at(&s, 15, 5), sel_at(&s, 25, 5)), (1.0, 0.0));
+    s.execute("select.loadSelection", json!({"channel": 0, "operation": "xor"})).unwrap();
+    assert_eq!((sel_at(&s, 5, 5), sel_at(&s, 15, 5), sel_at(&s, 25, 5)), (1.0, 0.0, 0.0));
     assert!(s.execute("select.loadSelection", json!({})).is_err());
-    assert!(s.execute("select.loadSelection", json!({"channel": 0, "operation": "xor"})).is_err());
+    assert!(s.execute("select.loadSelection", json!({"channel": 0, "operation": "invalid"})).is_err());
     // undo restores the previous selection
     s.undo();
-    assert_eq!(sel_at(&s, 25, 5), 1.0);
+    assert_eq!((sel_at(&s, 5, 5), sel_at(&s, 15, 5), sel_at(&s, 25, 5)), (0.0, 1.0, 0.0));
 }
 
 #[test]

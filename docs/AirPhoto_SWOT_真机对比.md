@@ -1,8 +1,8 @@
-# ArtsPhoto 对比 AirPhoto：SWOT 分析（真机证据版）
+# ArtPhoto 对比 AirPhoto：SWOT 分析（真机证据版）
 
 > 分析日期：2026-11-19
 > 对标对象：AirPhoto（纯血鸿蒙版）`com.airphoto.app` v1.7.0，开发者陈彦霖
-> 本作物：`ArtsPhoto`（工程名 photocraft）`com.kwin.photocraft` v1.0.1（versionCode 1000002）
+> 本作物：`ArtPhoto`（工程名 photocraft）`com.kwin.photocraft` v1.0.1（versionCode 1000002）
 > 证据来源：真机 `bm dump` + 启动截图 + `uitest dumpLayout`（2026-11-19 现场取证）；工程源码与构建产物；`docs/DIFFERENTIATION_CHECKLIST.md` 记录的商城镜像数据（截至 2026-10-27）
 > 证据等级：**[已证]** 真机/源码/构建产物直接观测；**[推断]** 基于证据的合理推断；**[未证]** 商城口径但无二进制或运行证据
 
@@ -22,7 +22,7 @@
 
 ## 二、对比基线
 
-| 维度 | ArtsPhoto（本作） | AirPhoto（竞品） | 证据 |
+| 维度 | ArtPhoto（本作） | AirPhoto（竞品） | 证据 |
 |---|---|---|---|
 | 版本 / 状态 | 1.0.1，1.0.0 已上架 | 1.7.0，2026-08-11 上架、10-27 更新 | [已证] 本地 app.json5 / 真机 bm dump + 商城镜像 |
 | 商店势能 | 刚上架，下载/评分未积累 | 4.6 分 / 8,282 下载 | [未证] 商城镜像；评分 4.6 vs 4.7 快照冲突仍未闭合（V8） |

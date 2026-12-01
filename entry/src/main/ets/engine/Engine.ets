@@ -71,6 +71,18 @@ export interface CurvesAdjustmentInfo {
   pencil: boolean;
 }
 
+export interface GradientStopInfo {
+  location: number;
+  color: number[];
+}
+
+export interface HueRangeInfo {
+  hue: number;
+  saturation: number;
+  lightness: number;
+  bounds: number[];
+}
+
 export interface AdjustmentInfo {
   type: string;
   brightness: number;
@@ -85,6 +97,30 @@ export interface AdjustmentInfo {
   levels: number;
   level: number;
   colorize: boolean;
+  // 色彩平衡/通道混合器/照片滤镜/白平衡（桥接 adjustment_json 的 camelCase 字段；旧文档可能缺省）。
+  temperature?: number;
+  tint?: number;
+  shadows?: number[];
+  midtones?: number[];
+  highlights?: number[];
+  preserveLuminosity?: boolean;
+  matrix?: number[][];
+  monochrome?: boolean;
+  color?: number[];
+  density?: number;
+  weights?: number[];
+  tinted?: boolean;
+  tintColor?: number[];
+  gradientStops?: GradientStopInfo[];
+  reverse?: boolean;
+  dither?: boolean;
+  lookupName?: string;
+  lut?: string;
+  lookupSize?: number;
+  lookupTetrahedral?: boolean;
+  hueRanges?: HueRangeInfo[];
+  selectiveRelative?: boolean;
+  selectiveAdjustments?: number[][];
   levelsData?: LevelsAdjustmentInfo;
   curvesData?: CurvesAdjustmentInfo;
 }
@@ -270,6 +306,10 @@ interface RawAdjustmentInfo extends AdjustmentInfo {
   space?: string;
   black?: LevelsChannelInfo | CurvePointInfo[];
   pencil?: boolean;
+  ranges?: HueRangeInfo[];
+  relative?: boolean;
+  adjustments?: number[][];
+  stops?: GradientStopInfo[];
 }
 
 /** 合成结果的 RGB 直方图（`pc_histogram`）：每通道 256 桶，透明与非有限像素单独计数。 */
@@ -315,6 +355,9 @@ export interface ImageMetadataInfo {
   layers: number;
   selection: boolean;
   iccBytes: number;
+  iccName: string;
+  iccColorSpace: string;
+  iccManaged: boolean;
   xmp: boolean;
   exif: ExifInfo | undefined;
 }
@@ -401,6 +444,36 @@ export interface LayerOutcome {
   info: DocumentInfo;
 }
 
+export interface BlendIfRangeInfo {
+  thisLayer: number[];
+  underlying: number[];
+}
+
+export interface BlendIfInfo {
+  supported: boolean;
+  channels: string[];
+  ranges: BlendIfRangeInfo[];
+}
+
+interface BlendIfResponse {
+  ok: boolean;
+  error: string;
+  data: BlendIfInfo;
+}
+
+export interface FilterLayerEntry {
+  filter: Record<string, string | number>;
+  blend: string;
+  opacity: number;
+  visible: boolean;
+}
+
+export interface FilterLayerInfo {
+  filters: FilterLayerEntry[];
+  blend: string;
+  opacity: number;
+}
+
 interface LayerDuplicateResponse {
   ok: boolean;
   error: string;
@@ -411,6 +484,12 @@ interface LayerOutcomeResponse {
   ok: boolean;
   error: string;
   data: LayerOutcome;
+}
+
+interface FilterLayerResponse {
+  ok: boolean;
+  error: string;
+  data: FilterLayerInfo;
 }
 
 export interface LayerBatchOutcome {
@@ -616,6 +695,25 @@ export function defaultCurvesAdjustment(): CurvesAdjustmentInfo {
   };
 }
 
+export function defaultHueRanges(): HueRangeInfo[] {
+  return [
+    { hue: 0, saturation: 0, lightness: 0, bounds: [-45, -15, 15, 45] },
+    { hue: 0, saturation: 0, lightness: 0, bounds: [15, 45, 75, 105] },
+    { hue: 0, saturation: 0, lightness: 0, bounds: [75, 105, 135, 165] },
+    { hue: 0, saturation: 0, lightness: 0, bounds: [135, 165, 195, 225] },
+    { hue: 0, saturation: 0, lightness: 0, bounds: [195, 225, 255, 285] },
+    { hue: 0, saturation: 0, lightness: 0, bounds: [255, 285, 315, 345] }
+  ];
+}
+
+export function defaultSelectiveAdjustments(): number[][] {
+  return [
+    [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0],
+    [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0],
+    [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]
+  ];
+}
+
 function normalizeLevelsChannel(raw: LevelsChannelInfo | undefined): LevelsChannelInfo {
   const fallback = identityLevelsChannel();
   if (raw === undefined) {
@@ -777,6 +875,20 @@ export function emptyAdjustment(): AdjustmentInfo {
     colorize: false,
     levelsData: defaultLevelsAdjustment(),
     curvesData: defaultCurvesAdjustment()
+  };
+}
+
+function normalizeBlendIf(raw: BlendIfInfo): BlendIfInfo {
+  return {
+    supported: raw.supported,
+    channels: raw.channels ?? [],
+    ranges: (raw.ranges ?? []).map((range: BlendIfRangeInfo) => {
+      const normalized: BlendIfRangeInfo = {
+        thisLayer: range.thisLayer ?? [0, 0, 255, 255],
+        underlying: range.underlying ?? [0, 0, 255, 255]
+      };
+      return normalized;
+    })
   };
 }
 
@@ -992,6 +1104,10 @@ export class Engine {
     return native.preview(documentId, maxSide);
   }
 
+  static async previewAsync(documentId: number, maxSide: number): Promise<ArrayBuffer> {
+    return native.previewAsync(documentId, maxSide);
+  }
+
   static layerThumbnail(documentId: number, layerId: number, side: number): ArrayBuffer {
     return native.layerThumbnail(documentId, layerId, side);
   }
@@ -1140,6 +1256,21 @@ export class Engine {
     return { layer: parsed.data.layer, bounds: parsed.data.bounds, info: normalizeInfo(parsed.data.info) };
   }
 
+  static async cutout(documentId: number, layerId: number, seedX: number, seedY: number, tolerance: number = 32, feather: number = 0): Promise<boolean> {
+    const params = JSON.stringify({
+      layer_id: layerId,
+      seed_x: Math.round(seedX),
+      seed_y: Math.round(seedY),
+      tolerance: Math.round(tolerance),
+      feather: Math.round(feather)
+    });
+    const parsed = JSON.parse(await native.cutout(documentId, params)) as InfoResponse;
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    return true;
+  }
+
   static layerEditGet(documentId: number, layerId: number): LayerEditInfo {
     const parsed = JSON.parse(native.layerEditGet(documentId, layerId)) as LayerEditResponse;
     if (!parsed.ok) {
@@ -1154,6 +1285,26 @@ export class Engine {
       throw new Error(parsed.error);
     }
     return normalizeLayerEdit(parsed.data);
+  }
+
+  static filterLayerCreate(documentId: number, aboveLayerId: number, paramsJson: string): LayerOutcome {
+    const parsed = JSON.parse(native.filterLayerCreate(documentId, aboveLayerId, paramsJson)) as LayerOutcomeResponse;
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    return { layerId: parsed.data.layerId, info: normalizeInfo(parsed.data.info) };
+  }
+
+  static filterLayerGet(documentId: number, layerId: number): FilterLayerInfo {
+    const parsed = JSON.parse(native.filterLayerGet(documentId, layerId)) as FilterLayerResponse;
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    return parsed.data;
+  }
+
+  static filterLayerSet(documentId: number, layerId: number, paramsJson: string): void {
+    native.filterLayerSet(documentId, layerId, paramsJson);
   }
 
   static fontRegister(data: ArrayBuffer): string[] {
@@ -1178,6 +1329,18 @@ export class Engine {
 
   static setLayerBlend(documentId: number, layerId: number, mode: string): void {
     native.setLayerBlend(documentId, layerId, mode);
+  }
+
+  static layerBlendIfGet(documentId: number, layerId: number): BlendIfInfo {
+    const parsed = JSON.parse(native.layerBlendIfGet(documentId, layerId)) as BlendIfResponse;
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    return normalizeBlendIf(parsed.data);
+  }
+
+  static setLayerBlendIf(documentId: number, layerId: number, paramsJson: string): void {
+    native.layerBlendIfSet(documentId, layerId, paramsJson);
   }
 
   static renameLayer(documentId: number, layerId: number, name: string): void {
@@ -1304,6 +1467,30 @@ export class Engine {
       levels: d.levels ?? 4,
       level: d.level ?? 0.5,
       colorize: d.colorize ?? false,
+      // 色彩平衡/通道混合器/照片滤镜/白平衡（可选字段，原样透传）。
+      temperature: d.temperature,
+      tint: d.tint,
+      shadows: d.shadows,
+      midtones: d.midtones,
+      highlights: d.highlights,
+      preserveLuminosity: d.preserveLuminosity,
+      matrix: d.matrix,
+      monochrome: d.monochrome,
+      color: d.color,
+      density: d.density,
+      weights: d.weights,
+      tinted: d.tinted,
+      tintColor: d.tintColor,
+      gradientStops: d.gradientStops ?? d.stops,
+      reverse: d.reverse,
+      dither: d.dither,
+      lookupName: d.lookupName,
+      lut: d.lut,
+      lookupSize: d.lookupSize,
+      lookupTetrahedral: d.lookupTetrahedral,
+      hueRanges: d.hueRanges ?? d.ranges,
+      selectiveRelative: d.selectiveRelative ?? d.relative,
+      selectiveAdjustments: d.selectiveAdjustments ?? d.adjustments,
       levelsData: normalizeLevels(levelsData),
       curvesData: normalizeCurves(curvesData)
     };
@@ -1325,8 +1512,8 @@ export class Engine {
     return normalizeInfo(parsed.data);
   }
 
-  static async exportImage(documentId: number, format: string, quality: number): Promise<ArrayBuffer> {
-    return native.exportImage(documentId, format, quality);
+  static async exportImage(documentId: number, format: string, quality: number, maxSide: number = 0): Promise<ArrayBuffer> {
+    return native.exportImage(documentId, format, quality, maxSide);
   }
 
   static layerEffects(documentId: number, layerId: number): LayerEffectsInfo {
@@ -1356,6 +1543,10 @@ export class Engine {
   // The native side returns bare RGBA8 bytes (no size header), so they go straight to PixelMap.
   static renderPixels(documentId: number, x: number, y: number, w: number, h: number): ArrayBuffer {
     return native.renderPixels(documentId, x, y, w, h);
+  }
+
+  static async renderPixelsAsync(documentId: number, x: number, y: number, w: number, h: number): Promise<ArrayBuffer> {
+    return native.renderPixelsAsync(documentId, x, y, w, h);
   }
 
   static revision(documentId: number): number {
@@ -1415,6 +1606,9 @@ export class Engine {
       layers: d.layers ?? 0,
       selection: d.selection ?? false,
       iccBytes: d.iccBytes ?? 0,
+      iccName: d.iccName ?? '',
+      iccColorSpace: d.iccColorSpace ?? '',
+      iccManaged: d.iccManaged ?? false,
       xmp: d.xmp ?? false,
       exif: exif
     };

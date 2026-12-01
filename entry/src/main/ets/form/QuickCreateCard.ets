@@ -1,5 +1,5 @@
 /**
- * 1x2 服务卡片：ArtsPhoto 快速新建
+ * 1x2 服务卡片：ArtPhoto 快速新建
  * 点击按钮走 postCardAction router 拉起 EntryAbility 并携带 target='newDocument'，
  * EntryAbility.handleIntent 映射为 quickAction 存入 AppStorage，Index 页分发为新建文档。
  *
@@ -62,7 +62,7 @@ struct QuickCreateCard {
       Row({ space: 10 }) {
         this.LensMark(34)
         Column({ space: 2 }) {
-          Text('ArtsPhoto')
+          Text('ArtPhoto')
             .fontSize(14)
             .fontWeight(FontWeight.Bold)
             .fontColor(Color.White)

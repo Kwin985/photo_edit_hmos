@@ -126,6 +126,10 @@ fn adjustments() -> Vec<(Adjustment, bool)> {
             | Adjustment::ColorBalance { .. }
             | Adjustment::BlackWhite { .. }
             | Adjustment::PhotoFilter { .. }
+            // WhiteBalance deliberately maps to a Photo Filter block on PSD export (look
+            // preserved, sliders approximated); the native manifest keeps it verbatim, so it
+            // has no exact PSD round-trip case in the corpus above.
+            | Adjustment::WhiteBalance { .. }
             | Adjustment::ChannelMixer { .. }
             | Adjustment::ColorLookup { .. }
             | Adjustment::Invert

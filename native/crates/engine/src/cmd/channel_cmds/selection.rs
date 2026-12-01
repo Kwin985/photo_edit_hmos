@@ -67,6 +67,7 @@ pub(super) fn load_selection(s: &mut Session, p: &Value) -> Result<Value> {
         "add" => SelectionMode::Add,
         "subtract" => SelectionMode::Subtract,
         "intersect" => SelectionMode::Intersect,
+        "xor" => SelectionMode::Xor,
         other => return Err(bad(cmd, format!("unknown operation `{other}`"))),
     };
     if p.get("channel").is_none() {

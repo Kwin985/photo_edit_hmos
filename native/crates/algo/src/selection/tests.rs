@@ -490,8 +490,10 @@ fn combine_modes() {
     assert_eq!(v(combine(Some(&old), &new, a, SelectionMode::Add)), vec![1.0, 1.0, 1.0, 0.0]);
     assert_eq!(v(combine(Some(&old), &new, a, SelectionMode::Subtract)), vec![1.0, 0.0, 0.0, 0.0]);
     assert_eq!(v(combine(Some(&old), &new, a, SelectionMode::Intersect)), vec![0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(v(combine(Some(&old), &new, a, SelectionMode::Xor)), vec![1.0, 0.0, 1.0, 0.0]);
     assert!(combine(Some(&old), &[1.0; 4], a, SelectionMode::Subtract).is_none());
     assert_eq!(SelectionMode::parse("add"), SelectionMode::Add);
+    assert_eq!(SelectionMode::parse("xor"), SelectionMode::Xor);
 }
 
 /// The previous (per-sample) conversions, kept as the oracle for the tiled fast paths.
@@ -516,6 +518,7 @@ fn old_combine(old: Option<&Surface>, new: &[f32], area: Rect, mode: SelectionMo
         SelectionMode::Add => prev.iter().zip(&q).map(|(a, b)| a.max(*b)).collect(),
         SelectionMode::Subtract => prev.iter().zip(&q).map(|(a, b)| (a - b).max(0.0)).collect(),
         SelectionMode::Intersect => prev.iter().zip(&q).map(|(a, b)| a.min(*b)).collect(),
+        SelectionMode::Xor => prev.iter().zip(&q).map(|(a, b)| (a - b).abs()).collect(),
     };
     let out: Vec<f32> = out.into_iter().map(|v| if v < 0.5 / 255.0 { 0.0 } else { v }).collect();
     if out.iter().all(|v| *v <= 0.0) {
@@ -554,7 +557,7 @@ fn tiled_conversions_match_per_sample_ones() {
                     _ => f32::from(u8::from(i >= 1000)),
                 })
                 .collect();
-            for mode in [SelectionMode::Replace, SelectionMode::Add, SelectionMode::Subtract, SelectionMode::Intersect] {
+            for mode in [SelectionMode::Replace, SelectionMode::Add, SelectionMode::Subtract, SelectionMode::Intersect, SelectionMode::Xor] {
                 for prev in [None, Some(&old)] {
                     assert_eq!(combine(prev, &new, area, mode), old_combine(prev, &new, area, mode), "{area:?} {kind} {mode:?}");
                 }
@@ -640,7 +643,7 @@ fn combine_region_matches_combine() {
     let img = blobs(40, 30);
     let region = wand_region(&img, area, (12, 12), 30.0, true, true).unwrap();
     let full: Vec<f32> = (0..area.height()).flat_map(|y| (0..area.width()).map(move |x| (x, y))).map(|(x, y)| region.at(x as i32, y as i32)).collect();
-    for mode in [SelectionMode::Replace, SelectionMode::Add, SelectionMode::Subtract, SelectionMode::Intersect] {
+    for mode in [SelectionMode::Replace, SelectionMode::Add, SelectionMode::Subtract, SelectionMode::Intersect, SelectionMode::Xor] {
         let a = combine(Some(&old), &full, area, mode);
         let b = combine_region(Some(&old), Some(&region), mode);
         assert_eq!(a.is_some(), b.is_some(), "{mode:?}");

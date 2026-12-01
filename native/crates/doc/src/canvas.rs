@@ -226,8 +226,8 @@ fn apply_content(content: &mut LayerContent, target: Rect, mx: i32, my: i32) {
             *surface = moved;
         }
         LayerContent::Group(group) => apply_group(group, target, mx, my),
-        // 调整层无自身像素，渲染时按新画布实时作用。
-        LayerContent::Adjustment(_) => {}
+        // 调整层与滤镜层无自身像素，渲染时按新画布实时作用。
+        LayerContent::Adjustment(_) | LayerContent::Filter(_) => {}
         // 填充层没有像素几何；其 `fill_cache` 已在 `apply_layer` 中作废。
         LayerContent::Fill(_) => {}
         LayerContent::Text(text) => apply_text(text, target, mx, my),

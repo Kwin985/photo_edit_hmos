@@ -79,7 +79,8 @@ fn create_selection(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Some("add")) => SelectionMode::Add,
         Some(Some("subtract")) => SelectionMode::Subtract,
         Some(Some("intersect")) => SelectionMode::Intersect,
-        _ => return Err(bad("operation must be new, add, subtract or intersect")),
+        Some(Some("xor")) => SelectionMode::Xor,
+        _ => return Err(bad("operation must be new, add, subtract, intersect or xor")),
     };
     let aa = antialias(p)?;
     let remove = match p.get("removeLayer") {
@@ -104,9 +105,9 @@ fn create_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let (mask, text_area) = coverage(&doc, &t);
     let selected = s.edit("Type Mask", |doc, active| {
         let old = doc.selection.as_ref().map(|o| o.content_bounds().intersect(&doc.bounds())).unwrap_or(Rect::EMPTY);
-        // Replace and Intersect leave nothing outside the text; Add and Subtract keep the rest.
+        // Replace and Intersect leave nothing outside the text; Add, Subtract and Xor keep the rest.
         let area = match mode {
-            SelectionMode::Add | SelectionMode::Subtract if !old.is_empty() => {
+            SelectionMode::Add | SelectionMode::Subtract | SelectionMode::Xor if !old.is_empty() => {
                 if text_area.is_empty() {
                     old
                 } else {
@@ -141,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Type Mask",
         menu: &[],
         shortcut: None,
-        params: r##"{"layer":id|name? (a type layer whose glyphs become the selection),"removeLayer":bool=false (delete that layer in the same step: the Type Mask tools' temporary text),"operation":"new|add|subtract|intersect"="new","antialias":"none|sharp|crisp|strong|smooth"?, …without "layer", type.create's keys: "text","x","y" or "box","orientation","font","size","align",…}"##,
+        params: r##"{"layer":id|name? (a type layer whose glyphs become the selection),"removeLayer":bool=false (delete that layer in the same step: the Type Mask tools' temporary text),"operation":"new|add|subtract|intersect|xor"="new","antialias":"none|sharp|crisp|strong|smooth"?, …without "layer", type.create's keys: "text","x","y" or "box","orientation","font","size","align",…}"##,
         enabled: has_doc,
         journal: true,
         run: create_selection,

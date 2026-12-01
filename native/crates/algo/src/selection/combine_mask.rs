@@ -8,11 +8,11 @@ use photocraft_geom::{Rect, TILE_SIZE, TileCoord};
 use photocraft_raster::{Surface, Tile};
 use std::sync::Arc;
 
-/// Combines a mask covering only `band` (zero elsewhere). Add and Subtract retain the old
+/// Combines a mask covering only `band` (zero elsewhere). Add, Subtract and Xor retain the old
 /// selection outside it, including pixels sharing a tile with the band's edges. Replace
 /// and Intersect return only the selection inside the band. Missing mask samples read zero.
 pub fn combine_band(old: Option<&Surface>, mask: &[f32], band: Rect, mode: SelectionMode) -> Option<Surface> {
-    let keep = matches!(mode, SelectionMode::Add | SelectionMode::Subtract);
+    let keep = matches!(mode, SelectionMode::Add | SelectionMode::Subtract | SelectionMode::Xor);
     if !keep || old.is_none() {
         return combine(old, mask, band, mode);
     }
@@ -44,7 +44,7 @@ pub(super) fn gray8(old: Option<&Surface>, mask: &[f32], area: Rect, mode: Selec
 }
 
 pub(super) fn gray8_bytes(old: Option<&Surface>, mask: &[u8], area: Rect, mode: SelectionMode) -> Option<Surface> {
-    let keep = matches!(mode, SelectionMode::Add | SelectionMode::Subtract);
+    let keep = matches!(mode, SelectionMode::Add | SelectionMode::Subtract | SelectionMode::Xor);
     if area.is_empty() {
         return if keep { old.cloned().filter(|s| !s.content_bounds().is_empty()) } else { None };
     }
@@ -82,6 +82,7 @@ fn build(old: Option<&Surface>, area: Rect, mode: SelectionMode, keep_outside: b
                     SelectionMode::Add => prev.max(new),
                     SelectionMode::Subtract => prev.saturating_sub(new),
                     SelectionMode::Intersect => prev.min(new),
+                    SelectionMode::Xor => prev.abs_diff(new),
                 };
             }
         }

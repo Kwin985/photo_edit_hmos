@@ -1,4 +1,4 @@
-# ArtsPhoto 差异化清单（对标 AirPhoto）
+# ArtPhoto 差异化清单（对标 AirPhoto）
 
 > 本清单是 1.0.0 上架、1.0.1 审核中之后的**后续版本（1.0.2 起）**路线图。
 > SWOT 依据：`docs/` 上一轮《AirPhoto SWOT 分析》。

@@ -18,10 +18,10 @@ export class IntentExecResultImpl implements IntentExecResult {
   result: Record<string, Object> = {};
 }
 
-export class ArtsPhotoIntentExecutor {
+export class ArtPhotoIntentExecutor {
   onExecute(intentName: string, params: Record<string, Object>): Promise<IntentExecResult> {
     return Promise.resolve(new IntentExecResultImpl());
   }
 }
 
-export default new ArtsPhotoIntentExecutor();
+export default new ArtPhotoIntentExecutor();

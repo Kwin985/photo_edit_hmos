@@ -1,4 +1,4 @@
-# ArtsPhoto 演进规划（SWOT 驱动版）
+# ArtPhoto 演进规划（SWOT 驱动版）
 
 > 制定日期：2026-11-19
 > 上游依据：`docs/AirPhoto_SWOT_真机对比.md`（真机证据版 SWOT）

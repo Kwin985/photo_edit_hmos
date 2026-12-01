@@ -7,7 +7,7 @@ import { FormExtensionAbility, formBindingData, formProvider } from '@kit.FormKi
 import { Want } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 
-const PREFS_NAME: string = 'artsphoto_prefs';
+const PREFS_NAME: string = 'artphoto_prefs';
 const PREF_KEY_RECENT_FILES: string = 'recentFiles';
 
 /** 提取文件名（不含扩展名），用于卡片展示。 */
@@ -42,12 +42,12 @@ export default class EntryFormAbility extends FormExtensionAbility {
       const recent = store.getSync(PREF_KEY_RECENT_FILES, []) as string[];
       const hasRecent = recent.length > 0;
       return formBindingData.createFormBindingData({
-        'brand': 'ArtsPhoto',
+        'brand': 'ArtPhoto',
         'hasRecentDocs': hasRecent,
         'recentDocName': hasRecent ? getShortName(recent[0]) : ''
       });
     } catch (err) {
-      return formBindingData.createFormBindingData({ 'brand': 'ArtsPhoto' });
+      return formBindingData.createFormBindingData({ 'brand': 'ArtPhoto' });
     }
   }
 }

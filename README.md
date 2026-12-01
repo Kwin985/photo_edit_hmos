@@ -1,6 +1,6 @@
-# ArtsPhoto
+# ArtPhoto
 
-ArtsPhoto 的 HarmonyOS 移植版：Rust 图像核心（`native/`）+ ArkTS 界面（`entry/src/main/ets`），
+ArtPhoto 的 HarmonyOS 移植版：Rust 图像核心（`native/`）+ ArkTS 界面（`entry/src/main/ets`），
 通过 C ABI（`pc_*`）→ NAPI → `Index.d.ts` → `Engine.ets` → ArkUI 分层调用。
 
 上架提交与合规事项见 `docs/RELEASE_CHECKLIST.md`；商店素材（文案、截图、图标、上架指引）见 `docs/launch/`。
@@ -19,7 +19,7 @@ export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4   # 防止 release 编译 OOM
 # 本地调试 HAP
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-photocraft.ps1
 
-# 上架用 .app（release product，已配置 artsphotoRelease.p7b 发布 Profile）
+# 上架用 .app（release product，已配置 artphotoRelease.p7b 发布 Profile）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-photocraft.ps1 -PackageType app
 ```
 
