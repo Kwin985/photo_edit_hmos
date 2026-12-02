@@ -41,7 +41,10 @@ const CROP_ASPECT_VALUES: number[] = [0, 1, 4 / 3, 3 / 4, 16 / 9, 9 / 16];
 const RECENT_COLOR_LIMIT: number = 8;
 
 // 首选项存储（R2）：单实例名 + 四个键，读写全部走同步 API 并静默失败。
-const PREFS_NAME: string = 'artsphoto_prefs';
+// 品牌更名遗留：旧实例名 'artsphoto_prefs' → 新实例名 'artphoto_prefs'，
+// 旧名保留为迁移源（见 migrateLegacyPrefs），避免用户升级后丢失标尺/网格/缩放等设置。
+const PREFS_NAME: string = 'artphoto_prefs';
+const PREFS_NAME_LEGACY: string = 'artsphoto_prefs';
 const PREF_KEY_RULERS: string = 'rulers';
 const PREF_KEY_GRID_SIZE: string = 'gridSize';
 const PREF_KEY_GUIDES: string = 'guides';
@@ -436,7 +439,7 @@ struct Index {
   @State cutoutSeedY: number = 0;
   @State shapeRadius: number = 0;
   @State shapeLineWidth: number = 12;
-  @State textContent: string = 'ArtsCompare';
+  @State textContent: string = 'ArtPhoto';
   @State textSize: number = 48;
   @State textColor: string = '#ffffff';
   @State textFontFamily: string = 'Inter';
@@ -8450,7 +8453,7 @@ struct Index {
       this.busy = true;
       const bytes = await Engine.exportImage(docId, format, quality);
       const options = new picker.DocumentSaveOptions();
-      options.newFileNames = ['artsphoto-' + Date.now() + '.' + format];
+      options.newFileNames = ['artphoto-' + Date.now() + '.' + format];
       const uris = await new picker.DocumentViewPicker(getContext(this)).save(options);
       if (uris.length === 0) {
         return;
@@ -8498,7 +8501,7 @@ struct Index {
       } catch (_) {
         // 目录已存在：忽略。
       }
-      const path = dir + '/artsphoto-' + Date.now() + '.' + format;
+      const path = dir + '/artphoto-' + Date.now() + '.' + format;
       const file = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
       try {
         fileIo.writeSync(file.fd, bytes);
@@ -8611,7 +8614,7 @@ struct Index {
   TopBar() {
     Row() {
       Column({ space: 2 }) {
-        Text('ArtsCompare')
+        Text('ArtPhoto')
           .fontSize(17)
           .fontWeight(FontWeight.Bold)
           .fontColor(COLOR_TEXT)
@@ -9646,6 +9649,7 @@ struct Index {
   // 任何一步失败都保持默认值——首选项不是主流程，不能因读不到而崩或半更新。
   private loadPrefs(): void {
     try {
+      this.migrateLegacyPrefs();
       const store = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME });
       const storedRulers = store.getSync(PREF_KEY_RULERS, false) as boolean;
       const storedGridSize = store.getSync(PREF_KEY_GRID_SIZE, 64) as number;
@@ -9663,6 +9667,38 @@ struct Index {
       this.loadPalettes();
     } catch (err) {
       // 读取失败：全部保持默认值，不改变任何 @State。
+    }
+  }
+
+  // 品牌更名的一次性迁移：旧实例名 'artsphoto_prefs' 里的键整体搬到新实例名。
+  // 新实例名一个键都没有（= 从未写过）且旧实例名有内容时才搬，避免覆盖用户新设置。
+  private migrateLegacyPrefs(): void {
+    try {
+      const store = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME });
+      const keys: string[] = [PREF_KEY_RULERS, PREF_KEY_GRID_SIZE, PREF_KEY_GUIDES,
+        PREF_KEY_DEFAULT_ZOOM, PREF_KEY_RECENT_FILES, PREF_KEY_FX_PRESETS, PREF_KEY_PALETTES];
+      const missing: string[] = [];
+      for (const key of keys) {
+        if (store.hasSync(key)) {
+          return;
+        }
+        missing.push(key);
+      }
+      const legacy = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME_LEGACY });
+      let copied = 0;
+      for (const key of missing) {
+        if (!legacy.hasSync(key)) {
+          continue;
+        }
+        const value = legacy.getSync(key, '') as Object;
+        store.putSync(key, value);
+        copied++;
+      }
+      if (copied > 0) {
+        store.flush().catch(() => {});
+      }
+    } catch (err) {
+      // 迁移失败：沿用默认值即可，不阻断启动。
     }
   }
 
@@ -14249,7 +14285,7 @@ struct Index {
         }
         this.ExportCard()
         Row() {
-          Text('关于 ArtsCompare · v' + this.appVersion + ' · 隐私政策与用户协议')
+          Text('关于 ArtPhoto · v' + this.appVersion + ' · 隐私政策与用户协议')
             .fontSize(11)
             .fontColor('#6f8aa6')
         }
