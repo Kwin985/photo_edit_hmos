@@ -2340,6 +2340,56 @@ struct Index {
     }
   }
 
+  /**
+   * 完整读取一个被系统选择器授予的 URI。
+   *
+   * 关键点：readSync 只保证「最多」写入 buffer 长度，可能只返回一部分字节
+   * （媒体库 content:// 之类的 provider fd 尤其如此）。旧实现忽略返回值，
+   * 尾部残留 0 字节，会把截断数据喂给解码器。这里循环读到 EOF，并只返回真正读到的字节。
+   */
+  private readPickedFile(uri: string): ArrayBuffer {
+    const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+    try {
+      const stat = fileIo.statSync(file.fd);
+      const size = stat.size > 0 ? stat.size : 0;
+      if (size > 0) {
+        const buffer = new ArrayBuffer(size);
+        let offset = 0;
+        while (offset < size) {
+          const read = fileIo.readSync(file.fd, buffer, { offset: offset, length: size - offset });
+          if (read <= 0) {
+            // 提前 EOF：文件比 stat 报告的短，截断到已读长度。
+            break;
+          }
+          offset += read;
+        }
+        return offset === size ? buffer : buffer.slice(0, offset);
+      }
+      // 长度未知（流式 URI）：按块读完后拼接。
+      const chunkSize = 64 * 1024;
+      const chunk = new ArrayBuffer(chunkSize);
+      const chunks: ArrayBuffer[] = [];
+      let total = 0;
+      while (true) {
+        const read = fileIo.readSync(file.fd, chunk);
+        if (read <= 0) {
+          break;
+        }
+        chunks.push(chunk.slice(0, read));
+        total += read;
+      }
+      const out = new Uint8Array(total);
+      let pos = 0;
+      for (const part of chunks) {
+        out.set(new Uint8Array(part), pos);
+        pos += part.byteLength;
+      }
+      return out.buffer;
+    } finally {
+      fileIo.closeSync(file);
+    }
+  }
+
   private async openFile(): Promise<void> {
     if (this.busy || this.documentClosed) {
       return;
@@ -2353,26 +2403,25 @@ struct Index {
       // HEIC/HEIF 打开：桥接层已启用纯 Rust heic-rs 解码，选择器同步放行 iPhone 照片后缀。
       options.fileSuffixFilters = ['图片|.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.psd,.psb,.heic,.heif'];
       const uris = await new picker.DocumentViewPicker(getContext(this)).select(options);
-      if (uris.length === 0 || this.documentClosed) {
+      if (uris.length === 0) {
+        // 用户取消：恢复空闲状态提示，不要把「正在读取文件…」留在状态栏上。
+        this.status = '已取消打开';
+        return;
+      }
+      if (this.documentClosed) {
         return;
       }
       const uri = uris[0];
-      const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-      let data: ArrayBuffer;
-      try {
-        const stat = fileIo.statSync(file.fd);
-        data = new ArrayBuffer(stat.size);
-        fileIo.readSync(file.fd, data);
-      } finally {
-        fileIo.closeSync(file);
-      }
       const name = uri.substring(uri.lastIndexOf('/') + 1);
+      // 先释放旧文档再读文件/导入：手机内存预算下，旧文档的预览缓存/图层缩略图还占着内存时
+      // 读大图并解码会拿不到配额而卡住（openSample / newDocument 走的是同一顺序）。
+      generation = this.beginDocumentReplacement('正在载入文档…');
+      const data = this.readPickedFile(uri);
       const outcome = await Engine.open(name, data);
       if (!this.isCurrentDocumentLoad(generation)) {
         Engine.close(outcome.id);
         return;
       }
-      generation = this.beginDocumentReplacement('正在载入文档…');
       this.docId = outcome.id;
       this.rememberSource(name, data.byteLength);
       this.info = outcome.info;
@@ -2470,23 +2519,15 @@ struct Index {
     this.status = '正在读取最近文档…';
     let generation = this.documentGeneration;
     try {
-      const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
-      let data: ArrayBuffer;
-      try {
-        const stat = fileIo.statSync(file.fd);
-        data = new ArrayBuffer(stat.size);
-        fileIo.readSync(file.fd, data);
-      } finally {
-        fileIo.closeSync(file);
-      }
-
       const name = path.substring(path.lastIndexOf('/') + 1);
+      // 与 openFile 一致：先释放旧文档再读文件/导入，避免手机内存预算下旧文档占着配额导致导入卡住。
+      generation = this.beginDocumentReplacement('正在载入最近文档…');
+      const data = this.readPickedFile(path);
       const outcome = await Engine.open(name, data);
       if (!this.isCurrentDocumentLoad(generation)) {
         Engine.close(outcome.id);
         return;
       }
-      generation = this.beginDocumentReplacement('正在载入最近文档…');
       this.docId = outcome.id;
       this.rememberSource(name, data.byteLength);
       this.info = outcome.info;
@@ -9677,16 +9718,16 @@ struct Index {
       const store = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME });
       const keys: string[] = [PREF_KEY_RULERS, PREF_KEY_GRID_SIZE, PREF_KEY_GUIDES,
         PREF_KEY_DEFAULT_ZOOM, PREF_KEY_RECENT_FILES, PREF_KEY_FX_PRESETS, PREF_KEY_PALETTES];
-      const missing: string[] = [];
+      const touched: string[] = [];
       for (const key of keys) {
         if (store.hasSync(key)) {
           return;
         }
-        missing.push(key);
+        touched.push(key);
       }
       const legacy = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME_LEGACY });
       let copied = 0;
-      for (const key of missing) {
+      for (const key of touched) {
         if (!legacy.hasSync(key)) {
           continue;
         }
