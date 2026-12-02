@@ -6,7 +6,7 @@ import { preferences, uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { systemShare } from '@kit.ShareKit';
-import { Engine, DocumentInfo, LayerInfo, AdjustmentInfo, GradientStopInfo, LevelsAdjustmentInfo, LevelsChannelInfo, CurvesAdjustmentInfo, CurvePointInfo, SelectionInfo, HistogramInfo, ImageMetadataInfo, emptyAdjustment, flattenLayers, visibleRectLeavesTile, LayerEffectInfo, LayerEffectsInfo, FxGradientInfo, FxGradientStop, LayerEditInfo, LayerMaskInfo, GuidesInfo, CutoutOutcome, identityLevelsChannel, identityCurve, defaultLevelsAdjustment, defaultCurvesAdjustment, normalizeCurvePoints, curveSamples } from '../engine/Engine';
+import { Engine, DocumentInfo, LayerInfo, AdjustmentInfo, HueRangeInfo, GradientStopInfo, LevelsAdjustmentInfo, LevelsChannelInfo, CurvesAdjustmentInfo, CurvePointInfo, SelectionInfo, HistogramInfo, ImageMetadataInfo, emptyAdjustment, flattenLayers, visibleRectLeavesTile, LayerEffectInfo, LayerEffectsInfo, FxGradientInfo, FxGradientStop, LayerEditInfo, LayerMaskInfo, GuidesInfo, CutoutOutcome, identityLevelsChannel, identityCurve, defaultLevelsAdjustment, defaultCurvesAdjustment, normalizeCurvePoints, curveSamples } from '../engine/Engine';
 import { FilterDef, FilterParamDef, FILTER_GROUPS, FILTERS, filtersInGroup, findFilter, buildFilterArgs } from '../engine/FilterCatalog';
 import { GalleryParamDef, GalleryPresetDef, GALLERY_CATEGORIES, GALLERY_PRESETS, galleryPresetsInCategory, findGalleryPreset, buildGalleryArgs } from '../engine/GalleryCatalog';
 
@@ -110,6 +110,14 @@ const LG_BREAKPOINT_VP: number = 840;
 const PANEL_WIDTH_MD_VP: number = 300;
 const PANEL_WIDTH_LG_VP: number = 350;
 
+interface HslPayload {
+  hue: number;
+  saturation: number;
+  lightness: number;
+  colorize: boolean;
+  ranges?: HueRangeInfo[];
+}
+
 interface AdjustPatch {
   brightness?: number;
   contrast?: number;
@@ -144,6 +152,7 @@ interface AdjustPatch {
   lookupTetrahedral?: boolean;
   levelsData?: LevelsAdjustmentInfo;
   curvesData?: CurvesAdjustmentInfo;
+  hueRanges?: HueRangeInfo[];
 }
 
 // 图层二次编辑 apply 请求参数（C-EDIT-UI@1 §A）：键名与 C-EDIT-API@1 的 EditParams 逐字一致；
@@ -347,6 +356,8 @@ struct Index {
   @State compareReady: boolean = false;
   @State compareFit: ImageFit = ImageFit.Fill;
   @State adjust: AdjustmentInfo = emptyAdjustment();
+  // 对标醒图多通道 HSL：0=总通道，1..6=红/黄/绿/青/蓝/洋红。
+  @State hslChannel: number = 0;
   @State levelsChannel: number = 0;
   @State curvesChannel: number = 0;
   @State curvesPointIndex: number = 0;
@@ -7609,6 +7620,7 @@ struct Index {
       lut: patch.lut !== undefined ? patch.lut : a.lut,
       lookupSize: patch.lookupSize !== undefined ? patch.lookupSize : a.lookupSize,
       lookupTetrahedral: patch.lookupTetrahedral !== undefined ? patch.lookupTetrahedral : a.lookupTetrahedral,
+      hueRanges: patch.hueRanges !== undefined ? patch.hueRanges : a.hueRanges,
       colorize: a.colorize
     };
   }
@@ -8067,8 +8079,69 @@ struct Index {
     this.commitAdjustment(JSON.stringify({ vibrance: this.adjust.vibrance, saturation: this.adjust.saturation }));
   }
 
+  /** 六个颜色通道，缺省范围与引擎 HueRange::neutral 一致（红/黄/绿/青/蓝/洋红）。 */
+  private hslRanges(): HueRangeInfo[] {
+    const existing: HueRangeInfo[] | undefined = this.adjust.hueRanges;
+    if (existing !== undefined && existing.length === 6) {
+      return existing;
+    }
+    const defaults: HueRangeInfo[] = [];
+    for (let i = 0; i < 6; i++) {
+      const c = 60 * i;
+      const neutral: HueRangeInfo = { hue: 0, saturation: 0, lightness: 0, bounds: [c - 45, c - 15, c + 15, c + 45] };
+      defaults.push(neutral);
+    }
+    return defaults;
+  }
+
+  private hslFieldValue(field: string): number {
+    if (this.hslChannel === 0) {
+      if (field === 'hue') { return this.adjust.hue; }
+      if (field === 'saturation') { return this.adjust.saturation; }
+      return this.adjust.lightness;
+    }
+    const range: HueRangeInfo = this.hslRanges()[this.hslChannel - 1];
+    if (field === 'hue') { return range.hue; }
+    if (field === 'saturation') { return range.saturation; }
+    return range.lightness;
+  }
+
+  private setHslField(field: string, value: number): void {
+    if (this.hslChannel === 0) {
+      this.adjust = this.adjustWith({
+        hue: field === 'hue' ? value : this.adjust.hue,
+        saturation: field === 'saturation' ? value : this.adjust.saturation,
+        lightness: field === 'lightness' ? value : this.adjust.lightness
+      });
+      return;
+    }
+    const source: HueRangeInfo[] = this.hslRanges();
+    const target: number = this.hslChannel - 1;
+    const next: HueRangeInfo[] = [];
+    for (let i = 0; i < source.length; i++) {
+      const r: HueRangeInfo = source[i];
+      const updated: HueRangeInfo = {
+        hue: i === target && field === 'hue' ? value : r.hue,
+        saturation: i === target && field === 'saturation' ? value : r.saturation,
+        lightness: i === target && field === 'lightness' ? value : r.lightness,
+        bounds: r.bounds
+      };
+      next.push(updated);
+    }
+    this.adjust = this.adjustWith({ hueRanges: next });
+  }
+
   private commitHueSaturation(): void {
-    this.commitAdjustment(JSON.stringify({ hue: this.adjust.hue, saturation: this.adjust.saturation, lightness: this.adjust.lightness, colorize: this.adjust.colorize }));
+    const payload: HslPayload = {
+      hue: this.adjust.hue,
+      saturation: this.adjust.saturation,
+      lightness: this.adjust.lightness,
+      colorize: this.adjust.colorize
+    };
+    if (this.hslChannel > 0) {
+      payload.ranges = this.hslRanges();
+    }
+    this.commitAdjustment(JSON.stringify(payload));
   }
 
   private commitPosterize(): void {
@@ -13310,41 +13383,53 @@ struct Index {
           Text(Math.round(this.adjust.saturation).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
         }.width('100%')
       } else if (this.adjust.type === 'hueSaturation') {
+        // 对标醒图多通道 HSL：总通道 + 红/黄/绿/青/蓝/洋红，通道参数与引擎 HueRange 对齐。
+        Text('作用通道').fontSize(10).fontColor('#b9a9e0').margin({ bottom: 4 })
+        Flex({ wrap: FlexWrap.Wrap }) {
+          this.HslChannelChip('全部', 0)
+          this.HslChannelChip('红', 1)
+          this.HslChannelChip('黄', 2)
+          this.HslChannelChip('绿', 3)
+          this.HslChannelChip('青', 4)
+          this.HslChannelChip('蓝', 5)
+          this.HslChannelChip('洋红', 6)
+        }
+        .width('100%')
         Row({ space: 8 }) {
           Text('色相').fontSize(11).fontColor('#b9a9e0').width(52)
-          Slider({ value: this.adjust.hue, min: -180, max: 180, step: 1 })
+          Slider({ value: this.hslFieldValue('hue'), min: -180, max: 180, step: 1 })
             .layoutWeight(1)
             .onChange((value: number, mode: SliderChangeMode) => {
-              this.adjust = this.adjustWith({ hue: value });
+              this.setHslField('hue', value);
               if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
                 this.commitHueSaturation();
               }
             })
-          Text(Math.round(this.adjust.hue).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
-        }.width('100%')
+          Text(Math.round(this.hslFieldValue('hue')).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+        }.width('100%').margin({ top: 6 })
         Row({ space: 8 }) {
           Text('饱和度').fontSize(11).fontColor('#b9a9e0').width(52)
-          Slider({ value: this.adjust.saturation, min: -100, max: 100, step: 1 })
+          Slider({ value: this.hslFieldValue('saturation'), min: -100, max: 100, step: 1 })
             .layoutWeight(1)
             .onChange((value: number, mode: SliderChangeMode) => {
-              this.adjust = this.adjustWith({ saturation: value });
+              this.setHslField('saturation', value);
               if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
                 this.commitHueSaturation();
               }
             })
-          Text(Math.round(this.adjust.saturation).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+          Text(Math.round(this.hslFieldValue('saturation')).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
         }.width('100%')
         Row({ space: 8 }) {
           Text('明度').fontSize(11).fontColor('#b9a9e0').width(52)
-          Slider({ value: this.adjust.lightness, min: -100, max: 100, step: 1 })
+          Slider({ value: this.hslFieldValue('lightness'), min: -100, max: 100, step: 1 })
             .layoutWeight(1)
             .onChange((value: number, mode: SliderChangeMode) => {
-              this.adjust = this.adjustWith({ lightness: value });
+              this.setHslField('lightness', value);
               if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
                 this.commitHueSaturation();
               }
             })
-          Text(Math.round(this.adjust.lightness).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+          Text(Math.round(this.hslFieldValue('lightness')).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
         }.width('100%')
       } else if (this.adjust.type === 'posterize') {
         Row({ space: 8 }) {
@@ -13902,6 +13987,21 @@ struct Index {
       .margin({ right: 6, bottom: 6 })
       .onClick(() => {
         this.applyCurvePreset(preset);
+      })
+  }
+
+  @Builder
+  HslChannelChip(label: string, index: number) {
+    Text(label)
+      .fontSize(10)
+      .fontColor(this.hslChannel === index ? '#eee6ff' : '#8d7bb5')
+      .height(26)
+      .padding({ left: 8, right: 8 })
+      .backgroundColor(this.hslChannel === index ? '#6b4da0' : '#3a3050')
+      .borderRadius(6)
+      .margin({ right: 5, bottom: 5 })
+      .onClick(() => {
+        this.hslChannel = index;
       })
   }
 
