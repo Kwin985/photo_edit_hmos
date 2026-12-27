@@ -1,5 +1,5 @@
 /**
- * 滤镜目录（1.3.2）：与 Rust `photocraft_algo::FilterParams` 的 62 个 serde tag 一一对应。
+ * 滤镜目录（1.3.2）：与 Rust `photocraft_algo::FilterParams` 的 63 个 serde tag 一一对应。
  *
  * 每个条目给出中文名、所属分组、少量可调数值参数，以及枚举/颜色/结构参数的 sane 默认值
  * （`fixed`）。UI 只渲染数值滑杆；非数值项固定为引擎已验证的默认值，避免"点了报错"的假按钮。
@@ -272,6 +272,18 @@ export const FILTERS: FilterDef[] = [
     p('grainAmount', '颗粒', 0, 100, 1, 0),
     p('vignetteAmount', '暗角', -100, 100, 1, 0)
   ], {}),
+  // ---- 收编：HDR 色调（Local Adaptation，引擎 image.adjustments.hdrToning 的滤镜化） ----
+  f('hdrToning', 'HDR 色调', '艺术渲染', [
+    p('radius', '半径', 1, 500, 1, 30),
+    p('strength', '强度', 0.1, 4, 0.1, 0.5),
+    p('gamma', '伽马', 0.01, 9.99, 0.01, 1),
+    p('exposure', '曝光', -5, 5, 0.05, 0),
+    p('detail', '细节', -100, 300, 1, 30),
+    p('shadow', '阴影', -100, 100, 1, 0),
+    p('highlight', '高光', -100, 100, 1, 0),
+    p('vibrance', '自然饱和', -100, 100, 1, 0),
+    p('saturation', '饱和度', -100, 100, 1, 20)
+  ], { 'curve': [[0, 0], [1, 1]] }),
   f('filterGallery', '滤镜画廊', '艺术渲染', [], {
     'effects': [watercolorEffect()]
   }),

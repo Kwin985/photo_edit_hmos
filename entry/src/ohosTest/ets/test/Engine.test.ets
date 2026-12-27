@@ -66,6 +66,20 @@ interface WarpPreviewPuppetTest {
   side: number;
 }
 
+interface HdrToningParamsTest {
+  filter: string;
+  radius: number;
+  strength: number;
+  gamma: number;
+  exposure: number;
+  detail: number;
+  shadow: number;
+  highlight: number;
+  vibrance: number;
+  saturation: number;
+  curve: number[][];
+}
+
 /** 构造最简图层，供 flattenLayers 的结构化断言使用。 */
 function makeLayer(id: number, isGroup: boolean, expanded: boolean, children: LayerInfo[]): LayerInfo {
   return {
@@ -666,7 +680,7 @@ export default function engineTest() {
     });
 
     it('allFilterCatalogEntriesApply', 0, async () => {
-      // 1.3.2 滤镜目录契约：62 个 serde tag 的默认值必须全部能在真机通过 pc_filter_apply，
+      // 1.3.2 滤镜目录契约：63 个 serde tag 的默认值必须全部能在真机通过 pc_filter_apply，
       // 防止 UI 出现"点了报错"的假按钮。
       const created = Engine.newDocument(64, 48, 'filter-catalog');
       const docId: number = created.id;
@@ -713,6 +727,47 @@ export default function engineTest() {
           await Engine.filterApply(docId, layerId, JSON.stringify({ filter: 'cameraRaw', pointCurve: [[10, 10]] }));
         });
         expect(bad.indexOf('pointCurve') >= 0).assertTrue();
+      } finally {
+        Engine.close(docId);
+      }
+    });
+
+    it('hdrToningFilterAppliesAndUndoes', 0, async () => {
+      // 收编 HDR 色调（Local Adaptation）：中灰像素被拉伸、revision 递增，撤销逐像素还原。
+      const docId: number = Engine.newDocument(32, 32, 'hdr-toning').id;
+      try {
+        const layerId: number = Engine.info(docId).layers[0].id;
+        const brush: string = '{"size":40,"hardness":1,"opacity":1,"flow":1,"spacing":0.1,' +
+          '"pressureSize":false,"erase":false,"color":[0.5,0.5,0.5,1]}';
+        Engine.paintStroke(docId, layerId, brush, '[{"x":4,"y":16},{"x":28,"y":16}]');
+        const before: ArrayBuffer = Engine.renderPixels(docId, 0, 0, 32, 32);
+        const rev0: number = Engine.revision(docId);
+        const params: HdrToningParamsTest = {
+          filter: 'hdrToning', radius: 30, strength: 0.5, gamma: 1, exposure: 0, detail: 30,
+          shadow: 0, highlight: 0, vibrance: 0, saturation: 20, curve: []
+        };
+        await Engine.filterApply(docId, layerId, JSON.stringify(params));
+        expect(Engine.revision(docId) > rev0).assertTrue();
+        const after: ArrayBuffer = Engine.renderPixels(docId, 0, 0, 32, 32);
+        const a = new Uint8Array(before);
+        const b = new Uint8Array(after);
+        let diff: number = 0;
+        for (let i = 0; i < a.length; i++) {
+          if (a[i] !== b[i]) {
+            diff++;
+          }
+        }
+        expect(diff > 0).assertTrue();
+        Engine.undo(docId);
+        const restored: ArrayBuffer = Engine.renderPixels(docId, 0, 0, 32, 32);
+        const r = new Uint8Array(restored);
+        let same: boolean = true;
+        for (let i = 0; i < a.length; i++) {
+          if (a[i] !== r[i]) {
+            same = false;
+          }
+        }
+        expect(same).assertTrue();
       } finally {
         Engine.close(docId);
       }

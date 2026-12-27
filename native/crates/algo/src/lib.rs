@@ -587,6 +587,8 @@ pub enum FilterParams {
     ChannelNoise(channel_noise::Params),
     /// User-supplied convolution kernel with scale, offset, per-channel enable and edge mode.
     Convolution(convolution::Params),
+    /// Image > Adjustments > HDR Toning ("Local Adaptation"), as a whole-area checked filter (upstream v0.24).
+    HdrToning(tone::HdrToning),
     /// Coverage onto model-native neutral axes, producing opaque pixels.
     AlphaToColor,
     /// Bounded 256-sample alpha transfer, piecewise-linear between samples.
@@ -781,6 +783,7 @@ impl FilterParams {
             FilterParams::Percentile(_) => "Percentile",
             FilterParams::ChannelNoise(_) => "Channel Noise",
             FilterParams::Convolution(_) => "Convolution",
+            FilterParams::HdrToning(_) => "HDR Toning",
             FilterParams::AlphaToColor => "Alpha to Color",
             FilterParams::AlphaCurve { .. } => "Alpha Curve",
             FilterParams::SetAlpha { .. } => "Set Alpha",
@@ -816,7 +819,8 @@ fn halo_ext(p: &FilterParams) -> Halo {
         | FilterParams::FillHoles { .. }
         | FilterParams::Percentile(_)
         | FilterParams::ChannelNoise(_)
-        | FilterParams::Convolution(_) => Halo::Bounds,
+        | FilterParams::Convolution(_)
+        | FilterParams::HdrToning(_) => Halo::Bounds,
         FilterParams::Diffuse { .. } => r(1.0),
         FilterParams::Extrude { size, depth, .. } => r(stylize2::extrude_reach(*depth) + size.clamp(2.0, 255.0) * 3.0 + 1.0),
         FilterParams::OilPaint { stylization, scale, .. } => r(oil::reach(*stylization, *scale)),
@@ -876,6 +880,7 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
         FilterParams::Percentile(options) => rank::run_image(src, out, ctx, options),
         FilterParams::ChannelNoise(options) => channel_noise::run_image(src, out, ctx, options),
         FilterParams::Convolution(options) => convolution::run_image(src, out, ctx, options),
+        FilterParams::HdrToning(options) => tone::checked_hdr::run_image(src, out, ctx, options),
         FilterParams::AlphaToColor => coverage::run_image(src, out, ctx, coverage::Operation::AlphaToColor),
         FilterParams::AlphaCurve { values } => coverage::run_image(src, out, ctx, coverage::Operation::AlphaCurve(values.as_slice())),
         FilterParams::SetAlpha { value } => coverage::run_image(src, out, ctx, coverage::Operation::SetAlpha(*value)),
@@ -1276,6 +1281,7 @@ fn apply_tiled_with_impl(
         FilterParams::Percentile(options) => return rank::apply_with(surface, options, area, domain, selection, ctl).ok(),
         FilterParams::ChannelNoise(options) => return channel_noise::apply_with(surface, options, area, domain, selection, ctl).ok(),
         FilterParams::Convolution(options) => return convolution::apply_with(surface, options, area, domain, selection, ctl).ok(),
+        FilterParams::HdrToning(options) => return tone::checked_hdr::apply_with(surface, options, area, domain, selection, ctl).ok(),
         FilterParams::CameraRaw { settings } => {
             return camera_raw::filter::apply_with(surface, settings, area, domain, selection, ctl).ok();
         }
