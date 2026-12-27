@@ -31,7 +31,9 @@ pub mod web;
 pub use crate::cicp::Cicp;
 pub use crate::codecs::exr_cryptomatte::{cryptomatte_id, cryptomatte_key, cryptomatte_preview_color};
 pub use crate::codecs::gif_frames::{AnimationFrame, MAX_GIF_FRAMES};
-pub use crate::codecs::png::{PngPalette, PngRows, encode_indexed as encode_png_indexed, palette as png_palette, stereo as png_stereo};
+pub use crate::codecs::png::{
+    PngExtras, PngHeader, PngPalette, PngRowSink, PngRows, encode_indexed as encode_png_indexed, palette as png_palette, stereo as png_stereo,
+};
 pub use crate::codecs::tiff::{
     PhotoshopTags as TiffPhotoshopTags, TiffBands, photoshop_tags as tiff_photoshop_tags, writes_little_endian as tiff_writes_little_endian,
 };
@@ -72,6 +74,23 @@ pub fn decode_as(format: Format, bytes: &[u8]) -> Result<Image, CodecError> {
 }
 
 /// Decode as a specific format.
+/// Decodes a PNG row by row into the caller's own pixel storage (#10305). `begin` gets the
+/// [`PngHeader`] once and returns whether to go on, then `rows(y0, data)` gets whole rows `y0..`
+/// (`group` of them, fewer in the last call; native-endian) holding exactly the samples [`decode`]
+/// would return. `Ok(None)`, with no row delivered, means the rows can't be had in final order
+/// (an interlaced or animated PNG, or a non-upright EXIF orientation) or `begin` returned false.
+/// Damaged files fail like [`decode`]. The orientation is not applied, so
+/// [`PngExtras::orientation`] other than 1 is for the caller to handle (or fall back to [`decode`]).
+pub fn decode_png_rows<E: From<CodecError>>(
+    bytes: &[u8],
+    opts: &DecodeOptions,
+    group: u32,
+    begin: &mut dyn FnMut(&PngHeader) -> Result<bool, E>,
+    rows: &mut PngRowSink<'_, E>,
+) -> Result<Option<PngExtras>, E> {
+    crate::codecs::png::decode_rows(bytes, &opts.limits, group, begin, rows)
+}
+
 pub fn decode_as_with(format: Format, bytes: &[u8], opts: &DecodeOptions) -> Result<Image, CodecError> {
     // HEIF without the `heif` feature: its decoder stub says what is missing from this build.
     if !caps(format).read && !matches!(format, Format::Heif | Format::Jxl) {

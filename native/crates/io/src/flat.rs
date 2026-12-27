@@ -70,23 +70,15 @@ pub(crate) fn import_flat_with_options(
     if format == Some(Format::Tiff) {
         return import_tiff_page_with_options(name, bytes, None, opts, ctl);
     }
-    let img = codecs::decode_as(format.ok_or(codecs::CodecError::UnknownFormat)?, bytes)?;
-    // A palette BMP, PNG or GIF opens in Indexed Color mode with its colour table, as in
-    // Photoshop (#3802, #4804, #7886). A GIF is always palette-based: the first frame's table.
-    let palette = match format {
-        Some(Format::Bmp) => codecs::bmp_palette(bytes).ok().flatten().map(|c| (c, None)),
-        Some(Format::Png) => codecs::png_palette(bytes).ok().flatten().map(|p| (p.colors, p.transparent)),
-        Some(Format::Gif) => codecs::gif_palette(bytes),
-        _ => None,
-    };
-    let mut r = image_to_document(name, &img)?;
-    if let Some((colors, transparent)) = palette.filter(|(c, _)| !c.is_empty())
-        && r.document.mode == ColorMode::Rgb
+    if format == Some(Format::Png)
+        && let Some(mut r) = import_png_streamed_with(name, bytes, ctl, STREAM_MIN_BYTES, crate::memory::available())?
     {
-        r.document.mode = ColorMode::Indexed;
-        r.document.color_table = Some(photocraft_doc::ColorTable { colors, transparent });
+        apply_palette_and_encoding(&mut r, format, bytes);
+        return Ok(r);
     }
-    r.document.file_encoding = file_encoding_as(format, bytes);
+    let img = codecs::decode_as(format.ok_or(codecs::CodecError::UnknownFormat)?, bytes)?;
+    let mut r = image_to_document(name, &img)?;
+    apply_palette_and_encoding(&mut r, format, bytes);
     if format == Some(Format::Tga) && img.layout() == ChannelLayout::Rgba {
         tga_alpha_to_channel(&mut r.document)?;
     }
@@ -188,6 +180,25 @@ fn file_encoding_as(format: Option<Format>, bytes: &[u8]) -> photocraft_doc::Fil
 
 /// The quality a lossy WebP is saved at when its own can't be read.
 pub const DEFAULT_LOSSY_WEBP_QUALITY: u8 = 75;
+
+/// A palette BMP, PNG or GIF opens in Indexed Color mode with its colour table, as in Photoshop
+/// (#3802, #4804, #7886). A GIF is always palette-based: the first frame's table. Also records
+/// the file encoding both import paths share.
+fn apply_palette_and_encoding(r: &mut ImportResult, format: Option<Format>, bytes: &[u8]) {
+    let palette = match format {
+        Some(Format::Bmp) => codecs::bmp_palette(bytes).ok().flatten().map(|c| (c, None)),
+        Some(Format::Png) => codecs::png_palette(bytes).ok().flatten().map(|p| (p.colors, p.transparent)),
+        Some(Format::Gif) => codecs::gif_palette(bytes),
+        _ => None,
+    };
+    if let Some((colors, transparent)) = palette.filter(|(c, _)| !c.is_empty())
+        && r.document.mode == ColorMode::Rgb
+    {
+        r.document.mode = ColorMode::Indexed;
+        r.document.color_table = Some(photocraft_doc::ColorTable { colors, transparent });
+    }
+    r.document.file_encoding = file_encoding_as(format, bytes);
+}
 
 /// Applies the settings `doc`'s file was encoded with (see [`file_encoding`]) to `opts`: what a
 /// save that chose no quality writes, so a JPEG keeps its quality, a WebP stays lossy or lossless,
@@ -725,6 +736,140 @@ impl RowConverter {
     }
 }
 
+/// Decoded size from which a PNG is read straight into the tiles (#10305). Below it the
+/// whole-image path is faster, and the memory the stream saves is small.
+const STREAM_MIN_BYTES: u64 = 32 << 20;
+
+/// A PNG's rows becoming the tiles of its layer as they are decoded: the surface, and what turns
+/// a decoded row into its pixels.
+struct PngStream {
+    surface: Surface,
+    header: codecs::PngHeader,
+    convert: RowConverter,
+}
+
+impl PngStream {
+    /// Sets up the surface for rows of `header`, after checking the layer's tiles and a group of
+    /// rows as decoded and as converted against `available` (the memory the machine can still
+    /// use, when known): without the check the tiles would be allocated even when they can't be
+    /// backed, and writing them would have the process killed.
+    fn new(header: &codecs::PngHeader, available: Option<u64>) -> Result<Self, IoError> {
+        let f = document_format(header.layout, header.sample);
+        if let Some(available) = available {
+            let bpp = surface_format(f.layout, f.sample).bytes_per_pixel() as u64;
+            let src_px = (header.layout.channels() * header.sample.bytes()) as u64;
+            let group = u64::from(header.width).saturating_mul(u64::from(header.height.min(TILE_SIZE as u32)));
+            let pixels = u64::from(header.width).saturating_mul(u64::from(header.height)).saturating_mul(bpp);
+            let needed = pixels.saturating_add(group.saturating_mul(src_px)).saturating_add(group.saturating_mul(bpp));
+            if needed > available {
+                return Err(IoError::Unsupported(format!("not enough memory to open the {}×{} image", header.width, header.height)));
+            }
+        }
+        Ok(Self {
+            surface: Surface::new(surface_format(f.layout, f.sample)),
+            header: *header,
+            convert: RowConverter::new((header.layout, header.sample), (f.layout, f.sample)),
+        })
+    }
+
+    /// Converts the whole rows `y0..` in `data` into the tiles.
+    fn write_rows(&mut self, y0: u32, data: &[u8]) -> Result<(), IoError> {
+        let (w, h) = (self.header.width, self.header.height);
+        let convert = &self.convert;
+        let row_bytes = (w as usize).checked_mul(convert.src_px).filter(|&b| b > 0).ok_or_else(|| IoError::Unsupported("image too large".into()))?;
+        let n = u32::try_from(data.len() / row_bytes).unwrap_or(0);
+        if n == 0 || !data.len().is_multiple_of(row_bytes) {
+            return Err(IoError::Unsupported("the decoded rows do not match the image size".into()));
+        }
+        let to_i32 = |v: u32| i32::try_from(v).map_err(|_| IoError::Unsupported("image too large".into()));
+        let rect = Rect::new(0, to_i32(y0)?, to_i32(w)?, to_i32(y0.saturating_add(n))?);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        self.surface
+            .try_write_rows_with(rect, |y, x0, dst| {
+                if !convert.fill(data, w as usize, y - rect.y0, x0, dst) {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+            .map_err(|e| match e {
+                photocraft_raster::AllocationError::ScratchRead(e) => IoError::Unsupported(format!("could not read scratch pixels: {e}")),
+                photocraft_raster::AllocationError::LengthMismatch { .. } => IoError::Unsupported("the decoded image does not match its size".into()),
+                photocraft_raster::AllocationError::SizeOverflow => IoError::Unsupported(format!("the {w}×{h} image is too large to open")),
+                photocraft_raster::AllocationError::NotEnoughMemory { .. } => IoError::Unsupported(format!("not enough memory to open the {w}×{h} image")),
+            })?;
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(IoError::Unsupported("the decoded image does not match its size".into()));
+        }
+        Ok(())
+    }
+
+    /// The document of the layer, with the profile and metadata the file ended with.
+    fn into_document(self, name: &str, extras: codecs::PngExtras) -> ImportResult {
+        let Self { mut surface, header, .. } = self;
+        surface.prune();
+        let f = document_format(header.layout, header.sample);
+        let mut warnings: Vec<String> = extras.warnings.iter().map(ToString::to_string).collect();
+        warnings.extend(f.warning.clone());
+        single_layer_document(name, (header.width, header.height), f, header.layout.has_alpha(), surface, extras.icc, extras.meta, warnings)
+    }
+}
+
+/// Reads a large PNG straight into its layer's tiles, row group by row group (#10305):
+/// `Ok(None)` when the whole-image path should decode it instead (small, interlaced, animated,
+/// rotated or `begin` declining). Rows are worked off 0.02..0.55 so a fallback to the
+/// whole-image path, which reports 0.6 after its decode, never takes progress backwards.
+fn import_png_streamed_with(
+    name: &str,
+    bytes: &[u8],
+    ctl: &photocraft_raster::Interrupt,
+    min_bytes: u64,
+    available: Option<u64>,
+) -> Result<Option<ImportResult>, IoError> {
+    let state = std::cell::RefCell::new(None::<PngStream>);
+    let mut available = Some(available);
+    let busy = || IoError::Unsupported("the PNG reader re-entered itself".into());
+    let mut begin = |header: &codecs::PngHeader| -> Result<bool, IoError> {
+        // Decoded size, from the header; a size that overflows is certainly large enough.
+        let decoded = u64::from(header.width)
+            .checked_mul(u64::from(header.height))
+            .and_then(|px| px.checked_mul((header.layout.channels() * header.sample.bytes()) as u64));
+        if decoded.is_some_and(|b| b < min_bytes) {
+            return Ok(false);
+        }
+        // A cancelled import is reported as such, not as the memory it would have needed.
+        ctl.check().map_err(|_| IoError::Cancelled)?;
+        *state.try_borrow_mut().map_err(|_| busy())? = Some(PngStream::new(header, available.take().flatten())?);
+        ctl.progress(0.02);
+        Ok(true)
+    };
+    let mut rows = |y0: u32, data: &[u8]| -> Result<(), IoError> {
+        ctl.check().map_err(|_| IoError::Cancelled)?;
+        let mut guard = state.try_borrow_mut().map_err(|_| busy())?;
+        let Some(stream) = guard.as_mut() else { return Err(busy()) };
+        stream.write_rows(y0, data)?;
+        let row_bytes = stream.header.width as usize * stream.convert.src_px;
+        let n = u32::try_from(data.len() / row_bytes.max(1)).unwrap_or(0);
+        ctl.progress(0.02 + 0.53 * (y0 + n) as f32 / stream.header.height.max(1) as f32);
+        Ok(())
+    };
+    let Some(extras) = codecs::decode_png_rows::<IoError>(
+        bytes,
+        &codecs::DecodeOptions::default(),
+        TILE_SIZE as u32,
+        &mut begin,
+        &mut rows,
+    )?
+    else {
+        return Ok(None);
+    };
+    ctl.check().map_err(|_| IoError::Cancelled)?;
+    let Some(stream) = state.into_inner() else { return Ok(None) };
+    if extras.orientation != 1 {
+        return Ok(None);
+    }
+    ctl.progress(0.95);
+    Ok(Some(stream.into_document(name, extras)))
+}
+
 /// #10281: writing decoded rows straight into tiles must produce the exact same pixels as the
 /// previous banded staging conversion, across layouts, sample types and tile/band boundaries.
 #[cfg(test)]
@@ -766,6 +911,123 @@ mod fused_row_tests {
                 let r = Rect::new(0, 0, w as i32, h as i32);
                 assert_eq!(got.to_interleaved(r), want.to_interleaved(r), "{from:?}/{sample:?} -> {to:?}/{target:?} @ {w}x{h}");
             }
+        }
+    }
+}
+
+/// #10305: row-streamed PNG import must produce the same document as the whole-image path.
+#[cfg(test)]
+mod png_stream_tests {
+    use super::*;
+
+    fn make_png(layout: ChannelLayout, sample: CSample, w: u32, h: u32, exif: Option<Vec<u8>>) -> Vec<u8> {
+        let px = layout.channels() * sample.bytes();
+        let data: Vec<u8> = (0..(w as usize * h as usize * px)).map(|i| ((i * 53 + 17) % 251) as u8).collect();
+        let mut img = Image::from_raw(w, h, layout, sample, data).unwrap();
+        if let Some(exif) = exif {
+            img.meta.exif = Some(exif);
+        }
+        codecs::encode(&img, Format::Png, &codecs::EncodeOptions::default()).unwrap()
+    }
+
+    fn compare(a: &ImportResult, b: &ImportResult, what: &str) {
+        assert_eq!(a.document.mode, b.document.mode, "{what}: mode");
+        assert_eq!(a.document.depth, b.document.depth, "{what}: depth");
+        assert_eq!(a.document.size, b.document.size, "{what}: size");
+        assert_eq!(a.document.layers.len(), b.document.layers.len(), "{what}: layers");
+        assert_eq!(a.document.layers[0].name, b.document.layers[0].name, "{what}: layer name");
+        assert_eq!(a.document.layers[0].locks.transparency, b.document.layers[0].locks.transparency, "{what}: locks");
+        assert_eq!(a.document.layers[0].locks.position, b.document.layers[0].locks.position, "{what}: locks");
+        let rect = a.document.bounds();
+        let pa = a.document.layers[0].surface().unwrap().to_interleaved(rect);
+        let pb = b.document.layers[0].surface().unwrap().to_interleaved(rect);
+        assert_eq!(pa, pb, "{what}: pixels");
+        assert_eq!(a.document.icc_profile, b.document.icc_profile, "{what}: icc");
+        assert_eq!(a.document.metadata.exif, b.document.metadata.exif, "{what}: exif");
+        assert_eq!(a.document.metadata.xmp, b.document.metadata.xmp, "{what}: xmp");
+        assert_eq!(a.document.metadata.text, b.document.metadata.text, "{what}: text");
+        assert_eq!(a.document.resolution_dpi, b.document.resolution_dpi, "{what}: dpi");
+        assert_eq!(a.document.color_table, b.document.color_table, "{what}: color table");
+        assert_eq!(a.warnings, b.warnings, "{what}: warnings");
+    }
+
+    #[test]
+    fn streamed_png_matches_whole_image_import() {
+        for (layout, sample) in [
+            (ChannelLayout::Gray, CSample::U8),
+            (ChannelLayout::GrayA, CSample::U8),
+            (ChannelLayout::Rgb, CSample::U8),
+            (ChannelLayout::Rgba, CSample::U8),
+            (ChannelLayout::Rgb, CSample::U16),
+            (ChannelLayout::Rgba, CSample::U16),
+        ] {
+            for (w, h) in [(1u32, 1u32), (37, 19), (256, 260), (271, 263)] {
+                let png = make_png(layout, sample, w, h, None);
+                let whole = import_flat_with_options("t.png", &png, &crate::ImportOptions::default(), &photocraft_raster::Interrupt::NONE).unwrap();
+                let streamed = import_png_streamed_with("t.png", &png, &photocraft_raster::Interrupt::NONE, 0, Some(u64::MAX))
+                    .unwrap()
+                    .expect("streamed path chosen");
+                compare(&streamed, &whole, &format!("{layout:?}/{sample:?} @ {w}x{h}"));
+            }
+        }
+    }
+
+    #[test]
+    fn small_png_falls_back_to_whole_image() {
+        let png = make_png(ChannelLayout::Rgb, CSample::U8, 32, 32, None);
+        assert!(import_png_streamed_with("t.png", &png, &photocraft_raster::Interrupt::NONE, STREAM_MIN_BYTES, Some(u64::MAX)).unwrap().is_none());
+        let streamed = import_png_streamed_with("t.png", &png, &photocraft_raster::Interrupt::NONE, 0, Some(u64::MAX)).unwrap();
+        assert!(streamed.is_some());
+    }
+
+    #[test]
+    fn rotated_png_falls_back_to_whole_image() {
+        // Little-endian TIFF with one Orientation entry = 6.
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"II*\0");
+        exif.extend_from_slice(&8u32.to_le_bytes());
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        exif.extend_from_slice(&0x0112u16.to_le_bytes());
+        exif.extend_from_slice(&3u16.to_le_bytes());
+        exif.extend_from_slice(&1u32.to_le_bytes());
+        exif.extend_from_slice(&6u16.to_le_bytes());
+        exif.extend_from_slice(&0u16.to_le_bytes());
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(photocraft_codecs::exif_orientation(&exif), 6);
+        // The encoder normalizes orientation on write, so inject the eXIf chunk by hand right
+        // after IHDR (8-byte signature + 4 len + 4 type + 13 data + 4 crc = 33 bytes).
+        let base = make_png(ChannelLayout::Rgb, CSample::U8, 40, 20, None);
+        let mut png = base[..33].to_vec();
+        png.extend_from_slice(&(exif.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"eXIf");
+        png.extend_from_slice(&exif);
+        let mut h = crc32fast::Hasher::new();
+        h.update(b"eXIf");
+        h.update(&exif);
+        png.extend_from_slice(&h.finalize().to_be_bytes());
+        png.extend_from_slice(&base[33..]);
+        assert!(import_png_streamed_with("t.png", &png, &photocraft_raster::Interrupt::NONE, 0, Some(u64::MAX)).unwrap().is_none());
+        let whole = import_flat_with_options("t.png", &png, &crate::ImportOptions::default(), &photocraft_raster::Interrupt::NONE).unwrap();
+        assert_eq!((whole.document.size.width, whole.document.size.height), (20, 40), "whole-image path turns it upright");
+    }
+
+    #[test]
+    fn cancelled_stream_import_reports_cancelled() {
+        let png = make_png(ChannelLayout::Rgb, CSample::U8, 64, 64, None);
+        let cancel = || true;
+        let ctl = photocraft_raster::Interrupt::cancel_only(&cancel);
+        match import_png_streamed_with("t.png", &png, &ctl, 0, Some(u64::MAX)) {
+            Err(IoError::Cancelled) => {}
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn insufficient_memory_refuses_streamed_import() {
+        let png = make_png(ChannelLayout::Rgb, CSample::U8, 64, 64, None);
+        match import_png_streamed_with("t.png", &png, &photocraft_raster::Interrupt::NONE, 0, Some(1024)) {
+            Err(IoError::Unsupported(msg)) => assert!(msg.contains("not enough memory"), "{msg}"),
+            other => panic!("expected memory refusal, got {other:?}"),
         }
     }
 }

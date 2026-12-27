@@ -26,9 +26,17 @@ pub(crate) fn dpi_of_ppm(ppm: u32) -> f32 {
     if (whole / f64::from(METERS_PER_INCH)).round() == f64::from(ppm) { whole as f32 } else { dpi as f32 }
 }
 
-pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Image, CodecError> {
-    let mut input = Cursor::new(bytes);
-    let mut decoder = png::Decoder::new_with_limits(&mut input, png::Limits { bytes: limits.alloc_usize() });
+struct Opened<'a, 'b> {
+    reader: png::Reader<&'a mut Cursor<&'b [u8]>>,
+    layout: ChannelLayout,
+    sample: SampleType,
+    images: u64,
+}
+
+/// Shared header checks and reader setup of [`decode`] and [`decode_rows`].
+fn open<'a, 'b>(input: &'a mut Cursor<&'b [u8]>, limits: &Limits) -> Result<Opened<'a, 'b>, CodecError> {
+    let len = input.get_ref().len();
+    let mut decoder = png::Decoder::new_with_limits(input, png::Limits { bytes: limits.alloc_usize() });
     decoder.set_transformations(png::Transformations::EXPAND);
     // png's lazy text get_text() inflates without consulting its allocation limit.
     // Read text separately below, without retaining compressed copies in the decoder.
@@ -41,7 +49,7 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Image, CodecError>
         // zlib never beats 1032:1; refuse a file too small for the declared image before the
         // output buffer exists. Measured on the stored samples (before palette/bit expansion).
         let stored = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(info.bits_per_pixel() as u64).div_ceil(8);
-        Limits::check_plausible(stored, bytes.len(), 1100)?;
+        Limits::check_plausible(stored, len, 1100)?;
     }
     let mut reader = decoder.read_info().map_err(map_png_err)?;
     // APNG: the IDAT image is the first frame, or an extra default image when no fcTL precedes it.
@@ -59,24 +67,29 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Image, CodecError>
         png::BitDepth::Sixteen => SampleType::U16,
         d => return Err(err(format!("unexpected output bit depth {d:?}"))),
     };
-    let size = reader.output_buffer_size().ok_or_else(|| err("image too large"))?;
-    let mut buf = alloc_zeroed::<u8>(size)?;
-    let out = reader.next_frame(&mut buf).map_err(map_png_err)?;
-    buf.truncate(out.buffer_size());
-    // Collect ancillary chunks after IDAT. Tolerate malformed tails once pixels
-    // are complete, but never swallow an allocation-limit failure.
+    Ok(Opened { reader, layout, sample, images })
+}
+
+/// 16-bit PNG samples are big-endian in the file; both decode paths store native-endian.
+fn be_to_native(buf: &mut [u8]) {
+    for c in buf.as_chunks_mut::<2>().0 {
+        let v = u16::from_be_bytes([c[0], c[1]]);
+        c.copy_from_slice(&v.to_ne_bytes());
+    }
+}
+
+/// Collect ancillary chunks after IDAT and build the metadata of the finished reader.
+fn finish_reader<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut png::Reader<R>,
+    images: u64,
+) -> Result<(Option<Vec<u8>>, Metadata, Vec<DecodeWarning>), CodecError> {
+    // Tolerate malformed tails once pixels are complete, but never swallow an
+    // allocation-limit failure.
     if let Err(e @ png::DecodingError::LimitsExceeded) = reader.finish() {
         return Err(map_png_err(e));
     }
-    if sample == SampleType::U16 {
-        for c in buf.as_chunks_mut::<2>().0 {
-            let v = u16::from_be_bytes([c[0], c[1]]);
-            c.copy_from_slice(&v.to_ne_bytes());
-        }
-    }
     let info = reader.info();
-    let mut img = Image::from_raw(out.width, out.height, layout, sample, buf)?;
-    img.icc = info.icc_profile.as_ref().map(|c| c.to_vec());
+    let icc = info.icc_profile.as_ref().map(|c| c.to_vec());
     let mut meta = Metadata { exif: info.exif_metadata.as_ref().map(|c| c.to_vec()), ..Default::default() };
     if let Some(d) = info.pixel_dims
         && d.unit == png::Unit::Meter
@@ -85,15 +98,113 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Image, CodecError>
     {
         meta.dpi = Some((dpi_of_ppm(d.xppu), dpi_of_ppm(d.yppu)));
     }
-    drop(reader);
+    let mut warnings = Vec::new();
+    if images > 1 {
+        warnings.push(DecodeWarning::MoreFrames { total: u32::try_from(images).ok() });
+    }
+    Ok((icc, meta, warnings))
+}
+
+/// Text chunks sit after IDAT and can be read only once the reader is dropped.
+fn finish_text(input: &Cursor<&[u8]>, bytes: &[u8], limits: &Limits, meta: &mut Metadata) -> Result<(), CodecError> {
     let end = usize::try_from(input.position()).map_err(|_| err("invalid PNG reader position"))?;
     let consumed = bytes.get(..end).ok_or_else(|| err("invalid PNG reader position"))?;
-    read_text_metadata(consumed, limits.alloc_usize(), &mut meta)?;
-    img.meta = meta;
-    if images > 1 {
-        img.warnings.push(DecodeWarning::MoreFrames { total: u32::try_from(images).ok() });
+    read_text_metadata(consumed, limits.alloc_usize(), meta)
+}
+
+pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Image, CodecError> {
+    let mut input = Cursor::new(bytes);
+    let Opened { mut reader, layout, sample, images } = open(&mut input, limits)?;
+    let size = reader.output_buffer_size().ok_or_else(|| err("image too large"))?;
+    let mut buf = alloc_zeroed::<u8>(size)?;
+    let out = reader.next_frame(&mut buf).map_err(map_png_err)?;
+    buf.truncate(out.buffer_size());
+    if sample == SampleType::U16 {
+        be_to_native(&mut buf);
     }
+    let (icc, mut meta, warnings) = finish_reader(&mut reader, images)?;
+    drop(reader);
+    finish_text(&input, bytes, limits, &mut meta)?;
+    let mut img = Image::from_raw(out.width, out.height, layout, sample, buf)?;
+    img.icc = icc;
+    img.meta = meta;
+    img.warnings = warnings;
     Ok(img)
+}
+
+/// What a PNG holds besides its pixels. These can sit after the image data (`eXIf`, text), so
+/// they are complete only once the pixels have been read (#10305).
+pub struct PngExtras {
+    pub icc: Option<Vec<u8>>,
+    pub meta: Metadata,
+    pub warnings: Vec<DecodeWarning>,
+    /// The EXIF orientation (1-8) the pixels are stored in; 1 when there is none.
+    pub orientation: u16,
+}
+
+/// The size and pixel format the rows of [`decode_rows`] come in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PngHeader {
+    pub width: u32,
+    pub height: u32,
+    pub layout: ChannelLayout,
+    pub sample: SampleType,
+}
+
+/// Where [`decode_rows`] sends rows: the index of the first, then whole rows.
+pub type PngRowSink<'a, E> = dyn FnMut(u32, &[u8]) -> Result<(), E> + 'a;
+
+/// Decodes a PNG a group of rows at a time, so the caller never needs the whole decoded image:
+/// `begin` gets the header once and says whether to go on (after the same size and plausibility
+/// checks [`decode`] makes), then `rows(y0, data)` gets whole rows `y0..` in final order, `group`
+/// of them at a time (the last group may be shorter; native-endian), exactly the samples [`decode`]
+/// would return. Returns the extras once the file has been read to its end, or `None` (having
+/// called neither closure) when the rows can't be had in final order: an interlaced (Adam7) file,
+/// an APNG, a non-upright EXIF orientation, or `begin` returning false.
+pub(crate) fn decode_rows<E: From<CodecError>>(
+    bytes: &[u8],
+    limits: &Limits,
+    group: u32,
+    begin: &mut dyn FnMut(&PngHeader) -> Result<bool, E>,
+    rows: &mut PngRowSink<'_, E>,
+) -> Result<Option<PngExtras>, E> {
+    let group = group.max(1);
+    let mut input = Cursor::new(bytes);
+    let Opened { mut reader, layout, sample, images } = open(&mut input, limits)?;
+    let upright = reader.info().exif_metadata.as_deref().is_none_or(|e| crate::orientation::exif_orientation(e) == 1);
+    if reader.info().interlaced || reader.info().animation_control.is_some() || !upright {
+        return Ok(None);
+    }
+    let (width, height) = reader.info().size();
+    limits.check_bytes(width, height, 8)?;
+    reader.output_buffer_size().ok_or_else(|| err("image too large"))?;
+    let line = reader.output_line_size(width).ok_or_else(|| err("image too large"))?;
+    if !begin(&PngHeader { width, height, layout, sample })? {
+        return Ok(None);
+    }
+    let mut buf = alloc_zeroed::<u8>(line.checked_mul(group.min(height) as usize).ok_or_else(|| err("image too large"))?)?;
+    let mut y0 = 0;
+    while y0 < height {
+        let n = group.min(height - y0) as usize;
+        for row in buf.chunks_exact_mut(line.max(1)).take(n) {
+            if reader.read_row(row).map_err(map_png_err)?.is_none() {
+                return Err(err("the image data ends before the last row").into());
+            }
+        }
+        let group_bytes = buf.get_mut(..line.saturating_mul(n)).ok_or_else(|| err("invalid PNG row group"))?;
+        if sample == SampleType::U16 {
+            be_to_native(group_bytes);
+        }
+        rows(y0, group_bytes)?;
+        y0 += n as u32;
+    }
+    // Past the last row: what `next_frame` does, so trailing damage fails the same way.
+    reader.read_row(&mut []).map_err(map_png_err)?;
+    let (icc, mut meta, warnings) = finish_reader(&mut reader, images)?;
+    drop(reader);
+    finish_text(&input, bytes, limits, &mut meta)?;
+    let orientation = meta.exif.as_deref().map(crate::orientation::exif_orientation).unwrap_or(1);
+    Ok(Some(PngExtras { icc, meta, warnings, orientation }))
 }
 
 /// The colour table of a palette PNG (`PLTE`) and the one entry its `tRNS` makes transparent.
