@@ -607,9 +607,35 @@ fn single_layer_document(
     ImportResult { document: doc, warnings, source_read_only: false, preview_only: false }
 }
 
-/// The pixels of a decoded image as a surface of `fmt`, converting layout and sample type a
-/// band of rows at a time so no second full-size copy of the image is made.
+/// The pixels of a decoded image as a surface of `fmt`, written straight into the tiles row by
+/// row (#10281): no staging band copy of decoded pixels, and tiles are filled on all cores.
 pub(crate) fn image_surface(img: &Image, target_layout: ChannelLayout, csample: CSample) -> Result<Surface, IoError> {
+    let csample = if csample == CSample::F16 { CSample::F32 } else { csample };
+    let (w, h) = img.dimensions();
+    let mut s = Surface::new(surface_format(target_layout, csample));
+    let convert = RowConverter::new((img.layout(), img.sample_type()), (target_layout, csample));
+    let data = img.data();
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let (Ok(cw), Ok(ch)) = (i32::try_from(w), i32::try_from(h)) else { return Err(IoError::Unsupported("image too large".into())) };
+    s.try_write_rows_with(Rect::new(0, 0, cw, ch), |y, x0, dst| {
+        if !convert.fill(data, w as usize, y, x0, dst) {
+            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    })
+    .map_err(|e| match e {
+        photocraft_raster::AllocationError::ScratchRead(e) => IoError::Unsupported(format!("could not read scratch pixels: {e}")),
+        photocraft_raster::AllocationError::LengthMismatch { .. } => IoError::Unsupported("the decoded image does not match its size".into()),
+        photocraft_raster::AllocationError::SizeOverflow => IoError::Unsupported(format!("the {w}×{h} image is too large to open")),
+        photocraft_raster::AllocationError::NotEnoughMemory { .. } => IoError::Unsupported(format!("not enough memory to open the {w}×{h} image")),
+    })?;
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(IoError::Unsupported("the decoded image does not match its size".into()));
+    }
+    Ok(s)
+}
+
+/// The pixel format of a surface holding `target_layout` pixels of `csample`.
+fn surface_format(target_layout: ChannelLayout, csample: CSample) -> PixelFormat {
     let mode = match target_layout {
         ChannelLayout::Gray | ChannelLayout::GrayA => ColorMode::Grayscale,
         ChannelLayout::Cmyk | ChannelLayout::CmykA => ColorMode::Cmyk,
@@ -621,29 +647,127 @@ pub(crate) fn image_surface(img: &Image, target_layout: ChannelLayout, csample: 
         CSample::U16 => SampleType::U16,
         _ => SampleType::F32,
     };
-    let fmt = PixelFormat::new(mode, depth, true);
-    let (w, h) = img.dimensions();
-    let mut s = Surface::new(fmt);
-    if img.layout() == target_layout && img.sample_type() == csample {
-        s.write_interleaved(Rect::new(0, 0, w as i32, h as i32), img.data());
-    } else {
+    PixelFormat::new(mode, depth, true)
+}
+
+/// The conversion of decoded rows into the pixels of a surface: an exact copy, the opaque alpha a
+/// source without one gets, or the codec's own sample conversion.
+struct RowConverter {
+    from: (ChannelLayout, CSample),
+    to: (ChannelLayout, CSample),
+    src_px: usize,
+    dst_px: usize,
+    one: Option<([u8; 4], usize)>,
+}
+
+impl RowConverter {
+    fn new(from: (ChannelLayout, CSample), to: (ChannelLayout, CSample)) -> Self {
+        let (sb, db) = (from.1.bytes(), to.1.bytes());
+        let (src_px, dst_px) = (from.0.channels() * sb, to.0.channels() * db);
+        let one = (from.1 == to.1 && !from.0.has_alpha() && to.0 == from.0.with_alpha()).then(|| {
+            let mut one = [0u8; 4];
+            match to.1 {
+                CSample::U8 => one[0] = u8::MAX,
+                CSample::U16 => one[..2].copy_from_slice(&u16::MAX.to_ne_bytes()),
+                _ => one.copy_from_slice(&1.0f32.to_ne_bytes()),
+            }
+            (one, db)
+        });
+        Self { from, to, src_px, dst_px, one }
+    }
+
+    /// Converts the pixels of row `y` from column `x0` that fill `dst` out of `data`, rows of
+    /// `width` pixels (`y` counts from the first row in `data`). False when `data` is too short.
+    fn fill(&self, data: &[u8], width: usize, y: i32, x0: i32, dst: &mut [u8]) -> bool {
+        let n = dst.len() / self.dst_px.max(1);
+        let span = usize::try_from(y)
+            .ok()
+            .zip(usize::try_from(x0).ok())
+            .and_then(|(y, x)| (y.checked_mul(width)?.checked_add(x)?).checked_mul(self.src_px))
+            .and_then(|o| data.get(o..o.checked_add(n.checked_mul(self.src_px)?)?));
+        let Some(src) = span else { return false };
+        let (src_px, dst_px) = (self.src_px, self.dst_px);
+        if self.from == self.to {
+            if src.len() != dst.len() {
+                return false;
+            }
+            dst.copy_from_slice(src);
+            true
+        } else if let Some((one, bytes)) = self.one {
+            if (src_px, bytes, one[0]) == (3, 1, u8::MAX) {
+                // RGB8 to RGBA8, what nearly every JPEG and many PNGs are.
+                for (d, p) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<3>().0) {
+                    *d = [p[0], p[1], p[2], u8::MAX];
+                }
+            } else {
+                for (d, p) in dst.chunks_exact_mut(dst_px).zip(src.chunks_exact(src_px)) {
+                    if let Some((color, alpha)) = d.split_at_mut_checked(src_px) {
+                        color.copy_from_slice(p);
+                        alpha.copy_from_slice(one.get(..bytes).unwrap_or_default());
+                    }
+                }
+            }
+            true
+        } else if let Ok(row) = Image::from_raw(n as u32, 1, self.from.0, self.from.1, src.to_vec()) {
+            // Everything else (e.g. 16-bit float to 32-bit float): the codec's own conversion
+            // of this row span.
+            let converted = row.convert(self.to.0, self.to.1);
+            let out = converted.data();
+            if out.len() == dst.len() {
+                dst.copy_from_slice(&out);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+}
+
+/// #10281: writing decoded rows straight into tiles must produce the exact same pixels as the
+/// previous banded staging conversion, across layouts, sample types and tile/band boundaries.
+#[cfg(test)]
+mod fused_row_tests {
+    use super::*;
+
+    fn banded_reference(img: &Image, target_layout: ChannelLayout, csample: CSample, band: usize) -> Surface {
+        let csample = if csample == CSample::F16 { CSample::F32 } else { csample };
+        let fmt = surface_format(target_layout, csample);
+        let (w, h) = img.dimensions();
+        let mut s = Surface::new(fmt);
         let row = img.data().len() / (h.max(1) as usize);
-        let band = (BAND_BYTES / row.max(1)).max(1);
         for (i, rows) in img.data().chunks(row.max(1) * band).enumerate() {
             let n = (rows.len() / row.max(1)) as u32;
-            // Band buffers cycle through the scratch pool: at this size each fresh one is an
-            // mmap that gets page-faulted in.
-            let mut src = photocraft_raster::scratch::take_cap::<u8>(rows.len());
-            src.extend_from_slice(rows);
-            let src = Image::from_raw(w, n, img.layout(), img.sample_type(), src)?;
+            let src = Image::from_raw(w, n, img.layout(), img.sample_type(), rows.to_vec()).unwrap();
             let part = src.convert(target_layout, csample);
             let y0 = (i * band) as i32;
             s.write_interleaved(Rect::new(0, y0, w as i32, y0 + n as i32), part.data());
-            photocraft_raster::scratch::give(src.into_data());
-            photocraft_raster::scratch::give(part.into_data());
+        }
+        s
+    }
+
+    #[test]
+    fn fused_rows_equal_the_banded_conversion() {
+        let cases: [(ChannelLayout, CSample, ChannelLayout, CSample); 5] = [
+            (ChannelLayout::Rgb, CSample::U8, ChannelLayout::Rgba, CSample::U8),
+            (ChannelLayout::Rgba, CSample::U8, ChannelLayout::Rgba, CSample::U8),
+            (ChannelLayout::Gray, CSample::U8, ChannelLayout::GrayA, CSample::U8),
+            (ChannelLayout::Rgb, CSample::U16, ChannelLayout::Rgba, CSample::U16),
+            (ChannelLayout::Rgb, CSample::F16, ChannelLayout::Rgba, CSample::F32),
+        ];
+        for (from, sample, to, target) in cases {
+            for (w, h) in [(1u32, 1u32), (37, 19), (256, 260), (271, 263)] {
+                let src_px = from.channels() * sample.bytes();
+                let data: Vec<u8> = (0..(w as usize * h as usize * src_px)).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+                let img = Image::from_raw(w, h, from, sample, data.clone()).unwrap();
+                let got = image_surface(&img, to, target).unwrap();
+                let want = banded_reference(&img, to, target, 7);
+                let r = Rect::new(0, 0, w as i32, h as i32);
+                assert_eq!(got.to_interleaved(r), want.to_interleaved(r), "{from:?}/{sample:?} -> {to:?}/{target:?} @ {w}x{h}");
+            }
         }
     }
-    Ok(s)
 }
 
 /// `Some(surface)` when the document is exactly one visible, unmasked,

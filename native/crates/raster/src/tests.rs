@@ -853,3 +853,36 @@ fn fallible_interleaved_writes_match_encoded_pixels_and_reject_bad_lengths() {
         assert_eq!(shared.to_interleaved(rect), replacement);
     }
 }
+
+#[test]
+fn row_writes_match_interleaved_writes_and_preserve_sharing() {
+    for sample in [SampleType::U8, SampleType::U16, SampleType::F32] {
+        for rect in [Rect::new(0, 0, 600, 300), Rect::new(-33, -17, 270, 285), Rect::new(0, 0, 0, 0)] {
+            let format = PixelFormat::new(ColorMode::Rgb, sample, true);
+            let bpp = format.bytes_per_pixel();
+            let w = rect.width() as usize;
+            let bytes: Vec<u8> = (0..w * rect.height() as usize * bpp).map(|i| (i % 251) as u8).collect();
+            let mut expected = Surface::new(format);
+            expected.write_interleaved(rect, &bytes);
+            let mut got = Surface::new(format);
+            got.try_write_rows_with(rect, |y, x0, dst| {
+                let n = dst.len();
+                let src = (((y - rect.y0) as usize) * w + (x0 - rect.x0) as usize) * bpp;
+                dst.copy_from_slice(&bytes[src..src + n]);
+            })
+            .unwrap();
+            assert_eq!(got.to_interleaved(rect), expected.to_interleaved(rect), "{sample:?} {rect:?}");
+            let mut shared = got.clone();
+            let zero = vec![0u8; bytes.len()];
+            shared
+                .try_write_rows_with(rect, |y, x0, dst| {
+                    let n = dst.len();
+                    let src = (((y - rect.y0) as usize) * w + (x0 - rect.x0) as usize) * bpp;
+                    dst.copy_from_slice(&zero[src..src + n]);
+                })
+                .unwrap();
+            assert_eq!(got.to_interleaved(rect), bytes, "{sample:?} {rect:?}: original changed");
+            assert_eq!(shared.to_interleaved(rect), zero, "{sample:?} {rect:?}: clone did not change");
+        }
+    }
+}

@@ -394,6 +394,49 @@ fn copy_tiles(tiles: &mut [(TileCoord, Arc<Tile>)], r: Rect, bytes: &[u8], w: us
     tiles.par_iter_mut().try_for_each(|(tc, t)| copy_tile(*tc, t, r, bytes, w, bpp))
 }
 
+/// Fills one tile of [`Surface::try_write_rows_with`]: un-shares it fallibly, then calls `fill`
+/// for each row of `r` inside it (#10281).
+fn fill_rows_tile<F>(tc: TileCoord, t: &mut Arc<Tile>, r: Rect, format: &PixelFormat, fill: &F) -> Result<(), AllocationError>
+where
+    F: Fn(i32, i32, &mut [u8]) + Sync,
+{
+    if Arc::get_mut(t).is_none() {
+        *t = Arc::new(t.try_clone()?);
+    }
+    let t = Arc::get_mut(t).ok_or(AllocationError::SizeOverflow)?;
+    let mut data = t.bytes_mut();
+    let bpp = format.bytes_per_pixel();
+    let tr = tc.rect().intersect(&r);
+    let span = tr.width() as usize * bpp;
+    for y in tr.y0..tr.y1 {
+        let row = (y - tc.ty * TILE_SIZE) as usize * TILE_SIZE as usize + (tr.x0 - tc.tx * TILE_SIZE) as usize;
+        let Some(dst) = row.checked_mul(bpp).and_then(|o| data.get_mut(o..o.checked_add(span)?)) else {
+            return Err(AllocationError::SizeOverflow);
+        };
+        fill(y, tr.x0, dst);
+    }
+    Ok(())
+}
+
+/// The tile row writes of [`Surface::try_write_rows_with`], on all cores.
+#[cfg(not(target_arch = "wasm32"))]
+fn fill_rows_tiles<F>(tiles: &mut [(TileCoord, Arc<Tile>)], r: Rect, format: &PixelFormat, fill: &F) -> Result<(), AllocationError>
+where
+    F: Fn(i32, i32, &mut [u8]) + Sync,
+{
+    use rayon::prelude::*;
+    tiles.par_iter_mut().try_for_each(|(tc, t)| fill_rows_tile(*tc, t, r, format, fill))
+}
+
+/// Serial counterpart, for the web build.
+#[cfg(target_arch = "wasm32")]
+fn fill_rows_tiles<F>(tiles: &mut [(TileCoord, Arc<Tile>)], r: Rect, format: &PixelFormat, fill: &F) -> Result<(), AllocationError>
+where
+    F: Fn(i32, i32, &mut [u8]) + Sync,
+{
+    tiles.iter_mut().try_for_each(|(tc, t)| fill_rows_tile(*tc, t, r, format, fill))
+}
+
 /// Serial counterpart, for the web build.
 #[cfg(target_arch = "wasm32")]
 fn copy_tiles(tiles: &mut [(TileCoord, Arc<Tile>)], r: Rect, bytes: &[u8], w: usize, bpp: usize) -> Result<(), AllocationError> {
@@ -1082,6 +1125,29 @@ impl Surface {
         }
         let mut tiles = self.try_take_tiles(r)?;
         let written = copy_tiles(&mut tiles, r, bytes, w, bpp);
+        self.put_tiles(tiles);
+        written
+    }
+
+    /// Fills `r` row by row, straight into the tiles: `fill(y, x0, dst)` writes the pixels of row
+    /// `y` from column `x0` into `dst`, the tile's bytes for that span (`dst.len()` is a whole
+    /// number of pixels in the surface's format). Lets a caller convert from its own buffer
+    /// without staging a copy of the region first (#10281).
+    ///
+    /// Tiles are filled on all cores (serially on the web), so `fill` must not depend on call
+    /// order. Missing tiles start as the default pixel; existing tiles are copied fallibly so
+    /// a clone stays isolated. An empty `r` writes nothing. Like [`Surface::write_region_par`]
+    /// this enters Rayon, so don't call it from a `OnceLock` initializer.
+    pub fn try_write_rows_with<F>(&mut self, r: Rect, fill: F) -> Result<(), AllocationError>
+    where
+        F: Fn(i32, i32, &mut [u8]) + Sync,
+    {
+        if r.is_empty() {
+            return Ok(());
+        }
+        let format = self.format;
+        let mut tiles = self.try_take_tiles(r)?;
+        let written = fill_rows_tiles(&mut tiles, r, &format, &fill);
         self.put_tiles(tiles);
         written
     }
