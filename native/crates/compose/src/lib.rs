@@ -29,6 +29,7 @@ pub mod multichannel;
 pub mod native;
 pub mod native_lab;
 pub mod pattern;
+pub mod prefix;
 pub mod proxy;
 pub mod psblend;
 pub mod shape_split;
@@ -52,6 +53,9 @@ mod reduced;
 mod render;
 
 pub use composite::{adjustment_quantum, blend_if_active, occludes_below, text_gamma};
+pub use prefix::{PREFIX_CACHE_BYTES, PrefixCache, prefix_cache_budget, set_prefix_cache_budget};
+#[cfg(test)]
+mod prefix_tests;
 #[cfg(test)]
 use composite::{blend_into_fill, blend_into_g, branchless_floor, composite_layer_plain, composite_pixel_layer, pixel_surface, quantize};
 use composite::{composite_atop, composite_layer, composite_stack_at, dissolve_noise};
@@ -77,6 +81,7 @@ use fx_cache::{effect_maps, effect_region, fx_region_bytes};
 pub use reduced::{PROXY_THUMBNAIL_PIXELS, render_reduced, render_reduced_damage, render_reduced_rect, thumbnail, thumbnail_buffer, thumbnail_size};
 #[cfg(test)]
 use reduced::{ReducedStats, render_reduced_in_bands, render_reduced_with};
+pub use render::{render_bands_cached, render_cached};
 use render::in_blend_space;
 #[cfg(test)]
 use render::render_tiled_with;
@@ -100,6 +105,16 @@ impl Clone for Buffer {
         let mut px = photocraft_raster::scratch::take(self.px.len(), [0.0; 4]);
         px.copy_from_slice(&self.px);
         Self { rect: self.rect, px }
+    }
+}
+
+impl Buffer {
+    /// Fallible [`Clone`]: `None` when the scratch pool and heap cannot supply the pixels.
+    /// Cache storage is optional, so callers drop the entry instead of aborting on pressure.
+    pub fn try_clone(&self) -> Option<Self> {
+        let mut px = photocraft_raster::scratch::try_take_exact(self.px.len(), [0.0; 4])?;
+        px.copy_from_slice(&self.px);
+        Some(Self { rect: self.rect, px })
     }
 }
 

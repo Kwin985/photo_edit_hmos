@@ -1,6 +1,7 @@
 use super::composite::composite_stack_at;
 use super::content::RENDER_TILE;
 use super::ctx::{Ctx, RenderVectorMasks, prepare_effects, prepare_tones};
+use super::prefix::{PrefixCache, Prepared};
 use super::{Buffer, Document, Layer, LayerContent, Rect, Surface, adjust, advanced, cmyk, multichannel, native, native_lab, pattern, psblend};
 
 /// Every layer the compositor draws, groups before their children: hidden layers and everything
@@ -68,7 +69,20 @@ pub fn render_tiled(doc: &Document, rect: Rect, tile: i32) -> Buffer {
     render_tiled_with(doc, rect, tile, &cx)
 }
 
+/// [`render`] through a [`PrefixCache`]: the tiles resume from the composite of the lowest root
+/// layers the cache holds for them, unchanged since its last render, and keep it for the next.
+/// The pixels are the ones [`render`] gives.
+pub fn render_cached(doc: &Document, rect: Rect, cache: &PrefixCache) -> Buffer {
+    let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(doc.pixel_format().mode);
+    let cx = Ctx::for_doc(doc, &patterns);
+    render_tiled_with_cached(doc, rect, RENDER_TILE, &cx, Some(cache))
+}
+
 pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx) -> Buffer {
+    render_tiled_with_cached(doc, rect, tile, cx, None)
+}
+
+fn render_tiled_with_cached(doc: &Document, rect: Rect, tile: i32, cx: &Ctx, cache: Option<&PrefixCache>) -> Buffer {
     if !rect.is_empty() && has_active_filter_layers(&doc.layers) && !cx.canvas.is_empty() {
         let padding = filter_padding(&doc.layers);
         let area = padding.map_or(cx.canvas, |px| rect.inflate(px).intersect(&cx.canvas));
@@ -99,7 +113,7 @@ pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx)
             return out;
         }
     }
-    render_tiled_impl(doc, rect, tile, cx)
+    render_tiled_impl_cached(doc, rect, tile, cx, cache)
 }
 
 fn filter_padding(layers: &[Layer]) -> Option<i32> {
@@ -125,6 +139,60 @@ fn filter_padding(layers: &[Layer]) -> Option<i32> {
 }
 
 fn render_tiled_impl(doc: &Document, rect: Rect, tile: i32, cx: &Ctx) -> Buffer {
+    render_tiled_impl_cached(doc, rect, tile, cx, None)
+}
+
+/// Tile `t` of `doc`: its backdrop and the root stack, through `prefix` (the cache and the root
+/// layer index this render captures at) when given.
+fn render_tile(doc: &Document, t: Rect, cx: &Ctx, prefix: Option<(&PrefixCache, Prepared)>) -> Buffer {
+    let Some((cache, p)) = prefix else {
+        let mut b = multichannel::backdrop(doc, t);
+        composite_stack_at(&doc.layers, &mut b, cx, advanced::Scope::ROOT);
+        return b;
+    };
+    // The highest composite cached for the tile: the root stack below `from` is unchanged.
+    let at = p.at;
+    let (mut b, from) = match cache.lookup(t, p) {
+        Some((from, buf)) if from <= doc.layers.len() => (buf.as_ref().clone(), from),
+        _ => (multichannel::backdrop(doc, t), 0),
+    };
+    if from < at {
+        composite_stack_at(&doc.layers[from..at], &mut b, cx, advanced::Scope::ROOT);
+        if on_grid(cx.canvas, t) {
+            cache.store(t, p, &b);
+        }
+    }
+    composite_stack_at(&doc.layers[from.max(at)..], &mut b, cx, advanced::Scope::ROOT);
+    b
+}
+
+/// Whether `t` is a whole tile of the [`RENDER_TILE`] grid, cut at the document's edge: the
+/// tiles a full refresh or a banded render draws. Others (a brush stroke's damage) would never
+/// hit again, and only fill the cache.
+fn on_grid(canvas: Rect, t: Rect) -> bool {
+    let edge_x = |v: i32| v.rem_euclid(RENDER_TILE) == 0 || v == canvas.x1;
+    let edge_y = |v: i32| v.rem_euclid(RENDER_TILE) == 0 || v == canvas.y1;
+    t.x0.rem_euclid(RENDER_TILE) == 0 && t.y0.rem_euclid(RENDER_TILE) == 0 && edge_x(t.x1) && edge_y(t.y1)
+}
+
+/// The tiles a render of `rect` draws, row by row.
+fn tile_rects(rect: Rect, tile: i32) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let mut y = rect.y0;
+    while y < rect.y1 {
+        let y1 = y.saturating_add(tile).min(rect.y1);
+        let mut x = rect.x0;
+        while x < rect.x1 {
+            let x1 = x.saturating_add(tile).min(rect.x1);
+            out.push(Rect::new(x, y, x1, y1));
+            x = x1;
+        }
+        y = y1;
+    }
+    out
+}
+
+fn render_tiled_impl_cached(doc: &Document, rect: Rect, tile: i32, cx: &Ctx, cache: Option<&PrefixCache>) -> Buffer {
     let tile = tile.max(1);
     // Lab documents mix Normal blending in CIELAB, as Photoshop does (psblend::LAB_MIX); 32-bit
     // documents don't clip Add / Divide or Hue / Saturation / Color / Luminosity at 1 (psblend::HDR).
@@ -152,24 +220,21 @@ fn render_tiled_impl(doc: &Document, rect: Rect, tile: i32, cx: &Ctx) -> Buffer 
         return buf;
     }
     cx.set_fx_clip(rect);
+    // Filter layers need a non-tiled backdrop and are not prefix-cacheable; native CMYK/Lab
+    // fast paths above already returned.
+    let prefix = if filtered { None } else { cache.and_then(|c| c.prepare(doc).map(|p| (c, p))) };
+    let run = |t: Rect| {
+        photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, || render_tile(doc, t, cx, prefix)))
+    };
     if i64::from(rect.width()) <= i64::from(tile) && i64::from(rect.height()) <= i64::from(tile) {
-        return photocraft_color::convert::with_cmyk_space(cmyk, || {
-            let mut buf = multichannel::backdrop(doc, rect);
-            in_blend_space(lab, hdr, || composite_stack_at(&doc.layers, &mut buf, cx, advanced::Scope::ROOT));
-            buf
-        });
+        return run(rect);
     }
-    // Effect maps are built once, here, before any tile needs them (#276).
-    prepare_effects(&doc.layers, rect, cx, |f| {
+    // Effect maps are built once, here, before any tile needs them (#276): only those of the
+    // layers above the cached composite when it covers every tile.
+    let skip = prefix.filter(|&(c, p)| c.covers(tile_rects(rect, tile), p)).map_or(0, |(_, p)| p.at);
+    prepare_effects(&doc.layers[skip..], rect, cx, |f| {
         photocraft_color::convert::with_cmyk_space(cmyk, || in_blend_space(lab, hdr, f));
     });
-    let run = |t: Rect| {
-        photocraft_color::convert::with_cmyk_space(cmyk, || {
-            let mut b = multichannel::backdrop(doc, t);
-            in_blend_space(lab, hdr, || composite_stack_at(&doc.layers, &mut b, cx, advanced::Scope::ROOT));
-            b
-        })
-    };
     // Tiles are written straight into the output, one row of tiles (a band) at a time, so the
     // peak is the output plus the tiles in flight, not a second full-size copy.
     let w = rect.width() as usize;
@@ -255,10 +320,22 @@ pub const BAND_PIXELS: u64 = 8 << 20;
 /// documents can be exported or displayed without a full-size float copy. `band_rows` of 0 picks
 /// about [`BAND_PIXELS`] per band; bands are whole multiples of [`RENDER_TILE`] rows.
 pub fn render_bands<E>(doc: &Document, rect: Rect, band_rows: i32, sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
-    render_bands_with(doc, rect, band_rows, None, sink)
+    render_bands_with(doc, rect, band_rows, None, None, sink)
 }
 
-fn render_bands_with<E>(doc: &Document, rect: Rect, band_rows: i32, interrupt: Option<&photocraft_raster::Interrupt>, mut sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
+/// [`render_bands`] through a [`PrefixCache`] (see [`render_cached`]).
+pub fn render_bands_cached<E>(doc: &Document, rect: Rect, band_rows: i32, cache: &PrefixCache, sink: impl FnMut(Buffer) -> Result<(), E>) -> Result<(), E> {
+    render_bands_with(doc, rect, band_rows, None, Some(cache), sink)
+}
+
+fn render_bands_with<E>(
+    doc: &Document,
+    rect: Rect,
+    band_rows: i32,
+    interrupt: Option<&photocraft_raster::Interrupt>,
+    cache: Option<&PrefixCache>,
+    mut sink: impl FnMut(Buffer) -> Result<(), E>,
+) -> Result<(), E> {
     if rect.is_empty() {
         return Ok(());
     }
@@ -272,7 +349,7 @@ fn render_bands_with<E>(doc: &Document, rect: Rect, band_rows: i32, interrupt: O
     let mut y = rect.y0;
     while y < rect.y1 {
         let y1 = y.saturating_add(rows).min(rect.y1);
-        sink(render_tiled_with(doc, Rect::new(rect.x0, y, rect.x1, y1), RENDER_TILE, &cx))?;
+        sink(render_tiled_with_cached(doc, Rect::new(rect.x0, y, rect.x1, y1), RENDER_TILE, &cx, cache))?;
         y = y1;
     }
     Ok(())
@@ -352,7 +429,7 @@ fn composite_to_surface_impl(
     let n = fmt.channels();
     let empty = s.default_pixel();
     let mut cancelled = false;
-    let _ = render_bands_with(doc, rect, 0, ctl, |band| -> Result<(), ()> {
+    let _ = render_bands_with(doc, rect, 0, ctl, None, |band| -> Result<(), ()> {
         if ctl.is_some_and(photocraft_raster::Interrupt::cancelled) {
             cancelled = true;
             return Err(());

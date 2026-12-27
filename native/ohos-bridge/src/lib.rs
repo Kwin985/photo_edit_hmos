@@ -104,11 +104,22 @@ struct DocEntry {
     redo_labels: Vec<String>,
     /// Monotonic document version used by the ArkTS render cache (see `pc_revision`).
     revision: u64,
+    /// CPU compositor root-layer prefix cache (upstream PhotoCraft #10126): avoids rebuilding
+    /// the whole stack when an edit is high in it.
+    prefix: photocraft_compose::PrefixCache,
 }
 
 impl DocEntry {
     fn new(doc: Document) -> Self {
-        Self { doc, undo: Vec::new(), redo: Vec::new(), undo_labels: Vec::new(), redo_labels: Vec::new(), revision: 0 }
+        Self {
+            doc,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            undo_labels: Vec::new(),
+            redo_labels: Vec::new(),
+            revision: 0,
+            prefix: photocraft_compose::PrefixCache::default(),
+        }
     }
 
     /// 默认标签「编辑」：未显式命名的入口使用它。
@@ -1450,6 +1461,12 @@ pub extern "C" fn pc_configure_memory(dir_ptr: *const u8, dir_len: usize, spill_
         }
         let fx = usize::try_from(fx_budget).unwrap_or(usize::MAX);
         photocraft_compose::set_effect_cache_budget(if fx == 0 { photocraft_compose::DEFAULT_FX_CACHE_BUDGET } else { fx });
+        let prefix = if fx_budget == 0 {
+            photocraft_compose::PREFIX_CACHE_BYTES
+        } else {
+            (fx_budget / 2).clamp(16 << 20, 256 << 20)
+        };
+        photocraft_compose::set_prefix_cache_budget(prefix);
         let scratch = usize::try_from(scratch_budget).unwrap_or(usize::MAX);
         if scratch == 0 {
             photocraft_raster::scratch::set_budget(photocraft_raster::scratch::DEFAULT_BUDGET);
@@ -1793,7 +1810,9 @@ pub extern "C" fn pc_close(session: *mut Session, id: u64) -> *mut PcBuffer {
         // SAFETY: live session pointer.
         let s = unsafe { &*session };
         let mut docs = s.docs.write().unwrap_or_else(|e| e.into_inner());
-        docs.remove(&id);
+        if let Some(entry) = docs.remove(&id) {
+            entry.read().unwrap_or_else(|e| e.into_inner()).prefix.clear();
+        }
         if docs.is_empty() {
             drop(docs);
             photocraft_compose::purge_effect_cache();
@@ -2016,7 +2035,7 @@ pub extern "C" fn pc_render(session: *mut Session, id: u64, x: i32, y: i32, w: i
         let entry_guard = entry.read().unwrap_or_else(|e| e.into_inner());
         let entry = &*entry_guard;
         let rect = Rect::new(x, y, x.saturating_add(w), y.saturating_add(h));
-        let buf = photocraft_compose::render(&entry.doc, rect);
+        let buf = photocraft_compose::render_cached(&entry.doc, rect, &entry.prefix);
         if !out.is_null() {
             // SAFETY: out is a caller-provided slot.
             unsafe { *out = PcBuffer::from_vec(preview_bytes(display_rgba8(&entry.doc, buf.to_rgba8()))) };
@@ -2048,7 +2067,7 @@ pub extern "C" fn pc_render_pixels(session: *mut Session, id: u64, x: i32, y: i3
         let entry_guard = entry.read().unwrap_or_else(|e| e.into_inner());
         let entry = &*entry_guard;
         let rect = Rect::new(x, y, x.saturating_add(w), y.saturating_add(h));
-        let img = display_rgba8(&entry.doc, photocraft_compose::render(&entry.doc, rect).to_rgba8());
+        let img = display_rgba8(&entry.doc, photocraft_compose::render_cached(&entry.doc, rect, &entry.prefix).to_rgba8());
         // `compose` returns an empty image when a rectangle is too large to allocate; a size
         // mismatch means the bytes cannot back a `PixelMap` of the requested region.
         if img.width != w as u32 || img.height != h as u32 {
@@ -17578,6 +17597,46 @@ mod selection_morphology_tests {
         assert_eq!(undo["ok"].as_bool(), Some(true), "{undo}");
         let restored = bbox(&take_json(pc_selection_info(session, doc), "info after undo"));
         assert_eq!(restored, before, "undo 应恢复扩展前的选区: {restored:?} vs {before:?}");
+        pc_session_free(session);
+    }
+
+    #[test]
+    fn prefix_cache_render_pixels_match_plain_render_across_edits() {
+        let session = pc_session_new();
+        let created = take_json(pc_document_new(session, 600, 520, b"prefix".as_ptr(), 6), "new doc");
+        let doc = created["data"]["id"].as_u64().expect("doc id");
+        let mut layers = Vec::new();
+        for i in 0..5 {
+            let r = take_json(pc_layer_create(session, doc, 0, b"L".as_ptr(), 1), "layer");
+            assert_eq!(r["ok"].as_bool(), Some(true), "{r}");
+            layers.push(r["data"]["layerId"].as_u64().expect("layer id"));
+            let _ = take_json(pc_layer_opacity(session, doc, layers[i], 0.4 + 0.1 * i as f32), "opacity");
+        }
+        let render_bytes = || {
+            let mut out: *mut PcBuffer = std::ptr::null_mut();
+            let r = take_json(pc_render_pixels(session, doc, 0, 0, 600, 520, &mut out), "render pixels");
+            assert_eq!(r["ok"].as_bool(), Some(true), "{r}");
+            assert!(!out.is_null());
+            let bytes = unsafe {
+                let b = &*out;
+                std::slice::from_raw_parts(b.ptr, b.len).to_vec()
+            };
+            pc_buffer_free(out);
+            bytes
+        };
+        let plain_bytes = || {
+            let s = unsafe { &*session };
+            let entry = s.entry(doc).expect("entry");
+            let guard = entry.read().unwrap_or_else(|e| e.into_inner());
+            display_rgba8(&guard.doc, photocraft_compose::render(&guard.doc, Rect::new(0, 0, 600, 520)).to_rgba8()).pixels
+        };
+        assert_eq!(render_bytes(), plain_bytes(), "first render");
+        let _ = take_json(pc_layer_opacity(session, doc, layers[4], 0.85), "top opacity");
+        assert_eq!(render_bytes(), plain_bytes(), "top edit");
+        let _ = take_json(pc_layer_opacity(session, doc, layers[1], 0.25), "bottom edit");
+        assert_eq!(render_bytes(), plain_bytes(), "bottom edit");
+        let _ = take_json(pc_configure_memory(b"".as_ptr(), 0, 0, 0, 0), "reset budgets");
+        assert_eq!(render_bytes(), plain_bytes(), "after config reset");
         pc_session_free(session);
     }
 }
