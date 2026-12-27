@@ -48,6 +48,18 @@ interface CafParamsTest {
   samplingStrokes: CafStrokeTest[];
 }
 
+interface PuppetPinTest {
+  src: number[];
+  dst: number[];
+}
+
+interface PuppetParamsTest {
+  pins: PuppetPinTest[];
+  mode: string;
+  density: string;
+  expansion: number;
+}
+
 /** 构造最简图层，供 flattenLayers 的结构化断言使用。 */
 function makeLayer(id: number, isGroup: boolean, expanded: boolean, children: LayerInfo[]): LayerInfo {
   return {
@@ -825,6 +837,27 @@ export default function engineTest() {
       } finally {
         Engine.close(source);
         Engine.close(target);
+      }
+    });
+
+    it('layerPuppetWarpAppliesAndRejectsIdentity', 0, async () => {
+      // CMP-PUPPET@1：多图钉变形返回包围盒；无位移图钉走 reject。
+      const docId: number = Engine.newDocument(64, 64, 'puppet').id;
+      try {
+        const layerId: number = Engine.info(docId).layers[0].id;
+        const pin: PuppetPinTest = { src: [20, 20], dst: [32, 28] };
+        const params: PuppetParamsTest = { pins: [pin], mode: 'normal', density: 'normal', expansion: 2 };
+        const outcome = await Engine.layerPuppetWarp(docId, layerId, JSON.stringify(params));
+        expect(outcome.layerId).assertEqual(layerId);
+        expect(outcome.bounds.length).assertEqual(4);
+        const identityPin: PuppetPinTest = { src: [20, 20], dst: [20, 20] };
+        const identity: PuppetParamsTest = { pins: [identityPin], mode: 'normal', density: 'normal', expansion: 2 };
+        const bad: string = await caughtMessageAsync(async () => {
+          await Engine.layerPuppetWarp(docId, layerId, JSON.stringify(identity));
+        });
+        expect(bad.indexOf('at least one moved pin') >= 0).assertTrue();
+      } finally {
+        Engine.close(docId);
       }
     });
 

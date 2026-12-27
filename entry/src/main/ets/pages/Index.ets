@@ -6,8 +6,9 @@ import { preferences, uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { systemShare } from '@kit.ShareKit';
-import { Engine, DocumentInfo, LayerInfo, AdjustmentInfo, HueRangeInfo, GradientStopInfo, LevelsAdjustmentInfo, LevelsChannelInfo, CurvesAdjustmentInfo, CurvePointInfo, SelectionInfo, HistogramInfo, ImageMetadataInfo, emptyAdjustment, flattenLayers, visibleRectLeavesTile, LayerEffectInfo, LayerEffectsInfo, FxGradientInfo, FxGradientStop, LayerEditInfo, LayerMaskInfo, GuidesInfo, CutoutOutcome, identityLevelsChannel, identityCurve, defaultLevelsAdjustment, defaultCurvesAdjustment, normalizeCurvePoints, curveSamples } from '../engine/Engine';
-import { FilterDef, FilterParamDef, FILTER_GROUPS, FILTERS, filtersInGroup, findFilter, buildFilterArgs } from '../engine/FilterCatalog';
+import { KeyCode } from '@kit.InputKit';
+import { Engine, DocumentInfo, LayerInfo, AdjustmentInfo, HueRangeInfo, GradientStopInfo, LevelsAdjustmentInfo, LevelsChannelInfo, CurvesAdjustmentInfo, CurvePointInfo, SelectionInfo, HistogramInfo, ImageMetadataInfo, emptyAdjustment, flattenLayers, visibleRectLeavesTile, perspectiveQuadValid, perspectiveQuadSize, LayerEffectInfo, LayerEffectsInfo, FxGradientInfo, FxGradientStop, LayerEditInfo, LayerMaskInfo, GuidesInfo, CutoutOutcome, identityLevelsChannel, identityCurve, defaultLevelsAdjustment, defaultCurvesAdjustment, normalizeCurvePoints, curveSamples } from '../engine/Engine';
+import { FilterDef, FilterParamDef, FILTER_GROUPS, FILTERS, filtersInGroup, visibleFiltersInGroup, visibleFilterGroups, firstVisibleFilter, sanitizeHiddenFilterIds, findFilter, buildFilterArgs, wholeStepDomain, wholeStepValue } from '../engine/FilterCatalog';
 import { GalleryParamDef, GalleryPresetDef, GALLERY_CATEGORIES, GALLERY_PRESETS, galleryPresetsInCategory, findGalleryPreset, buildGalleryArgs } from '../engine/GalleryCatalog';
 
 const COLOR_ROOT: string = '#0a0b0d';
@@ -21,6 +22,12 @@ const COLOR_LAYER_ACCENT: string = '#4aa3ff';
 const COLOR_ADJUST_CARD: string = '#221d30';
 const COLOR_ADJUST_ACCENT: string = '#a98bfa';
 const COLOR_EXPORT_CARD: string = '#17251e';
+const COLOR_STICKER_CARD: string = '#2a1b26';
+const COLOR_STICKER_ACCENT: string = '#ff77b0';
+const COLOR_COLLAGE_CARD: string = '#16232b';
+const COLOR_COLLAGE_ACCENT: string = '#5cc8ff';
+const COLOR_BORDER_CARD: string = '#202b22';
+const COLOR_BORDER_ACCENT: string = '#b8dc8f';
 const COLOR_EXPORT_ACCENT: string = '#48c78e';
 
 const COLOR_BRUSH_CARD: string = '#2a1d10';
@@ -49,9 +56,12 @@ const PREF_KEY_RULERS: string = 'rulers';
 const PREF_KEY_GRID_SIZE: string = 'gridSize';
 const PREF_KEY_GUIDES: string = 'guides';
 const PREF_KEY_DEFAULT_ZOOM: string = 'defaultZoom';
+const PREF_KEY_NEW_DOC_W: string = 'newDocWidth';
+const PREF_KEY_NEW_DOC_H: string = 'newDocHeight';
 const PREF_KEY_RECENT_FILES: string = 'recentFiles';
 const PREF_KEY_FX_PRESETS: string = 'fxPresets';
 const PREF_KEY_PALETTES: string = 'palettes';
+const PREF_KEY_HIDDEN_FILTERS: string = 'hiddenFilters';
 /** 最多保存 12 个命名色板（与最近颜色 8 个色点/行同量级）。 */
 const MAX_PALETTES: number = 12;
 
@@ -118,6 +128,31 @@ interface HslPayload {
   ranges?: HueRangeInfo[];
 }
 
+/** CMP-193@3：滤镜面板局部撤销快照，记录滤镜 id 与整张参数表。 */
+interface FilterHistoryEntry {
+  kind: string;
+  values: Map<string, number>;
+}
+
+interface StickerDef {
+  id: string;
+  label: string;
+  glyph: string;
+  color: number[];
+}
+
+interface CollageTemplate {
+  id: string;
+  label: string;
+  cells: number[][];
+}
+
+interface BorderPreset {
+  id: string;
+  label: string;
+  color: number[];
+}
+
 interface AdjustPatch {
   brightness?: number;
   contrast?: number;
@@ -140,6 +175,10 @@ interface AdjustPatch {
   monochrome?: boolean;
   color?: number[];
   density?: number;
+  amount?: number;
+  midpoint?: number;
+  roundness?: number;
+  feather?: number;
   weights?: number[];
   tinted?: boolean;
   tintColor?: number[];
@@ -246,6 +285,34 @@ interface BlendOption {
   value: string;
 }
 
+interface PhotoFitOption {
+  label: string;
+  value: string;
+}
+
+interface WarpStyleOption {
+  label: string;
+  value: string;
+}
+
+interface CafStroke {
+  mode: string;
+  size: number;
+  points: number[];
+}
+
+interface PuppetPinState {
+  src: number[];
+  dst: number[];
+}
+
+interface PuppetParams {
+  pins: PuppetPinState[];
+  mode: string;
+  density: string;
+  expansion: number;
+}
+
 // 图层样式 apply 请求参数：显式接口，避免 ArkTS 严格模式下的无类型对象字面量与动态索引赋值。
 // 键名与 C-EFFECTS-API@2 的 apply 请求表逐字一致；未出现在请求中的键不会覆盖引擎原值（R6.4）。
 interface FxUpdateParams {
@@ -320,6 +387,24 @@ const COLOR_MASK_TEXT: string = '#f1f5f9';
 const COLOR_MASK_MUTED: string = '#9aa4b2';
 const COLOR_MASK_DANGER: string = '#ff8b8b';
 
+const WARP_STYLE_OPTIONS: WarpStyleOption[] = [
+  { label: '自定义', value: 'custom' },
+  { label: '弧形', value: 'arc' },
+  { label: '膨胀', value: 'bulge' },
+  { label: '波浪', value: 'wave' },
+  { label: '鱼眼', value: 'fisheye' },
+  { label: '充气', value: 'inflate' },
+  { label: '挤压', value: 'squeeze' },
+  { label: '扭曲', value: 'twist' },
+  { label: '旗帜', value: 'flag' }
+];
+
+const PHOTO_FIT_OPTIONS: PhotoFitOption[] = [
+  { label: '适应', value: 'contain' },
+  { label: '铺满', value: 'cover' },
+  { label: '拉伸', value: 'stretch' }
+];
+
 const BLEND_OPTIONS: BlendOption[] = [
   { label: '正常', value: 'Normal' },
   { label: '正片叠底', value: 'Multiply' },
@@ -383,9 +468,15 @@ struct Index {
   @State screenWidth: number = 0;
   @State exportFormat: string = 'png';
   @State exportQuality: number = 90;
+  // 0 = 原始尺寸；否则限制长边（与 Engine.exportImage 的 maxSide 一致）。
+  @State exportMaxSide: number = 0;
+  @State collageTemplate: string = 'grid4';
+  @State borderStrokeWidth: number = 60;
+  @State borderColorId: string = 'white';
   @State layerOpacity: number = 100;
   @State layerFillOpacity: number = 100;
   @State layerBlend: string = 'Normal';
+  @State photoFit: string = 'cover';
   @State layerNameDraft: string = '';
   @State layerThumb: image.PixelMap | undefined = undefined;
   @State layerThumbVersion: number = 0;
@@ -422,7 +513,13 @@ struct Index {
   @State selectionKind: string = 'rect';
   @State selectionMode: string = 'replace';
   @State selectionFeather: number = 0;
+  // CMP-SELECT@1：Expand/Contract/Border 共享 amount（对标 Compositor 1.6.4，默认 5px）。
+  @State selectionMorphAmount: number = 5;
   @State wandTolerance: number = 24;
+  @State cafBrushMode: boolean = false;
+  @State cafStrokes: CafStroke[] = [];
+  @State cafBrushAdd: boolean = true;
+  @State cafBrushSize: number = 40;
   @State selectionActive: boolean = false;
   @State selX0: number = 0;
   @State selY0: number = 0;
@@ -433,6 +530,24 @@ struct Index {
   @State filterKind: string = 'gaussianBlur';
   @State filterGroup: string = '模糊锐化';
   @State filterValues: Map<string, number> = new Map<string, number>();
+  // CMP-FILTER-MENU@1（Compositor 2.0）：隐藏滤镜仅从列表移除，偏好持久化在 preferences。
+  @State hiddenFilterIds: string[] = [];
+  @State filterManageMode: boolean = false;
+  // CMP-193@2：滤镜中心十字定位；仅对目录里声明 centerX/centerY 的滤镜可用。
+  @State filterPickCenter: boolean = false;
+  @State filterCenterX: number = 0.5;
+  @State filterCenterY: number = 0.5;
+  // CMP-193@3：滤镜/色相饱和度面板各自维护一层参数历史，不污染文档撤销栈。
+  private filterUndoStack: FilterHistoryEntry[] = [];
+  private filterRedoStack: FilterHistoryEntry[] = [];
+  private filterHistoryBase: FilterHistoryEntry | undefined = undefined;
+  @State filterUndoCount: number = 0;
+  @State filterRedoCount: number = 0;
+  private hslUndoStack: HslPayload[] = [];
+  private hslRedoStack: HslPayload[] = [];
+  private hslHistoryBase: HslPayload | undefined = undefined;
+  @State hslUndoCount: number = 0;
+  @State hslRedoCount: number = 0;
   // 1.3.3 画廊子目录：47 种预设按 6 类呈现，参数与主滤镜分开存放。
   @State galleryCategory: string = '艺术效果';
   @State galleryKind: string = 'coloredPencil';
@@ -448,6 +563,9 @@ struct Index {
   @State cutoutFeather: number = 0;
   @State cutoutSeedX: number = 0;
   @State cutoutSeedY: number = 0;
+  @State cutoutPreviewMap: image.PixelMap | undefined = undefined;
+  private cutoutPreviewGeneration: number = 0;
+  private cutoutPreviewTimer: number = 0;
   @State shapeRadius: number = 0;
   @State shapeLineWidth: number = 12;
   @State textContent: string = 'ArtPhoto';
@@ -556,6 +674,15 @@ struct Index {
   // 四个边界为文档坐标（浮点，x1/y1 独占语义，与 Document::crop_to 一致），
   // 必须是 @State：框尺寸标签与「应用」按钮启用态依赖它们重组。
   @State cropMode: boolean = false;
+  // CMP-PERSPECTIVE@1：透视裁剪复用 cropMode 的生命周期，cropPerspective 区分矩形/四角模式。
+  @State cropPerspective: boolean = false;
+  @State cropCorners: number[] = [];
+  @State cropWarp: boolean = false;
+  @State warpPoints: number[] = [];
+  @State warpStyle: string = 'custom';
+  @State warpBend: number = 50;
+  @State puppetMode: boolean = false;
+  @State puppetPins: PuppetPinState[] = [];
   @State cropX0: number = 0;
   @State cropY0: number = 0;
   @State cropX1: number = 0;
@@ -710,6 +837,12 @@ struct Index {
   private cropViewPanX: number = 0;
   private cropViewPanY: number = 0;
   private cropFrameCount: number = 0;
+  private perspDragging: boolean = false;
+  private perspCornerIndex: number = -1;
+  private warpDragging: boolean = false;
+  private warpIndex: number = -1;
+  private cafPainting: boolean = false;
+  private puppetDragging: number = -1;
   // 画布变换手势的拖拽态与预览值（C-TRANSFORM-GESTURE@1 §1）：拖拽态为普通字段，
   // trPreview* 为 @State（叠加层与实时标签需随拖拽每帧刷新），拖拽期间仍零引擎调用。
   // trPreview* 是相对图层当前状态的增量（与面板 5 个滑块同语义、同量纲：百分比 / 度 / 文档像素）。
@@ -770,6 +903,12 @@ struct Index {
     this.cropAspect = 0;
     // ④ 打开裁剪模式（唯一判定裁剪态的布尔量，不依赖 tool）。
     this.cropMode = true;
+    this.cropPerspective = false;
+    this.cropWarp = false;
+    this.puppetMode = false;
+    this.puppetDragging = -1;
+    this.perspDragging = false;
+    this.warpDragging = false;
     // ⑤ 状态栏提示。
     this.status = '裁剪：拖手柄调整，拖框内移动';
     // ⑥ 重绘叠加层。
@@ -786,6 +925,12 @@ struct Index {
     this.panX = this.cropViewPanX;
     this.panY = this.cropViewPanY;
     this.cropMode = false;
+    this.cropPerspective = false;
+    this.cropWarp = false;
+    this.puppetMode = false;
+    this.puppetDragging = -1;
+    this.perspDragging = false;
+    this.warpDragging = false;
     this.cropDragging = false;
     this.cropDragKind = '';
     this.cropFrameCount = 0;
@@ -813,6 +958,12 @@ struct Index {
       return;
     }
     this.cropMode = false;
+    this.cropPerspective = false;
+    this.cropWarp = false;
+    this.puppetMode = false;
+    this.puppetDragging = -1;
+    this.perspDragging = false;
+    this.warpDragging = false;
     this.cropDragging = false;
     this.cropDragKind = '';
     this.cropFrameCount = 0;
@@ -824,6 +975,18 @@ struct Index {
   // 应用（R4.1）：一次 checkpoint + 8 步刷新顺序。
   private async cropApply(): Promise<void> {
     if (this.docId === 0 || this.busy || !this.cropMode) {
+      return;
+    }
+    if (this.cropPerspective) {
+      await this.perspApply();
+      return;
+    }
+    if (this.cropWarp) {
+      await this.warpApply();
+      return;
+    }
+    if (this.puppetMode) {
+      await this.puppetApply();
       return;
     }
     // R4.5：框等于整幅画布 → 零引擎调用直接退出。
@@ -1360,6 +1523,514 @@ struct Index {
   // 尺寸文案（R3.3）：整数文档像素。
   private cropSizeLabel(): string {
     return Math.round(this.cropX1 - this.cropX0) + ' × ' + Math.round(this.cropY1 - this.cropY0);
+  }
+
+  // ---- 透视裁剪（CMP-PERSPECTIVE@1）：四角拖拽，复用 cropMode 生命周期 ----
+
+  private perspEnter(): void {
+    const info = this.info;
+    if (!this.cropEnabled() || info === undefined) {
+      return;
+    }
+    this.cropViewZoom = this.zoom;
+    this.cropViewPanX = this.panX;
+    this.cropViewPanY = this.panY;
+    this.cancelStroke();
+    this.cancelSelect();
+    this.cancelShape();
+    this.cancelMove();
+    const inset: number = Math.max(8, Math.round(Math.min(info.width, info.height) * 0.08));
+    this.cropCorners = [
+      inset, inset,
+      info.width - inset, inset,
+      info.width - inset, info.height - inset,
+      inset, info.height - inset
+    ];
+    this.cropDragging = false;
+    this.perspDragging = false;
+    this.puppetMode = false;
+    this.puppetDragging = -1;
+    this.cropPerspective = true;
+    this.cropMode = true;
+    this.status = '透视裁剪：拖四角对齐文档边界';
+    this.redrawCanvas();
+  }
+
+  private perspScreenPoints(): number[] {
+    const scale: number = this.displayScale();
+    const out: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      out.push(
+        this.displayLeft() + (this.cropCorners[i * 2] - this.regionX) * scale,
+        this.displayTop() + (this.cropCorners[i * 2 + 1] - this.regionY) * scale
+      );
+    }
+    return out;
+  }
+
+  private perspBeginDrag(screenX: number, screenY: number): void {
+    const pts = this.perspScreenPoints();
+    let best: number = -1;
+    let bestDist: number = Number.MAX_VALUE;
+    for (let i = 0; i < 4; i++) {
+      const d: number = Math.sqrt((pts[i * 2] - screenX) * (pts[i * 2] - screenX) + (pts[i * 2 + 1] - screenY) * (pts[i * 2 + 1] - screenY));
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    this.perspDragging = best >= 0 && bestDist <= CROP_HANDLE_HIT_VP / 2;
+    this.perspCornerIndex = this.perspDragging ? best : -1;
+  }
+
+  private perspUpdateDrag(screenX: number, screenY: number): void {
+    if (!this.perspDragging || this.perspCornerIndex < 0 || this.info === undefined) {
+      return;
+    }
+    const scale: number = this.displayScale();
+    if (scale <= 0) {
+      return;
+    }
+    const info = this.info;
+    const docX: number = (screenX - this.displayLeft()) / scale + this.regionX;
+    const docY: number = (screenY - this.displayTop()) / scale + this.regionY;
+    const next: number[] = this.cropCorners.slice();
+    next[this.perspCornerIndex * 2] = Math.max(0, Math.min(info.width, docX));
+    next[this.perspCornerIndex * 2 + 1] = Math.max(0, Math.min(info.height, docY));
+    this.cropCorners = next;
+    this.redrawCanvas();
+  }
+
+  private perspEndDrag(): void {
+    this.perspDragging = false;
+    this.perspCornerIndex = -1;
+  }
+
+  private perspSizeLabel(): string {
+    if (this.cropCorners.length !== 8) {
+      return '透视：四角未就绪';
+    }
+    const size = perspectiveQuadSize(this.cropCorners);
+    return '透视 ' + size[0] + ' × ' + size[1] + (perspectiveQuadValid(this.cropCorners) ? '' : ' · 四边形无效');
+  }
+
+  private drawPerspOverlay(): void {
+    if (this.cropCorners.length !== 8) {
+      return;
+    }
+    const pts = this.perspScreenPoints();
+    const ctx = this.brushCtx;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0], pts[1]);
+    ctx.lineTo(pts[2], pts[3]);
+    ctx.lineTo(pts[4], pts[5]);
+    ctx.lineTo(pts[6], pts[7]);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(74,163,255,0.10)';
+    ctx.fill();
+    ctx.strokeStyle = CROP_ACCENT;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // 三分之一辅助线：便于把四角对齐文档/纸张边缘。
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    for (let i = 1; i < 3; i++) {
+      const u: number = i / 3;
+      ctx.beginPath();
+      ctx.moveTo(pts[0] + (pts[6] - pts[0]) * u, pts[1] + (pts[7] - pts[1]) * u);
+      ctx.lineTo(pts[2] + (pts[4] - pts[2]) * u, pts[3] + (pts[5] - pts[3]) * u);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(pts[0] + (pts[2] - pts[0]) * u, pts[1] + (pts[3] - pts[1]) * u);
+      ctx.lineTo(pts[6] + (pts[4] - pts[6]) * u, pts[7] + (pts[5] - pts[7]) * u);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    const half: number = CROP_HANDLE_VP / 2;
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#0b1220';
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 4; i++) {
+      ctx.fillRect(pts[i * 2] - half, pts[i * 2 + 1] - half, CROP_HANDLE_VP, CROP_HANDLE_VP);
+      ctx.strokeRect(pts[i * 2] - half, pts[i * 2 + 1] - half, CROP_HANDLE_VP, CROP_HANDLE_VP);
+    }
+    ctx.restore();
+  }
+
+  private async perspApply(): Promise<void> {
+    if (!this.cropPerspective || this.docId === 0 || this.busy || this.cropCorners.length !== 8) {
+      return;
+    }
+    if (!perspectiveQuadValid(this.cropCorners)) {
+      this.status = '透视裁剪：四角需构成凸四边形';
+      return;
+    }
+    const size = perspectiveQuadSize(this.cropCorners);
+    const params: string = JSON.stringify({
+      corners: [
+        [this.cropCorners[0], this.cropCorners[1]],
+        [this.cropCorners[2], this.cropCorners[3]],
+        [this.cropCorners[4], this.cropCorners[5]],
+        [this.cropCorners[6], this.cropCorners[7]]
+      ],
+      width: size[0],
+      height: size[1]
+    });
+    const before = this.info;
+    this.busy = true;
+    this.status = '正在透视裁剪…';
+    try {
+      const next = await Engine.documentPerspectiveCrop(this.docId, params);
+      const changed: boolean = before === undefined || next.width !== before.width || next.height !== before.height;
+      this.cropMode = false;
+      this.cropPerspective = false;
+      this.perspEndDrag();
+      this.cropFrameCount = 0;
+      if (changed) {
+        this.resetView();
+        this.clearAllLayerThumbs();
+      }
+      await this.afterEdit();
+      this.syncSelection();
+      this.syncCanvasDraft();
+      this.status = '已透视裁剪 · ' + next.width + ' × ' + next.height;
+    } catch (err) {
+      this.status = '透视裁剪失败：' + this.messageOf(err as Object);
+      this.cropMode = true;
+    } finally {
+      this.busy = false;
+      this.clearBrushPreview();
+      this.redrawCanvas();
+    }
+  }
+
+  // ---- 网格变形（CMP-WARP@1）：4×4 锚点，复用 cropMode 生命周期 ----
+
+  private warpEnter(): void {
+    const info = this.info;
+    if (!this.cropEnabled() || info === undefined || !this.canFilter()) {
+      this.status = '网格变形：请先在图层列表选中像素图层';
+      return;
+    }
+    this.cropViewZoom = this.zoom;
+    this.cropViewPanX = this.panX;
+    this.cropViewPanY = this.panY;
+    this.cancelStroke();
+    this.cancelSelect();
+    this.cancelShape();
+    this.cancelMove();
+    const points: number[] = [];
+    for (let j = 0; j <= 3; j++) {
+      for (let i = 0; i <= 3; i++) {
+        points.push(info.width * i / 3, info.height * j / 3);
+      }
+    }
+    this.warpPoints = points;
+    this.cropDragging = false;
+    this.perspDragging = false;
+    this.warpDragging = false;
+    this.cropPerspective = false;
+    this.puppetMode = false;
+    this.puppetDragging = -1;
+    this.cropWarp = true;
+    this.cropMode = true;
+    this.status = '网格变形：拖锚点弯曲图层';
+    this.redrawCanvas();
+  }
+
+  private warpScreenPoints(): number[] {
+    const scale: number = this.displayScale();
+    const out: number[] = [];
+    for (let i = 0; i < this.warpPoints.length / 2; i++) {
+      out.push(
+        this.displayLeft() + (this.warpPoints[i * 2] - this.regionX) * scale,
+        this.displayTop() + (this.warpPoints[i * 2 + 1] - this.regionY) * scale
+      );
+    }
+    return out;
+  }
+
+  private warpBeginDrag(screenX: number, screenY: number): void {
+    if (this.warpStyle !== 'custom') {
+      this.status = '预设模式：选「自定义」后可拖锚点';
+      return;
+    }
+    const pts = this.warpScreenPoints();
+    let best: number = -1;
+    let bestDist: number = Number.MAX_VALUE;
+    for (let i = 0; i < pts.length / 2; i++) {
+      const d: number = Math.sqrt((pts[i * 2] - screenX) * (pts[i * 2] - screenX) + (pts[i * 2 + 1] - screenY) * (pts[i * 2 + 1] - screenY));
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    this.warpDragging = best >= 0 && bestDist <= CROP_HANDLE_HIT_VP / 2;
+    this.warpIndex = this.warpDragging ? best : -1;
+  }
+
+  private warpUpdateDrag(screenX: number, screenY: number): void {
+    if (!this.warpDragging || this.warpIndex < 0 || this.info === undefined) {
+      return;
+    }
+    const scale: number = this.displayScale();
+    if (scale <= 0) {
+      return;
+    }
+    const info = this.info;
+    const next: number[] = this.warpPoints.slice();
+    next[this.warpIndex * 2] = Math.max(0, Math.min(info.width, (screenX - this.displayLeft()) / scale + this.regionX));
+    next[this.warpIndex * 2 + 1] = Math.max(0, Math.min(info.height, (screenY - this.displayTop()) / scale + this.regionY));
+    this.warpPoints = next;
+    this.redrawCanvas();
+  }
+
+  private warpEndDrag(): void {
+    this.warpDragging = false;
+    this.warpIndex = -1;
+  }
+
+  private drawWarpOverlay(): void {
+    if (this.warpPoints.length !== 32) {
+      return;
+    }
+    const pts = this.warpScreenPoints();
+    const ctx = this.brushCtx;
+    ctx.save();
+    ctx.strokeStyle = CROP_ACCENT;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([]);
+    for (let j = 0; j <= 3; j++) {
+      ctx.beginPath();
+      for (let i = 0; i <= 3; i++) {
+        const k = j * 4 + i;
+        if (i === 0) {
+          ctx.moveTo(pts[k * 2], pts[k * 2 + 1]);
+        } else {
+          ctx.lineTo(pts[k * 2], pts[k * 2 + 1]);
+        }
+      }
+      ctx.stroke();
+    }
+    for (let i = 0; i <= 3; i++) {
+      ctx.beginPath();
+      for (let j = 0; j <= 3; j++) {
+        const k = j * 4 + i;
+        if (j === 0) {
+          ctx.moveTo(pts[k * 2], pts[k * 2 + 1]);
+        } else {
+          ctx.lineTo(pts[k * 2], pts[k * 2 + 1]);
+        }
+      }
+      ctx.stroke();
+    }
+    const half: number = CROP_HANDLE_VP / 2;
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#0b1220';
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 16; i++) {
+      ctx.fillRect(pts[i * 2] - half, pts[i * 2 + 1] - half, CROP_HANDLE_VP, CROP_HANDLE_VP);
+      ctx.strokeRect(pts[i * 2] - half, pts[i * 2 + 1] - half, CROP_HANDLE_VP, CROP_HANDLE_VP);
+    }
+    ctx.restore();
+  }
+
+  private async warpApply(): Promise<void> {
+    if (!this.cropWarp || this.busy || this.docId === 0 || !this.canFilter() || this.warpPoints.length !== 32) {
+      return;
+    }
+    const corners: number[][] = [];
+    for (let i = 0; i < 16; i++) {
+      corners.push([this.warpPoints[i * 2], this.warpPoints[i * 2 + 1]]);
+    }
+    const params: string = this.warpStyle === 'custom'
+      ? JSON.stringify({ cols: 3, rows: 3, points: corners })
+      : JSON.stringify({ style: this.warpStyle, bend: this.warpBend });
+    this.busy = true;
+    this.status = '正在网格变形…';
+    try {
+      const outcome = await Engine.layerWarp(this.docId, this.selectedLayerId, params);
+      this.cropMode = false;
+      this.cropWarp = false;
+      this.warpEndDrag();
+      this.cropFrameCount = 0;
+      this.clearLayerThumbCache(outcome.layerId);
+      this.resetView();
+      this.clearAllLayerThumbs();
+      await this.afterEdit();
+      this.loadLayerThumb(outcome.layerId);
+      this.syncSelection();
+      this.syncCanvasDraft();
+      this.status = '已网格变形 · ' + Math.round(outcome.bounds[2] - outcome.bounds[0]) + ' × ' +
+        Math.round(outcome.bounds[3] - outcome.bounds[1]);
+    } catch (err) {
+      this.status = '网格变形失败：' + this.messageOf(err as Object);
+      this.cropMode = true;
+    } finally {
+      this.busy = false;
+      this.clearBrushPreview();
+      this.redrawCanvas();
+    }
+  }
+
+  // ---- 多图钉变形（CMP-PUPPET@1）：点画布添加图钉，拖动图钉末端变形 ----
+
+  private puppetEnter(): void {
+    const info = this.info;
+    if (!this.cropEnabled() || info === undefined || !this.canFilter()) {
+      this.status = '图钉变形：请先在图层列表选中像素图层';
+      return;
+    }
+    this.cropViewZoom = this.zoom;
+    this.cropViewPanX = this.panX;
+    this.cropViewPanY = this.panY;
+    this.cancelStroke();
+    this.cancelSelect();
+    this.cancelShape();
+    this.cancelMove();
+    this.puppetPins = [];
+    this.puppetDragging = -1;
+    this.cropDragging = false;
+    this.perspDragging = false;
+    this.warpDragging = false;
+    this.cafPainting = false;
+    this.cropPerspective = false;
+    this.cropWarp = false;
+    this.puppetMode = true;
+    this.cropMode = true;
+    this.status = '图钉变形：点画布添加图钉，再拖动图钉末端';
+    this.redrawCanvas();
+  }
+
+  private puppetDocPoint(screenX: number, screenY: number): number[] {
+    const scale: number = this.displayScale();
+    const info = this.info;
+    const maxW: number = info === undefined ? 1e6 : info.width;
+    const maxH: number = info === undefined ? 1e6 : info.height;
+    return [
+      Math.max(0, Math.min(maxW, (screenX - this.displayLeft()) / scale + this.regionX)),
+      Math.max(0, Math.min(maxH, (screenY - this.displayTop()) / scale + this.regionY))
+    ];
+  }
+
+  private puppetScreenPoint(docX: number, docY: number): number[] {
+    const scale: number = this.displayScale();
+    return [this.displayLeft() + (docX - this.regionX) * scale, this.displayTop() + (docY - this.regionY) * scale];
+  }
+
+  private puppetBeginDrag(screenX: number, screenY: number): void {
+    const point = this.puppetDocPoint(screenX, screenY);
+    let best: number = -1;
+    let bestDist: number = Number.MAX_VALUE;
+    for (let i = 0; i < this.puppetPins.length; i++) {
+      const sp = this.puppetScreenPoint(this.puppetPins[i].dst[0], this.puppetPins[i].dst[1]);
+      const d: number = Math.sqrt((sp[0] - screenX) * (sp[0] - screenX) + (sp[1] - screenY) * (sp[1] - screenY));
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    if (best >= 0 && bestDist <= CROP_HANDLE_HIT_VP / 2) {
+      this.puppetDragging = best;
+    } else {
+      if (this.puppetPins.length >= 100) {
+        this.status = '图钉变形：最多支持 100 个图钉';
+        return;
+      }
+      const next: PuppetPinState[] = this.puppetPins.slice();
+      next.push({ src: point, dst: point });
+      this.puppetPins = next;
+      this.puppetDragging = next.length - 1;
+      this.status = '已添加图钉 ' + next.length + '：拖到目标位置';
+    }
+    this.redrawCanvas();
+  }
+
+  private puppetUpdateDrag(screenX: number, screenY: number): void {
+    if (this.puppetDragging < 0 || this.puppetDragging >= this.puppetPins.length) {
+      return;
+    }
+    const point = this.puppetDocPoint(screenX, screenY);
+    const next: PuppetPinState[] = this.puppetPins.slice();
+    const pin: PuppetPinState = next[this.puppetDragging];
+    next[this.puppetDragging] = { src: pin.src, dst: point };
+    this.puppetPins = next;
+    this.redrawCanvas();
+  }
+
+  private puppetEndDrag(): void {
+    this.puppetDragging = -1;
+  }
+
+  private drawPuppetOverlay(): void {
+    const ctx = this.brushCtx;
+    ctx.save();
+    ctx.strokeStyle = CROP_ACCENT;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 3]);
+    const half: number = CROP_HANDLE_VP / 2;
+    for (const pin of this.puppetPins) {
+      const src = this.puppetScreenPoint(pin.src[0], pin.src[1]);
+      const dst = this.puppetScreenPoint(pin.dst[0], pin.dst[1]);
+      ctx.beginPath();
+      ctx.moveTo(src[0], src[1]);
+      ctx.lineTo(dst[0], dst[1]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#4aa3ff';
+      ctx.beginPath();
+      ctx.arc(src[0], src[1], 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#0b1220';
+      ctx.lineWidth = 1;
+      ctx.fillRect(dst[0] - half, dst[1] - half, CROP_HANDLE_VP, CROP_HANDLE_VP);
+      ctx.strokeRect(dst[0] - half, dst[1] - half, CROP_HANDLE_VP, CROP_HANDLE_VP);
+      ctx.setLineDash([4, 3]);
+    }
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  private async puppetApply(): Promise<void> {
+    if (!this.puppetMode || this.busy || this.docId === 0 || !this.canFilter() || this.puppetPins.length === 0) {
+      if (this.puppetPins.length === 0) {
+        this.status = '图钉变形：请先点画布添加至少一个图钉';
+      }
+      return;
+    }
+    const params: PuppetParams = {
+      pins: this.puppetPins.slice(),
+      mode: 'normal',
+      density: 'normal',
+      expansion: 2
+    };
+    this.busy = true;
+    this.status = '正在图钉变形…';
+    try {
+      const outcome = await Engine.layerPuppetWarp(this.docId, this.selectedLayerId, JSON.stringify(params));
+      this.cropMode = false;
+      this.puppetMode = false;
+      this.puppetEndDrag();
+      this.cropFrameCount = 0;
+      this.clearLayerThumbCache(outcome.layerId);
+      this.resetView();
+      this.clearAllLayerThumbs();
+      await this.afterEdit();
+      this.loadLayerThumb(outcome.layerId);
+      this.syncSelection();
+      this.syncCanvasDraft();
+      this.status = '已图钉变形 · ' + this.puppetPins.length + ' 个图钉';
+    } catch (err) {
+      this.status = '图钉变形失败：' + this.messageOf(err as Object);
+      this.cropMode = true;
+    } finally {
+      this.busy = false;
+      this.clearBrushPreview();
+      this.redrawCanvas();
+    }
   }
 
   // 框是否与整幅画布重合（R4.5）：四边差 < 0.5 视为重合。
@@ -2135,6 +2806,19 @@ struct Index {
     return info.width + ' × ' + info.height;
   }
 
+  private exportSideLimit(): number {
+    // PSD/PSB 走文档保存，不支持缩放；与 pc_export_scaled 的拒绝口径一致。
+    if (this.exportFormat === 'psd' || this.exportFormat === 'psb') {
+      return 0;
+    }
+    return this.exportMaxSide;
+  }
+
+  private exportSizeLabel(): string {
+    const limit = this.exportSideLimit();
+    return limit === 0 ? '原始尺寸' : '长边 ' + limit;
+  }
+
   private messageOf(err: Object): string {
     const message = (err as Error).message;
     return message !== undefined && message.length > 0 ? message : String(err);
@@ -2330,6 +3014,8 @@ struct Index {
   private beginDocumentReplacement(status: string): number {
     const generation = ++this.documentGeneration;
     this.closeDocument();
+    this.resetPanelHistories();
+    this.cancelFilterPickCenter();
     if (this.renderTimer !== -1) {
       clearTimeout(this.renderTimer);
       this.renderTimer = -1;
@@ -2652,6 +3338,8 @@ struct Index {
     try {
       const outcome = Engine.newDocument(width, height, '未命名');
       this.docId = outcome.id;
+      this.persistNewDocSize(width, height);
+      this.resetPanelHistories();
       this.rememberSource('', 0);
       this.info = outcome.info;
       // 文档被替换：丢弃裁剪框且不恢复视图快照（R1.5）。
@@ -3541,6 +4229,8 @@ struct Index {
       return;
     }
     this.stopActiveFilter(true);
+    this.resetPanelHistories();
+    this.cancelFilterPickCenter();
     const steps = index + 1;
     try {
       const jump = kind === 'undo'
@@ -3574,6 +4264,29 @@ struct Index {
     }
   }
 
+  /** CMP-SELECT@1：选区扩展/收缩/边界，复用共享 amount 与羽化值。 */
+  private applySelectionMorph(op: 'expand' | 'contract' | 'border'): void {
+    if (this.docId === 0) {
+      promptAction.showToast({ message: '请先打开一张图片' });
+      return;
+    }
+    try {
+      const info = Engine.selectionInfo(this.docId);
+      if (!info.active) {
+        promptAction.showToast({ message: '请先创建一个选区' });
+        return;
+      }
+      const result = Engine.selectionMorph(this.docId, op, this.selectionMorphAmount, this.selectionFeather);
+      this.afterEdit();
+      this.status = '选区' + (op === 'expand' ? '扩展' : op === 'contract' ? '收缩' : '边界') +
+        ' ' + Math.round(this.selectionMorphAmount) + 'px → [' +
+        Math.round(result.x0) + ',' + Math.round(result.y0) + ' · ' +
+        Math.round(result.x1) + ',' + Math.round(result.y1) + ']';
+    } catch (err) {
+      this.status = '选区变换失败：' + this.messageOf(err as Object);
+    }
+  }
+
   private selectTool(tool: string): void {
     if (this.tool === 'pen' && tool !== 'pen') {
       this.penCancel();
@@ -3583,6 +4296,8 @@ struct Index {
     this.textMultiTouch = false;
     this.textTapX = 0;
     this.textTapY = 0;
+    // CMP-193@2：十字定位属于临时画布态，切工具必须退出，避免后续落笔被吞。
+    this.cancelFilterPickCenter();
     // 待执行的细节渲染定时器随工具切换取消，避免旧视图的渲染在新工具下落地。
     if (this.renderTimer !== -1) {
       clearTimeout(this.renderTimer);
@@ -3999,12 +4714,26 @@ struct Index {
     if (this.drawing || this.selecting || this.shaping || this.movingLayer) {
       return;
     }
+    if (this.cafBrushMode) {
+      this.clearBrushPreview();
+      this.drawCafOverlay();
+      this.selectionFrameDrawn = false;
+      return;
+    }
     // 裁剪模式：全屏清叠加层后绘制遮罩/框/手柄（R3.1/R3.2）。
     // 遮罩覆盖「视口 − 框」，框变化时新旧遮罩并集等于整个视口，脏矩形无收益（见计划 2.1 A3）。
     // 裁剪叠加层优先：同时把 selectionFrameDrawn 置 false，跳过选区绘制（R3.4）。
     if (this.cropMode) {
       this.clearBrushPreview();
-      this.drawCropOverlay();
+      if (this.cropPerspective) {
+        this.drawPerspOverlay();
+      } else if (this.cropWarp) {
+        this.drawWarpOverlay();
+      } else if (this.puppetMode) {
+        this.drawPuppetOverlay();
+      } else {
+        this.drawCropOverlay();
+      }
       this.selectionFrameDrawn = false;
       return;
     }
@@ -4019,6 +4748,13 @@ struct Index {
     if (this.tool === 'pen' && this.penPathKnots.length > 0) {
       this.clearBrushPreview();
       this.drawPenPathPreview();
+      return;
+    }
+    // CMP-193@2：滤镜中心十字定位预览，优先于常规叠加层。
+    if (this.filterPickCenter) {
+      this.clearBrushPreview();
+      this.drawFilterCenterCrosshair();
+      this.selectionFrameDrawn = false;
       return;
     }
     // 早退条件：无选区、上一帧也没画过选区框、网格关闭、没有可见参考线且标尺关闭时，没有任何叠加层可画（V2）。
@@ -4109,6 +4845,40 @@ struct Index {
       ctx.arc(ax, ay, 3, 0, Math.PI * 2);
       ctx.fill();
     }
+    ctx.restore();
+  }
+
+  // CMP-193@2：滤镜中心十字线。中心为归一化文档坐标，按当前缩放/平移换算到屏幕。
+  private drawFilterCenterCrosshair(): void {
+    const scale: number = this.displayScale();
+    if (scale <= 0 || this.viewportW <= 0 || this.viewportH <= 0 || this.info === undefined) {
+      return;
+    }
+    const x: number = this.displayLeft() +
+      (this.filterCenterX * this.info.width - this.regionX) * scale;
+    const y: number = this.displayTop() +
+      (this.filterCenterY * this.info.height - this.regionY) * scale;
+    const ctx = this.brushCtx;
+    ctx.save();
+    ctx.strokeStyle = '#ff4fa3';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, this.viewportH);
+    ctx.moveTo(0, y);
+    ctx.lineTo(this.viewportW, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, 9, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = '#ff4fa3';
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
   }
 
@@ -4879,6 +5649,10 @@ struct Index {
     const args = this.currentFilterArgs();
     const token = ++this.filterJobToken;
     this.clearFilterProgressTimer();
+    this.cancelFilterPickCenter();
+    this.filterUndoStack = [];
+    this.filterRedoStack = [];
+    this.syncPanelHistoryCounts();
     this.busy = true;
     this.filterRunningLabel = label;
     this.filterProgress = 0;
@@ -4939,10 +5713,286 @@ struct Index {
     this.filterValues = next;
   }
 
+  private filterParamByKey(key: string): FilterParamDef | undefined {
+    const params: FilterParamDef[] = this.currentFilterDef().params;
+    for (let i = 0; i < params.length; i++) {
+      if (params[i].key === key) {
+        return params[i];
+      }
+    }
+    return undefined;
+  }
+
+  private cloneFilterValues(source: Map<string, number>): Map<string, number> {
+    const out: Map<string, number> = new Map<string, number>();
+    source.forEach((value: number, key: string) => {
+      out.set(key, value);
+    });
+    return out;
+  }
+
+  private currentFilterHistory(): FilterHistoryEntry {
+    return { kind: this.filterKind, values: this.cloneFilterValues(this.filterValues) };
+  }
+
+  private sameFilterHistory(a: FilterHistoryEntry, b: FilterHistoryEntry): boolean {
+    if (a.kind !== b.kind || a.values.size !== b.values.size) {
+      return false;
+    }
+    let same: boolean = true;
+    a.values.forEach((value: number, key: string) => {
+      if (b.values.get(key) !== value) {
+        same = false;
+      }
+    });
+    return same;
+  }
+
+  private syncPanelHistoryCounts(): void {
+    this.filterUndoCount = this.filterUndoStack.length;
+    this.filterRedoCount = this.filterRedoStack.length;
+    this.hslUndoCount = this.hslUndoStack.length;
+    this.hslRedoCount = this.hslRedoStack.length;
+  }
+
+  private pushFilterHistory(entry: FilterHistoryEntry): void {
+    this.filterUndoStack.push(entry);
+    if (this.filterUndoStack.length > 32) {
+      this.filterUndoStack.shift();
+    }
+    this.filterRedoStack = [];
+    this.syncPanelHistoryCounts();
+  }
+
+  private filterBeginHistory(mode: SliderChangeMode): void {
+    if (mode === SliderChangeMode.Begin ||
+      (mode === SliderChangeMode.Click && this.filterHistoryBase === undefined)) {
+      this.filterHistoryBase = this.currentFilterHistory();
+    }
+  }
+
+  private filterEndHistory(mode: SliderChangeMode): void {
+    if (mode !== SliderChangeMode.End && mode !== SliderChangeMode.Click) {
+      return;
+    }
+    if (this.filterHistoryBase === undefined) {
+      return;
+    }
+    if (!this.sameFilterHistory(this.filterHistoryBase, this.currentFilterHistory())) {
+      this.pushFilterHistory(this.filterHistoryBase);
+    }
+    this.filterHistoryBase = undefined;
+  }
+
+  private applyFilterHistory(entry: FilterHistoryEntry, verb: string): void {
+    this.filterKind = entry.kind;
+    this.filterValues = this.cloneFilterValues(entry.values);
+    this.filterPickCenter = false;
+    this.status = '滤镜参数：已' + verb;
+    this.redrawCanvas();
+  }
+
+  private filterUndo(): void {
+    const entry: FilterHistoryEntry | undefined = this.filterUndoStack.pop();
+    if (entry === undefined) {
+      return;
+    }
+    this.filterRedoStack.push(this.currentFilterHistory());
+    this.applyFilterHistory(entry, '撤销');
+    this.syncPanelHistoryCounts();
+  }
+
+  private filterRedo(): void {
+    const entry: FilterHistoryEntry | undefined = this.filterRedoStack.pop();
+    if (entry === undefined) {
+      return;
+    }
+    this.filterUndoStack.push(this.currentFilterHistory());
+    this.applyFilterHistory(entry, '重做');
+    this.syncPanelHistoryCounts();
+  }
+
+  private stepFilterParam(param: FilterParamDef, direction: number): void {
+    const domain = wholeStepDomain(param.min, param.max, param.step, this.filterParamValue(param));
+    let view: number = domain.viewValue + direction;
+    if (view < domain.viewMin) {
+      view = domain.viewMin;
+    }
+    if (view > domain.viewMax) {
+      view = domain.viewMax;
+    }
+    const next: number = wholeStepValue(view, domain.scale);
+    if (next === this.filterParamValue(param)) {
+      return;
+    }
+    const before: FilterHistoryEntry = this.currentFilterHistory();
+    this.setFilterParam(param, next);
+    this.pushFilterHistory(before);
+  }
+
+  private filterSupportsCenter(): boolean {
+    return this.filterParamByKey('centerX') !== undefined &&
+      this.filterParamByKey('centerY') !== undefined;
+  }
+
+  private toggleFilterPickCenter(): void {
+    if (!this.filterSupportsCenter()) {
+      this.status = '当前滤镜没有可定位的中心点';
+      return;
+    }
+    if (this.filterPickCenter) {
+      this.cancelFilterPickCenter();
+      return;
+    }
+    const px: FilterParamDef | undefined = this.filterParamByKey('centerX');
+    const py: FilterParamDef | undefined = this.filterParamByKey('centerY');
+    this.filterCenterX = px === undefined ? 0.5 : this.filterParamValue(px);
+    this.filterCenterY = py === undefined ? 0.5 : this.filterParamValue(py);
+    this.filterPickCenter = true;
+    this.status = '十字定位：点击画布放置滤镜中心';
+    this.redrawCanvas();
+  }
+
+  private cancelFilterPickCenter(): void {
+    if (!this.filterPickCenter) {
+      return;
+    }
+    this.filterPickCenter = false;
+    this.status = '已退出十字定位';
+    this.redrawCanvas();
+  }
+
+  private placeFilterCenter(screenX: number, screenY: number): void {
+    if (this.info === undefined || this.info.width <= 0 || this.info.height <= 0) {
+      this.cancelFilterPickCenter();
+      return;
+    }
+    const px: FilterParamDef | undefined = this.filterParamByKey('centerX');
+    const py: FilterParamDef | undefined = this.filterParamByKey('centerY');
+    if (px === undefined || py === undefined) {
+      this.cancelFilterPickCenter();
+      return;
+    }
+    const u: number = Math.min(1, Math.max(0, this.screenToDocX(screenX) / this.info.width));
+    const v: number = Math.min(1, Math.max(0, this.screenToDocY(screenY) / this.info.height));
+    const before: FilterHistoryEntry = this.currentFilterHistory();
+    this.setFilterParam(px, Math.round(u * 100) / 100);
+    this.setFilterParam(py, Math.round(v * 100) / 100);
+    this.pushFilterHistory(before);
+    this.filterCenterX = u;
+    this.filterCenterY = v;
+    this.filterPickCenter = false;
+    this.status = '已设置滤镜中心：' + Math.round(u * 100) + '%, ' + Math.round(v * 100) + '%';
+    this.redrawCanvas();
+  }
+
+  private resetPanelHistories(): void {
+    this.filterUndoStack = [];
+    this.filterRedoStack = [];
+    this.filterHistoryBase = undefined;
+    this.hslUndoStack = [];
+    this.hslRedoStack = [];
+    this.hslHistoryBase = undefined;
+    this.syncPanelHistoryCounts();
+  }
+
+  private isFilterHidden(id: string): boolean {
+    return this.hiddenFilterIds.indexOf(id) >= 0;
+  }
+
+  private visibleFilterCount(): number {
+    return FILTERS.length - this.hiddenFilterIds.length;
+  }
+
+  private filterGroupFilters(group: string): FilterDef[] {
+    if (this.filterManageMode) {
+      return filtersInGroup(group);
+    }
+    return visibleFiltersInGroup(group, this.hiddenFilterIds);
+  }
+
+  private filterGroupList(): string[] {
+    if (this.filterManageMode) {
+      return FILTER_GROUPS;
+    }
+    return visibleFilterGroups(this.hiddenFilterIds);
+  }
+
+  private ensureVisibleFilterSelection(): void {
+    if (this.isFilterHidden(this.filterKind)) {
+      const first: FilterDef | undefined = firstVisibleFilter(this.hiddenFilterIds);
+      if (first !== undefined) {
+        this.filterKind = first.id;
+        this.filterGroup = first.group;
+      }
+    }
+  }
+
+  private toggleFilterManageMode(): void {
+    this.filterManageMode = !this.filterManageMode;
+    if (!this.filterManageMode) {
+      this.ensureVisibleFilterSelection();
+    }
+  }
+
+  private persistHiddenFilters(): void {
+    try {
+      const store = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME });
+      store.putSync(PREF_KEY_HIDDEN_FILTERS, this.hiddenFilterIds);
+      store.flush().catch(() => {
+        // 落盘失败：内存态已生效，下次启动回落到旧值即可。
+      });
+    } catch (err) {
+      // 写入失败静默。
+    }
+  }
+
+  private toggleFilterHidden(id: string): void {
+    const hidden: boolean = this.isFilterHidden(id);
+    if (!hidden && this.hiddenFilterIds.length >= FILTERS.length - 1) {
+      this.status = '至少保留一个可见滤镜';
+      return;
+    }
+    const next: string[] = [];
+    if (hidden) {
+      for (const item of this.hiddenFilterIds) {
+        if (item !== id) {
+          next.push(item);
+        }
+      }
+    } else {
+      for (const item of this.hiddenFilterIds) {
+        next.push(item);
+      }
+      next.push(id);
+    }
+    this.hiddenFilterIds = next;
+    this.persistHiddenFilters();
+    const def: FilterDef = findFilter(id);
+    this.status = (hidden ? '已显示滤镜：' : '已隐藏滤镜：') + def.label;
+    if (!this.filterManageMode) {
+      this.ensureVisibleFilterSelection();
+    }
+  }
+
+  private resetHiddenFilters(): void {
+    if (this.hiddenFilterIds.length === 0) {
+      return;
+    }
+    this.hiddenFilterIds = [];
+    this.persistHiddenFilters();
+    this.ensureVisibleFilterSelection();
+    this.status = '已恢复显示全部滤镜';
+  }
+
   private selectFilterGroup(group: string): void {
     this.filterGroup = group;
-    const list: FilterDef[] = filtersInGroup(group);
-    if (list.length > 0 && findFilter(this.filterKind).group !== group) {
+    const list: FilterDef[] = this.filterGroupFilters(group);
+    if (list.length === 0) {
+      this.status = '该分组暂无可见滤镜，可在「管理」中恢复';
+      return;
+    }
+    if (findFilter(this.filterKind).group !== group) {
       this.filterKind = list[0].id;
     }
   }
@@ -4956,6 +6006,18 @@ struct Index {
     const next: Map<string, number> = new Map<string, number>(this.galleryValues);
     next.set(param.key, value);
     this.galleryValues = next;
+  }
+
+  private stepGalleryParam(param: GalleryParamDef, direction: number): void {
+    const domain = wholeStepDomain(param.min, param.max, param.step, this.galleryParamValue(param));
+    let view: number = domain.viewValue + direction;
+    if (view < domain.viewMin) {
+      view = domain.viewMin;
+    }
+    if (view > domain.viewMax) {
+      view = domain.viewMax;
+    }
+    this.setGalleryParam(param, wholeStepValue(view, domain.scale));
   }
 
   private selectGalleryCategory(category: string): void {
@@ -5122,6 +6184,8 @@ struct Index {
 
   private selectLayer(layer: LayerInfo): void {
     this.selectedLayerId = layer.id;
+    this.resetPanelHistories();
+    this.cancelFilterPickCenter();
     this.layerOpacity = Math.round(layer.opacity * 100);
     this.layerFillOpacity = Math.round((layer.fillOpacity ?? layer.opacity) * 100);
     this.layerBlend = layer.blend ?? 'Normal';
@@ -5520,6 +6584,61 @@ struct Index {
       this.status = '已新建图层';
     } catch (err) {
       this.status = '新建图层失败：' + this.messageOf(err as Object);
+    }
+  }
+
+  /** 把系统选择器里的照片填入当前选中的像素图层：一次 checkpoint，可撤销。 */
+  private async fillSelectedLayerFromPhoto(): Promise<void> {
+    if (this.docId === 0 || this.selectedLayerId === 0 || this.busy || this.documentClosed) {
+      return;
+    }
+    let isPixelLayer: boolean = false;
+    for (const row of this.layers) {
+      if (row.id === this.selectedLayerId) {
+        isPixelLayer = row.kind === 'Pixel';
+        break;
+      }
+    }
+    if (!isPixelLayer) {
+      this.status = '填入照片：请先在图层列表选中像素图层';
+      return;
+    }
+    const options = new picker.DocumentSelectOptions();
+    options.maxSelectNumber = 1;
+    options.fileSuffixFilters = ['图片|.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.psd,.psb,.heic,.heif'];
+    let uris: string[];
+    try {
+      uris = await new picker.DocumentViewPicker(getContext(this)).select(options);
+    } catch (err) {
+      this.status = '选择照片失败：' + this.messageOf(err as Object);
+      return;
+    }
+    if (uris.length === 0) {
+      this.status = '已取消填入照片';
+      return;
+    }
+    const generation = this.documentGeneration;
+    const uri = uris[0];
+    const name = uri.substring(uri.lastIndexOf('/') + 1);
+    this.busy = true;
+    this.status = '正在填入照片…';
+    try {
+      const data = this.readPickedFile(uri);
+      if (!this.isCurrentDocumentLoad(generation)) {
+        return;
+      }
+      const outcome = await Engine.fillLayerFromPhoto(this.docId, this.selectedLayerId, name, this.photoFit, data);
+      if (!this.isCurrentDocumentLoad(generation)) {
+        return;
+      }
+      this.clearLayerThumbCache(outcome.layerId);
+      await this.afterEdit();
+      this.loadLayerThumb(outcome.layerId);
+      this.status = '已填入照片：' + name + '（' + outcome.photoWidth + '×' + outcome.photoHeight + '）';
+    } catch (err) {
+      this.status = '填入照片失败：' + this.messageOf(err as Object);
+    } finally {
+      this.busy = false;
     }
   }
 
@@ -7556,6 +8675,277 @@ struct Index {
     }
   }
 
+  private stickerCatalog(): StickerDef[] {
+    return [
+      { id: 'star', label: '星', glyph: '★', color: [0.10, 0.82, 1.0, 1.0] },
+      { id: 'heart', label: '心', glyph: '♥', color: [0.55, 0.35, 1.0, 1.0] },
+      { id: 'arrow', label: '箭头', glyph: '➜', color: [1.0, 0.62, 0.22, 1.0] },
+      { id: 'bubble', label: '气泡', glyph: '▢', color: [0.96, 0.96, 0.96, 1.0] },
+      { id: 'sparkle', label: '闪光', glyph: '✦', color: [0.20, 0.85, 1.0, 1.0] },
+      { id: 'flower', label: '花', glyph: '✿', color: [0.75, 0.45, 1.0, 1.0] },
+      { id: 'sun', label: '太阳', glyph: '☀', color: [0.15, 0.72, 1.0, 1.0] },
+      { id: 'check', label: '对勾', glyph: '✓', color: [0.45, 0.85, 0.30, 1.0] }
+    ];
+  }
+
+  /** 归一化 0..1 的闭合多边形；贴纸是矢量层，缩放不糊。 */
+  private stickerPoints(kind: string): number[][] {
+    const pts: number[][] = [];
+    if (kind === 'star' || kind === 'sparkle' || kind === 'sun') {
+      const count = kind === 'sun' ? 16 : kind === 'star' ? 10 : 8;
+      const inner = kind === 'sun' ? 0.34 : 0.16;
+      for (let i = 0; i < count; i++) {
+        const angle = -Math.PI / 2 + i * (Math.PI * 2 / count);
+        const r = i % 2 === 0 ? 0.5 : inner;
+        pts.push([0.5 + Math.cos(angle) * r, 0.5 + Math.sin(angle) * r]);
+      }
+      return pts;
+    }
+    if (kind === 'heart') {
+      const raw: number[][] = [];
+      let minX = 1e9;
+      let minY = 1e9;
+      let maxX = -1e9;
+      let maxY = -1e9;
+      for (let i = 0; i < 24; i++) {
+        const t = Math.PI * 2 * i / 24;
+        const x = 16 * Math.pow(Math.sin(t), 3);
+        const y = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+        raw.push([x, y]);
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
+      const spanX = Math.max(maxX - minX, 1e-6);
+      const spanY = Math.max(maxY - minY, 1e-6);
+      for (let i = 0; i < raw.length; i++) {
+        pts.push([(raw[i][0] - minX) / spanX, (raw[i][1] - minY) / spanY]);
+      }
+      return pts;
+    }
+    if (kind === 'flower') {
+      for (let i = 0; i < 24; i++) {
+        const t = Math.PI * 2 * i / 24;
+        const r = 0.34 + 0.14 * Math.cos(6 * t);
+        pts.push([0.5 + Math.cos(t) * r, 0.5 + Math.sin(t) * r]);
+      }
+      return pts;
+    }
+    if (kind === 'arrow') {
+      return [[0.08, 0.42], [0.54, 0.42], [0.54, 0.18], [0.94, 0.5], [0.54, 0.82], [0.54, 0.58], [0.08, 0.58]];
+    }
+    if (kind === 'bubble') {
+      return [[0.07, 0.10], [0.93, 0.10], [0.93, 0.66], [0.42, 0.66], [0.30, 0.88], [0.30, 0.66], [0.07, 0.66]];
+    }
+    if (kind === 'check') {
+      return [[0.08, 0.52], [0.22, 0.38], [0.40, 0.56], [0.78, 0.16], [0.92, 0.30], [0.40, 0.82]];
+    }
+    return [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]];
+  }
+
+  private async addSticker(kind: string): Promise<void> {
+    if (this.docId === 0 || this.info === undefined) {
+      promptAction.showToast({ message: '请先打开一张图片' });
+      return;
+    }
+    const def = this.stickerCatalog().find((item: StickerDef) => item.id === kind);
+    if (def === undefined) {
+      return;
+    }
+    const info = this.info;
+    const size = Math.min(info.width, info.height) * 0.42;
+    const originX = (info.width - size) / 2;
+    const originY = (info.height - size) / 2;
+    const source = this.stickerPoints(kind);
+    const points: number[][] = [];
+    for (let i = 0; i < source.length; i++) {
+      points.push([originX + source[i][0] * size, originY + source[i][1] * size]);
+    }
+    try {
+      const outcome = Engine.vectorPathCreate(this.docId, JSON.stringify({
+        name: '贴纸 · ' + def.label,
+        fill: def.color,
+        points: points,
+        closed: true
+      }));
+      this.info = outcome.info;
+      this.layers = flattenLayers(outcome.info.layers, 0);
+      this.selectedLayerId = outcome.layerId;
+      this.clearLayerThumbCache(outcome.layerId);
+      this.loadLayerThumb(outcome.layerId);
+      this.syncDocRevision();
+      await this.refreshPreview();
+      this.status = '已添加贴纸：' + def.label + '（可用「变换」调整位置/大小/角度）';
+    } catch (err) {
+      this.status = '贴纸失败：' + this.messageOf(err as Object);
+    }
+  }
+
+  private collageTemplates(): CollageTemplate[] {
+    return [
+      { id: 'row2', label: '横排', cells: [[0, 0, 1, 0.5], [0, 0.5, 1, 0.5]] },
+      { id: 'col2', label: '竖排', cells: [[0, 0, 0.5, 1], [0.5, 0, 0.5, 1]] },
+      { id: 'three', label: '三格', cells: [[0, 0, 0.62, 1], [0.62, 0, 0.38, 0.5], [0.62, 0.5, 0.38, 0.5]] },
+      { id: 'grid4', label: '四宫格', cells: [[0, 0, 0.5, 0.5], [0.5, 0, 0.5, 0.5], [0, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]] },
+      { id: 'grid6', label: '六宫格', cells: [[0, 0, 1 / 3, 0.5], [1 / 3, 0, 1 / 3, 0.5], [2 / 3, 0, 1 / 3, 0.5], [0, 0.5, 1 / 3, 0.5], [1 / 3, 0.5, 1 / 3, 0.5], [2 / 3, 0.5, 1 / 3, 0.5]] }
+    ];
+  }
+
+  private collageTemplateDef(): CollageTemplate {
+    const found = this.collageTemplates().find((item: CollageTemplate) => item.id === this.collageTemplate);
+    return found === undefined ? this.collageTemplates()[3] : found;
+  }
+
+  /** 选图 → 离屏画布按模板 cover 裁切 → PNG → 作为新文档载入。 */
+  private async createCollage(): Promise<void> {
+    if (this.busy || this.documentClosed) {
+      return;
+    }
+    const tpl = this.collageTemplateDef();
+    try {
+      const options = new picker.DocumentSelectOptions();
+      options.maxSelectNumber = tpl.cells.length;
+      options.fileSuffixFilters = ['图片|.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.heic,.heif'];
+      const uris = await new picker.DocumentViewPicker(getContext(this)).select(options);
+      if (uris.length === 0) {
+        this.status = '已取消拼图';
+        return;
+      }
+      const generation = this.beginDocumentReplacement('正在合成拼图…');
+      try {
+        const size = 2048;
+        const gap = 14;
+        const canvas = new OffscreenCanvas(size, size);
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, size, size);
+        const count = Math.min(uris.length, tpl.cells.length);
+        for (let i = 0; i < count; i++) {
+          const data = this.readPickedFile(uris[i]);
+          const source = image.createImageSource(data);
+          const pm = await source.createPixelMap();
+          const meta = await pm.getImageInfo();
+          const iw = meta.size.width;
+          const ih = meta.size.height;
+          const cell = tpl.cells[i];
+          const dx = cell[0] * size + gap / 2;
+          const dy = cell[1] * size + gap / 2;
+          const dw = cell[2] * size - gap;
+          const dh = cell[3] * size - gap;
+          const srcRatio = iw / ih;
+          const dstRatio = dw / dh;
+          let sx = 0;
+          let sy = 0;
+          let sw = iw;
+          let sh = ih;
+          if (srcRatio > dstRatio) {
+            sw = ih * dstRatio;
+            sx = (iw - sw) / 2;
+          } else {
+            sh = iw / dstRatio;
+            sy = (ih - sh) / 2;
+          }
+          ctx.drawImage(pm, sx, sy, sw, sh, dx, dy, dw, dh);
+          pm.release();
+          source.release();
+        }
+        const pixels = ctx.getImageData(0, 0, size, size);
+        const init: image.InitializationOptions = {
+          size: { width: size, height: size },
+          pixelFormat: image.PixelMapFormat.RGBA_8888,
+          editable: false
+        };
+        const composed = await image.createPixelMap(pixels.data.buffer as ArrayBuffer, init);
+        const packer = image.createImagePacker();
+        const png = await packer.packing(composed, { format: 'image/png', quality: 100 });
+        composed.release();
+        packer.release();
+        const outcome = await Engine.open('拼图.png', png);
+        if (!this.isCurrentDocumentLoad(generation)) {
+          Engine.close(outcome.id);
+          return;
+        }
+        this.docId = outcome.id;
+        this.rememberSource('拼图.png', png.byteLength);
+        this.info = outcome.info;
+        if (this.cropMode) {
+          this.cropDiscard();
+        }
+        this.layers = flattenLayers(outcome.info.layers, 0);
+        this.selectedLayerId = 0;
+        this.layerOpacity = 100;
+        this.adjust = emptyAdjustment();
+        this.fxReset();
+        this.editReset();
+        this.trResetDraft();
+        this.cancelStroke();
+        this.cancelShape();
+        this.resetView();
+        this.applyDefaultZoom();
+        this.clearAllLayerThumbs();
+        this.loadAllLayerThumbs();
+        this.resetRenderCache();
+        this.resetRenderStats();
+        this.syncDocRevision();
+        this.syncCanvasDraft();
+        this.syncGuides();
+        await this.refreshPreview();
+        this.status = '拼图完成 · ' + size + ' × ' + size + ' · ' + count + ' 图';
+      } finally {
+        this.finishDocumentLoad(generation);
+      }
+    } catch (err) {
+      this.status = '拼图失败：' + this.messageOf(err as Object);
+      promptAction.showToast({ message: '拼图失败：' + this.messageOf(err as Object) });
+    }
+  }
+
+  private borderPresets(): BorderPreset[] {
+    return [
+      { id: 'white', label: '白', color: [1.0, 1.0, 1.0, 1.0] },
+      { id: 'black', label: '黑', color: [0.0, 0.0, 0.0, 1.0] },
+      { id: 'film', label: '胶片', color: [0.08, 0.08, 0.08, 1.0] },
+      { id: 'mint', label: '薄荷', color: [0.62, 0.85, 0.42, 1.0] }
+    ];
+  }
+
+  /** 沿画布边缘画一条闭合描边矩形：路径内缩半个描边宽度，保证边框完整落在画布内。 */
+  private addBorder(): void {
+    if (this.docId === 0 || this.info === undefined) {
+      promptAction.showToast({ message: '请先打开一张图片' });
+      return;
+    }
+    const preset = this.borderPresets().find((item: BorderPreset) => item.id === this.borderColorId);
+    if (preset === undefined) {
+      return;
+    }
+    const width = this.borderStrokeWidth;
+    const inset = width / 2;
+    const w = this.info.width;
+    const h = this.info.height;
+    const points: number[][] = [[inset, inset], [w - inset, inset], [w - inset, h - inset], [inset, h - inset]];
+    try {
+      const outcome = Engine.vectorPathCreate(this.docId, JSON.stringify({
+        name: '边框 · ' + preset.label,
+        stroke: preset.color,
+        strokeWidth: width,
+        points: points,
+        closed: true
+      }));
+      this.info = outcome.info;
+      this.layers = flattenLayers(outcome.info.layers, 0);
+      this.selectedLayerId = outcome.layerId;
+      this.clearLayerThumbCache(outcome.layerId);
+      this.loadLayerThumb(outcome.layerId);
+      this.syncDocRevision();
+      this.refreshPreview();
+      this.status = '已添加边框：' + preset.label + ' · ' + width + ' px';
+    } catch (err) {
+      this.status = '边框失败：' + this.messageOf(err as Object);
+    }
+  }
+
   private async addAdjustment(kind: string, params?: string): Promise<void> {
     if (this.docId === 0) {
       promptAction.showToast({ message: '请先打开一张图片' });
@@ -7610,6 +9000,10 @@ struct Index {
       monochrome: patch.monochrome !== undefined ? patch.monochrome : a.monochrome,
       color: patch.color !== undefined ? patch.color : a.color,
       density: patch.density !== undefined ? patch.density : a.density,
+      amount: patch.amount !== undefined ? patch.amount : a.amount,
+      midpoint: patch.midpoint !== undefined ? patch.midpoint : a.midpoint,
+      roundness: patch.roundness !== undefined ? patch.roundness : a.roundness,
+      feather: patch.feather !== undefined ? patch.feather : a.feather,
       weights: patch.weights !== undefined ? patch.weights : a.weights,
       tinted: patch.tinted !== undefined ? patch.tinted : a.tinted,
       tintColor: patch.tintColor !== undefined ? patch.tintColor : a.tintColor,
@@ -8131,6 +9525,105 @@ struct Index {
     this.adjust = this.adjustWith({ hueRanges: next });
   }
 
+  private cloneHueRanges(source: HueRangeInfo[]): HueRangeInfo[] {
+    const out: HueRangeInfo[] = [];
+    for (let i = 0; i < source.length; i++) {
+      const r: HueRangeInfo = source[i];
+      out.push({
+        hue: r.hue,
+        saturation: r.saturation,
+        lightness: r.lightness,
+        bounds: [r.bounds[0], r.bounds[1], r.bounds[2], r.bounds[3]]
+      });
+    }
+    return out;
+  }
+
+  private currentHslPayload(): HslPayload {
+    return {
+      hue: this.adjust.hue,
+      saturation: this.adjust.saturation,
+      lightness: this.adjust.lightness,
+      colorize: this.adjust.colorize,
+      ranges: this.cloneHueRanges(this.hslRanges())
+    };
+  }
+
+  private pushHslHistory(entry: HslPayload): void {
+    this.hslUndoStack.push(entry);
+    if (this.hslUndoStack.length > 32) {
+      this.hslUndoStack.shift();
+    }
+    this.hslRedoStack = [];
+    this.syncPanelHistoryCounts();
+  }
+
+  private hslBeginHistory(mode: SliderChangeMode): void {
+    if (mode === SliderChangeMode.Begin ||
+      (mode === SliderChangeMode.Click && this.hslHistoryBase === undefined)) {
+      this.hslHistoryBase = this.currentHslPayload();
+    }
+  }
+
+  private hslEndHistory(mode: SliderChangeMode): void {
+    if (mode !== SliderChangeMode.End && mode !== SliderChangeMode.Click) {
+      return;
+    }
+    if (this.hslHistoryBase === undefined) {
+      return;
+    }
+    this.pushHslHistory(this.hslHistoryBase);
+    this.hslHistoryBase = undefined;
+  }
+
+  private applyHslHistory(entry: HslPayload, verb: string): void {
+    this.adjust = this.adjustWith({
+      hue: entry.hue,
+      saturation: entry.saturation,
+      lightness: entry.lightness,
+      hueRanges: entry.ranges ?? this.hslRanges()
+    });
+    this.commitHueSaturation();
+    this.status = '色相/饱和度：已' + verb;
+  }
+
+  private hslUndo(): void {
+    const entry: HslPayload | undefined = this.hslUndoStack.pop();
+    if (entry === undefined) {
+      return;
+    }
+    this.hslRedoStack.push(this.currentHslPayload());
+    this.applyHslHistory(entry, '撤销');
+    this.syncPanelHistoryCounts();
+  }
+
+  private hslRedo(): void {
+    const entry: HslPayload | undefined = this.hslRedoStack.pop();
+    if (entry === undefined) {
+      return;
+    }
+    this.hslUndoStack.push(this.currentHslPayload());
+    this.applyHslHistory(entry, '重做');
+    this.syncPanelHistoryCounts();
+  }
+
+  private stepHslField(field: string, direction: number, min: number, max: number): void {
+    let next: number = Math.round(this.hslFieldValue(field)) + direction;
+    if (next < min) {
+      next = min;
+    }
+    if (next > max) {
+      next = max;
+    }
+    if (next === this.hslFieldValue(field)) {
+      return;
+    }
+    const before: HslPayload = this.currentHslPayload();
+    this.setHslField(field, next);
+    this.pushHslHistory(before);
+    this.commitHueSaturation();
+  }
+
   private commitHueSaturation(): void {
     const payload: HslPayload = {
       hue: this.adjust.hue,
@@ -8158,6 +9651,15 @@ struct Index {
 
   private commitColorBalance(): void {
     this.commitAdjustment(JSON.stringify({ shadows: this.axisOf('shadows'), midtones: this.axisOf('midtones'), highlights: this.axisOf('highlights'), preserveLuminosity: true }));
+  }
+
+  private commitVignette(): void {
+    this.commitAdjustment(JSON.stringify({
+      amount: this.adjust.amount ?? 0,
+      midpoint: this.adjust.midpoint ?? 50,
+      roundness: this.adjust.roundness ?? 0,
+      feather: this.adjust.feather ?? 50
+    }));
   }
 
   private commitChannelMixer(): void {
@@ -8470,6 +9972,8 @@ struct Index {
       return;
     }
     this.stopActiveFilter(true);
+    this.resetPanelHistories();
+    this.cancelFilterPickCenter();
     try {
       const info = Engine.undo(this.docId);
       // 撤销换了文档内容：版本号变化即缓存失效（R8.2）。
@@ -8514,6 +10018,8 @@ struct Index {
       return;
     }
     this.stopActiveFilter(true);
+    this.resetPanelHistories();
+    this.cancelFilterPickCenter();
     try {
       const info = Engine.redo(this.docId);
       // 重做换了文档内容：版本号变化即缓存失效（R8.2）。
@@ -8565,9 +10071,12 @@ struct Index {
     const quality = this.exportQuality;
     try {
       this.busy = true;
-      const bytes = await Engine.exportImage(docId, format, quality);
+      const bytes = await Engine.exportImage(docId, format, quality, this.exportSideLimit());
       const options = new picker.DocumentSaveOptions();
-      options.newFileNames = ['artphoto-' + Date.now() + '.' + format];
+      // CMP-EXPORT-NAME@1（对标 Compositor 1.6.6）：导出名沿用文档名而非固定时间戳，
+      // 仅替换文件系统非法字符；空名回落 artsphoto。
+      const base = (this.info?.name ?? '').replace(/[\\/:*?"<>|]/g, '_').trim() || 'artsphoto';
+      options.newFileNames = [base + '.' + format];
       const uris = await new picker.DocumentViewPicker(getContext(this)).save(options);
       if (uris.length === 0) {
         return;
@@ -8607,7 +10116,7 @@ struct Index {
       this.busy = true;
       const format = (this.exportFormat === 'psd' || this.exportFormat === 'psb') ? 'png' : this.exportFormat;
       const quality = this.exportQuality;
-      const bytes = await Engine.exportImage(this.docId, format, quality);
+      const bytes = await Engine.exportImage(this.docId, format, quality, this.exportSideLimit());
       const ctx = getContext(this) as common.UIAbilityContext;
       const dir = ctx.filesDir + '/share';
       try {
@@ -8615,7 +10124,9 @@ struct Index {
       } catch (_) {
         // 目录已存在：忽略。
       }
-      const path = dir + '/artphoto-' + Date.now() + '.' + format;
+      // CMP-EXPORT-NAME@1：分享文件同样沿用文档名（沙箱临时文件重名无碍，保持可辨识）。
+      const shareBase = (this.info?.name ?? '').replace(/[\\/:*?"<>|]/g, '_').trim() || 'artsphoto';
+      const path = dir + '/' + shareBase + '-' + Date.now() + '.' + format;
       const file = fileIo.openSync(path, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
       try {
         fileIo.writeSync(file.fd, bytes);
@@ -8720,6 +10231,29 @@ struct Index {
       .onClick(() => {
         if (!this.busy) {
           this.exportFormat = format;
+          if (format === 'psd' || format === 'psb') {
+            this.exportMaxSide = 0;
+          }
+        }
+      })
+  }
+
+  /** 导出尺寸芯片：0 = 原始，其余为长边像素；PSD/PSB 固定原尺寸。 */
+  @Builder
+  ExportSizeChip(label: string, side: number) {
+    Text(label)
+      .fontSize(10)
+      .fontColor(this.exportSideLimit() === side ? '#0d1a14' : '#9fd8bb')
+      .height(26)
+      .padding({ left: 9, right: 9 })
+      .backgroundColor(this.exportSideLimit() === side ? COLOR_EXPORT_ACCENT : '#22352b')
+      .borderRadius(7)
+      .enabled(!this.busy && this.exportFormat !== 'psd' && this.exportFormat !== 'psb')
+      .opacity(this.exportFormat === 'psd' || this.exportFormat === 'psb' ? 0.45 : 1)
+      .margin({ right: 6, top: 6 })
+      .onClick(() => {
+        if (!this.busy && this.exportFormat !== 'psd' && this.exportFormat !== 'psb') {
+          this.exportMaxSide = side;
         }
       })
   }
@@ -8798,6 +10332,16 @@ struct Index {
           .width(this.displayWidth())
           .height(this.displayHeight())
           .position({ x: this.displayLeft(), y: this.displayTop() })
+        // 抠图实时预览：与底图同尺寸同位置叠加，不拦截画布手势。
+        if (this.cutoutMode && this.cutoutPreviewMap !== undefined) {
+          Image(this.cutoutPreviewMap as image.PixelMap)
+            .objectFit(ImageFit.Fill)
+            .interpolation(ImageInterpolation.Medium)
+            .width(this.displayWidth())
+            .height(this.displayHeight())
+            .position({ x: this.displayLeft(), y: this.displayTop() })
+            .hitTestBehavior(HitTestMode.None)
+        }
       } else if (this.info === undefined) {
         Column({ space: 10 }) {
           Text('还没有打开图片')
@@ -9000,6 +10544,16 @@ struct Index {
       if (this.compareActive) {
         return;
       }
+      // CMP-193@2：滤镜中心十字定位：整段手势只用于放置中心，不落笔/不选区。
+      if (this.filterPickCenter) {
+        if (event.type === TouchType.Down && event.touches.length === 1) {
+          const touch = event.touches[0];
+          this.placeFilterCenter(touch.x, touch.y);
+        } else if (event.type === TouchType.Cancel) {
+          this.cancelFilterPickCenter();
+        }
+        return;
+      }
       // 传统抠图种子点选择（M7）：处于抠图模式时，单点落下即设置种子点，不执行其他手势。
       if (this.cutoutMode && event.type === TouchType.Down) {
         const seedTouch = event.touches.length > 0 ? event.touches[0] : undefined;
@@ -9013,8 +10567,71 @@ struct Index {
       // 交互式裁剪手柄（C-CROPMODE-UI@1 §3.1）：最先于所有工具分支消费触摸。
       // 位置约束：必须在工具条区域守卫之后（保留 R5.3 的工具条拦截），
       // 必须在 tool==='pan' 与 move/select/shape/text/brush 分支之前（R5.1）。
+      if (this.cafBrushMode) {
+        const brushTouch = event.touches.length > 0 ? event.touches[0] : undefined;
+        if (event.type === TouchType.Down) {
+          if (brushTouch !== undefined && event.touches.length === 1) {
+            this.cafBeginStroke(brushTouch.x, brushTouch.y);
+          }
+        } else if (event.type === TouchType.Move) {
+          if (brushTouch !== undefined) {
+            this.cafUpdateStroke(brushTouch.x, brushTouch.y);
+          }
+        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          this.cafEndStroke();
+        }
+        return;
+      }
       if (this.cropMode) {
         const cropTouch = event.touches.length > 0 ? event.touches[0] : undefined;
+        if (this.puppetMode) {
+          if (event.type === TouchType.Down) {
+            if (cropTouch === undefined || event.touches.length > 1) {
+              this.puppetEndDrag();
+            } else {
+              this.puppetBeginDrag(cropTouch.x, cropTouch.y);
+            }
+          } else if (event.type === TouchType.Move) {
+            if (cropTouch !== undefined) {
+              this.puppetUpdateDrag(cropTouch.x, cropTouch.y);
+            }
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            this.puppetEndDrag();
+          }
+          return;
+        }
+        if (this.cropWarp) {
+          if (event.type === TouchType.Down) {
+            if (cropTouch === undefined || event.touches.length > 1) {
+              this.warpEndDrag();
+            } else {
+              this.warpBeginDrag(cropTouch.x, cropTouch.y);
+            }
+          } else if (event.type === TouchType.Move) {
+            if (cropTouch !== undefined) {
+              this.warpUpdateDrag(cropTouch.x, cropTouch.y);
+            }
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            this.warpEndDrag();
+          }
+          return;
+        }
+        if (this.cropPerspective) {
+          if (event.type === TouchType.Down) {
+            if (cropTouch === undefined || event.touches.length > 1) {
+              this.perspEndDrag();
+            } else {
+              this.perspBeginDrag(cropTouch.x, cropTouch.y);
+            }
+          } else if (event.type === TouchType.Move) {
+            if (cropTouch !== undefined) {
+              this.perspUpdateDrag(cropTouch.x, cropTouch.y);
+            }
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            this.perspEndDrag();
+          }
+          return;
+        }
         if (event.type === TouchType.Down) {
           if (cropTouch === undefined || event.touches.length > 1) {
             // 裁剪模式不支持双指缩放/拖拽：多指落下即放弃本次拖拽（不改变视图）。
@@ -9770,10 +11387,23 @@ struct Index {
       const storedGuides = store.getSync(PREF_KEY_GUIDES, true) as boolean;
       const zoomValue = store.getSync(PREF_KEY_DEFAULT_ZOOM, 'fit') as string;
       const storedZoom = zoomValue === 'oneToOne' ? 'oneToOne' : 'fit';
+      // CMP-1.6.10：新建画布记住上次尺寸（离线 preferences，不引入权限/网络）。
+      const storedNewW = store.getSync(PREF_KEY_NEW_DOC_W, 2400) as number;
+      const storedNewH = store.getSync(PREF_KEY_NEW_DOC_H, 1500) as number;
+      const rawHidden = store.getSync(PREF_KEY_HIDDEN_FILTERS, []) as string[];
+      const storedHidden: string[] = Array.isArray(rawHidden) ? sanitizeHiddenFilterIds(rawHidden) : [];
       this.showRulers = storedRulers;
       this.gridSize = storedGridSize;
       this.showGuides = storedGuides;
       this.defaultZoom = storedZoom;
+      this.hiddenFilterIds = storedHidden;
+      if (storedNewW >= 1 && storedNewW <= 16384) {
+        this.newDocW = Math.round(storedNewW).toString();
+      }
+      if (storedNewH >= 1 && storedNewH <= 16384) {
+        this.newDocH = Math.round(storedNewH).toString();
+      }
+      this.ensureVisibleFilterSelection();
       const storedRecent = store.getSync(PREF_KEY_RECENT_FILES, []) as string[];
       AppStorage.setOrCreate<string[]>('recentFiles', storedRecent);
       this.redrawCanvas();
@@ -9790,7 +11420,8 @@ struct Index {
     try {
       const store = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME });
       const keys: string[] = [PREF_KEY_RULERS, PREF_KEY_GRID_SIZE, PREF_KEY_GUIDES,
-        PREF_KEY_DEFAULT_ZOOM, PREF_KEY_RECENT_FILES, PREF_KEY_FX_PRESETS, PREF_KEY_PALETTES];
+        PREF_KEY_DEFAULT_ZOOM, PREF_KEY_NEW_DOC_W, PREF_KEY_NEW_DOC_H,
+        PREF_KEY_RECENT_FILES, PREF_KEY_FX_PRESETS, PREF_KEY_PALETTES, PREF_KEY_HIDDEN_FILTERS];
       const touched: string[] = [];
       for (const key of keys) {
         if (store.hasSync(key)) {
@@ -9829,6 +11460,20 @@ struct Index {
       });
     } catch (err) {
       // 写入失败静默。
+    }
+  }
+
+  /** CMP-1.6.10：新建成功后记住本次宽高，下次启动直接回填新建草稿。 */
+  private persistNewDocSize(width: number, height: number): void {
+    this.newDocW = width.toString();
+    this.newDocH = height.toString();
+    try {
+      const store = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME });
+      store.putSync(PREF_KEY_NEW_DOC_W, width);
+      store.putSync(PREF_KEY_NEW_DOC_H, height);
+      store.flush().catch(() => {});
+    } catch (err) {
+      // 落盘失败不影响当前会话。
     }
   }
 
@@ -9950,6 +11595,123 @@ struct Index {
       }
     } catch (err) {
       this.status = '裁剪失败：' + this.messageOf(err as Object);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private toggleCafBrush(): void {
+    if (!this.selectionActive || !this.canFilter()) {
+      this.status = '采样笔刷：请先选中像素图层并创建选区';
+      return;
+    }
+    this.cafBrushMode = !this.cafBrushMode;
+    this.cafPainting = false;
+    this.status = this.cafBrushMode ? '采样笔刷：在画布上涂抹可采样区域' : '已退出采样笔刷';
+    if (!this.cafBrushMode) {
+      this.clearBrushPreview();
+      this.redrawCanvas();
+    }
+  }
+
+  private clearCafStrokes(): void {
+    this.cafStrokes = [];
+    this.cafPainting = false;
+    this.status = '已清除采样笔迹';
+    this.clearBrushPreview();
+    this.redrawCanvas();
+  }
+
+  private cafDocPoint(screenX: number, screenY: number): number[] {
+    const scale: number = this.displayScale();
+    return [
+      (screenX - this.displayLeft()) / scale + this.regionX,
+      (screenY - this.displayTop()) / scale + this.regionY
+    ];
+  }
+
+  private cafBeginStroke(screenX: number, screenY: number): void {
+    const stroke: CafStroke = {
+      mode: this.cafBrushAdd ? 'add' : 'subtract',
+      size: this.cafBrushSize,
+      points: this.cafDocPoint(screenX, screenY)
+    };
+    const next: CafStroke[] = this.cafStrokes.slice();
+    next.push(stroke);
+    this.cafStrokes = next;
+    this.cafPainting = true;
+    this.redrawCanvas();
+  }
+
+  private cafUpdateStroke(screenX: number, screenY: number): void {
+    if (!this.cafPainting || this.cafStrokes.length === 0) {
+      return;
+    }
+    const last: CafStroke = this.cafStrokes[this.cafStrokes.length - 1];
+    if (last.points.length >= 4000) {
+      return;
+    }
+    const points: number[] = last.points.concat(this.cafDocPoint(screenX, screenY));
+    const next: CafStroke[] = this.cafStrokes.slice();
+    next[next.length - 1] = { mode: last.mode, size: last.size, points: points };
+    this.cafStrokes = next;
+    this.redrawCanvas();
+  }
+
+  private cafEndStroke(): void {
+    this.cafPainting = false;
+  }
+
+  private drawCafOverlay(): void {
+    const ctx = this.brushCtx;
+    const scale: number = this.displayScale();
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const stroke of this.cafStrokes) {
+      if (stroke.points.length < 2) {
+        continue;
+      }
+      ctx.strokeStyle = stroke.mode === 'add' ? 'rgba(80,200,150,0.55)' : 'rgba(255,100,100,0.55)';
+      ctx.lineWidth = Math.max(2, stroke.size * scale);
+      ctx.beginPath();
+      for (let i = 0; i < stroke.points.length / 2; i++) {
+        const sx: number = this.displayLeft() + (stroke.points[i * 2] - this.regionX) * scale;
+        const sy: number = this.displayTop() + (stroke.points[i * 2 + 1] - this.regionY) * scale;
+        if (i === 0) {
+          ctx.moveTo(sx, sy);
+        } else {
+          ctx.lineTo(sx, sy);
+        }
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /** 内容识别填充（对标 Compositor Content-Aware Fill）：用选区外像素填充当前像素图层。 */
+  private async contentAwareFill(): Promise<void> {
+    if (this.docId === 0 || this.busy || !this.selectionActive || !this.canFilter()) {
+      this.status = '内容识别填充：请先选中像素图层并创建选区';
+      return;
+    }
+    const layerId: number = this.selectedLayerId;
+    this.busy = true;
+    this.status = '正在内容识别填充…';
+    try {
+      const strokes: CafStroke[] = [];
+      for (const stroke of this.cafStrokes) {
+        strokes.push(stroke);
+      }
+      const params: string = JSON.stringify({ samplingStrokes: strokes });
+      const outcome = await Engine.contentAwareFill(this.docId, layerId, params);
+      this.clearLayerThumbCache(outcome.layerId);
+      await this.afterEdit();
+      this.loadLayerThumb(outcome.layerId);
+      this.syncSelection();
+      this.status = '已内容识别填充 · ' + outcome.filled + ' px';
+    } catch (err) {
+      this.status = '内容识别填充失败：' + this.messageOf(err as Object);
     } finally {
       this.busy = false;
     }
@@ -10180,7 +11942,7 @@ struct Index {
 
           // 交互式裁剪手柄入口（C-CROPMODE-UI@1 §6）：裁剪模式是画布态，不新增卡片、不新增 Builder。
           Row({ space: 8 }) {
-            Button(this.cropMode ? '裁剪中…' : '裁剪手柄')
+            Button(this.cropMode && !this.cropPerspective ? '裁剪中…' : '裁剪手柄')
               .id('cropEnterBtn')
               .fontSize(10)
               .height(28)
@@ -10191,6 +11953,42 @@ struct Index {
               .enabled(this.cropEnabled() && !this.cropMode)
               .onClick(() => {
                 this.cropEnter();
+              })
+            Button('透视裁剪')
+              .id('cropPerspectiveBtn')
+              .fontSize(10)
+              .height(28)
+              .padding({ left: 10, right: 10 })
+              .backgroundColor((this.cropEnabled() && !this.cropMode) ? COLOR_LAYER_ACCENT : FX_GROUP_BG)
+              .fontColor((this.cropEnabled() && !this.cropMode) ? '#0b1220' : FX_DISABLED)
+              .borderRadius(6)
+              .enabled(this.cropEnabled() && !this.cropMode)
+              .onClick(() => {
+                this.perspEnter();
+              })
+            Button('网格变形')
+              .id('cropWarpBtn')
+              .fontSize(10)
+              .height(28)
+              .padding({ left: 10, right: 10 })
+              .backgroundColor((this.cropEnabled() && !this.cropMode && this.canFilter()) ? COLOR_LAYER_ACCENT : FX_GROUP_BG)
+              .fontColor((this.cropEnabled() && !this.cropMode && this.canFilter()) ? '#0b1220' : FX_DISABLED)
+              .borderRadius(6)
+              .enabled(this.cropEnabled() && !this.cropMode && this.canFilter())
+              .onClick(() => {
+                this.warpEnter();
+              })
+            Button('图钉变形')
+              .id('cropPuppetBtn')
+              .fontSize(10)
+              .height(28)
+              .padding({ left: 10, right: 10 })
+              .backgroundColor((this.cropEnabled() && !this.cropMode && this.canFilter()) ? COLOR_LAYER_ACCENT : FX_GROUP_BG)
+              .fontColor((this.cropEnabled() && !this.cropMode && this.canFilter()) ? '#0b1220' : FX_DISABLED)
+              .borderRadius(6)
+              .enabled(this.cropEnabled() && !this.cropMode && this.canFilter())
+              .onClick(() => {
+                this.puppetEnter();
               })
             if (this.cropMode) {
               Button('应用')
@@ -10217,8 +12015,11 @@ struct Index {
                   this.cropCancel();
                 })
             }
-            Text(this.cropMode ? this.cropSizeLabel()
-              : (this.cropEnabled() ? '在画布上拖出裁剪框' : (this.docId === 0 ? '请先打开图片' : '正在处理')))
+            Text(this.puppetMode ? ('图钉变形 · ' + this.puppetPins.length + ' 个图钉')
+              : (this.cropWarp ? '网格变形：拖 16 个锚点'
+                : (this.cropPerspective ? this.perspSizeLabel()
+                  : (this.cropMode ? this.cropSizeLabel()
+                    : (this.cropEnabled() ? '拖出裁剪框 / 透视 / 变形' : (this.docId === 0 ? '请先打开图片' : '正在处理'))))))
               .fontSize(9)
               .fontColor(FX_TEXT_MUTED)
               .layoutWeight(1)
@@ -10226,6 +12027,40 @@ struct Index {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .width('100%')
+
+          // Warp 预设样式与弯曲强度（对标 Compositor 1.9.4/5）。
+          if (this.cropWarp) {
+            Column({ space: 6 }) {
+              Text('变形样式').fontSize(9).fontColor(FX_TEXT_MUTED)
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(WARP_STYLE_OPTIONS, (option: WarpStyleOption) => {
+                  Text(option.label)
+                    .fontSize(9)
+                    .fontColor(this.warpStyle === option.value ? '#0b1220' : FX_TEXT)
+                    .height(24)
+                    .padding({ left: 7, right: 7 })
+                    .backgroundColor(this.warpStyle === option.value ? COLOR_LAYER_ACCENT : FX_GROUP_BG)
+                    .borderRadius(5)
+                    .onClick(() => {
+                      this.warpStyle = option.value;
+                    })
+                }, (option: WarpStyleOption) => option.value)
+              }
+              .width('100%')
+              Row({ space: 8 }) {
+                Text('弯曲').fontSize(9).fontColor(FX_TEXT_MUTED).width(30)
+                Slider({ value: this.warpBend, min: -100, max: 100, step: 1 })
+                  .layoutWeight(1)
+                  .onChange((value: number) => {
+                    this.warpBend = value;
+                  })
+                Text(Math.round(this.warpBend).toString()).fontSize(9).fontColor(FX_TEXT_MUTED).width(30)
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .margin({ top: 6 })
+          }
 
           // 宽高比锁定（对标 GIMP / ImageToolbox）：选择后拖拽保持比例。
           if (this.cropMode) {
@@ -10940,6 +12775,7 @@ struct Index {
               .layoutWeight(1)
               .onChange((val: number) => {
                 this.cutoutTolerance = val;
+                this.scheduleCutoutPreview();
               })
             }
             Row({ space: 8 }) {
@@ -10960,8 +12796,14 @@ struct Index {
               .layoutWeight(1)
               .onChange((val: number) => {
                 this.cutoutFeather = val;
+                this.scheduleCutoutPreview();
               })
             }
+            Text('拖动滑杆实时预览 · 点画布可换种子点')
+              .fontSize(9)
+              .fontColor('#6f8aa6')
+              .margin({ top: 2 })
+
             Row({ space: 6 }) {
               Button('应用抠图')
                 .fontSize(11)
@@ -11057,6 +12899,39 @@ struct Index {
       }
       .width('100%')
       .margin({ top: 8, bottom: 6 })
+
+      // 外部照片填入选中像素图层：适应 / 铺满 / 拉伸三种放置方式。
+      Row({ space: 6 }) {
+        Text('照片')
+          .fontSize(11)
+          .fontColor('#9fb3c8')
+          .width(34)
+        Button('填入照片')
+          .fontSize(11)
+          .height(28)
+          .backgroundColor('#22303f')
+          .fontColor(this.docId !== 0 && this.selectedLayerId !== 0 && !this.busy ? '#9fc4ff' : '#55606d')
+          .borderRadius(6)
+          .layoutWeight(1)
+          .enabled(this.docId !== 0 && this.selectedLayerId !== 0 && !this.busy)
+          .onClick(() => {
+            this.fillSelectedLayerFromPhoto();
+          })
+        ForEach(PHOTO_FIT_OPTIONS, (option: PhotoFitOption) => {
+          Button(option.label)
+            .fontSize(11)
+            .height(28)
+            .width(44)
+            .backgroundColor(this.photoFit === option.value ? '#2b6cf6' : '#22303f')
+            .fontColor(this.photoFit === option.value ? '#ffffff' : '#9fc4ff')
+            .borderRadius(6)
+            .onClick(() => {
+              this.photoFit = option.value;
+            })
+        }, (option: PhotoFitOption) => option.value)
+      }
+      .width('100%')
+      .margin({ bottom: 6 })
 
       // 批量操作（S1 §4）：仅多选模式且已勾选时渲染；未进入多选或未勾选时整行不出现（不做禁用占位）。
       if (this.multiSelectMode && this.multiSelected.length > 0) {
@@ -12133,6 +14008,30 @@ struct Index {
         .width(44)
       Slider({ value: this.fxDraftValue(name), min: min, max: max, step: 1 })
         .layoutWeight(1)
+        .focusable(true)
+        .onKeyEvent((event: KeyEvent) => {
+          if (event.type !== KeyType.Down) {
+            return false;
+          }
+          let delta: number = 0;
+          if (event.keyCode === KeyCode.KEYCODE_DPAD_LEFT || event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
+            delta = -1;
+          } else if (event.keyCode === KeyCode.KEYCODE_DPAD_RIGHT || event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
+            delta = 1;
+          }
+          if (delta === 0) {
+            return false;
+          }
+          let next: number = Math.round(this.fxDraftValue(name)) + delta;
+          if (next < min) {
+            next = min;
+          }
+          if (next > max) {
+            next = max;
+          }
+          this.fxOnSlider(name, next, SliderChangeMode.Click);
+          return true;
+        })
         .onChange((value: number, mode: SliderChangeMode) => {
           this.fxOnSlider(name, value, mode);
         })
@@ -12710,6 +14609,54 @@ struct Index {
       .width('100%')
       .margin({ top: 6 })
 
+      // CMP-SELECT@1：Expand/Contract/Border 共享 amount（对标 Compositor 1.6.4）。
+      Row({ space: 8 }) {
+        Text('数量')
+          .fontSize(11)
+          .fontColor('#8ee9df')
+          .width(40)
+        Slider({ value: this.selectionMorphAmount, min: 1, max: 100, step: 1 })
+          .layoutWeight(1)
+          .onChange((value: number, _mode: SliderChangeMode) => {
+            this.selectionMorphAmount = value;
+          })
+        Text(Math.round(this.selectionMorphAmount) + 'px')
+          .fontSize(11)
+          .fontColor('#8ee9df')
+          .width(38)
+      }
+      .width('100%')
+      .margin({ top: 6 })
+
+      Row({ space: 8 }) {
+        Button('扩展')
+          .fontSize(11)
+          .height(28)
+          .layoutWeight(1)
+          .backgroundColor('#1e6b62')
+          .fontColor('#e2fff9')
+          .borderRadius(7)
+          .onClick(() => { this.applySelectionMorph('expand'); })
+        Button('收缩')
+          .fontSize(11)
+          .height(28)
+          .layoutWeight(1)
+          .backgroundColor('#1e6b62')
+          .fontColor('#e2fff9')
+          .borderRadius(7)
+          .onClick(() => { this.applySelectionMorph('contract'); })
+        Button('边界')
+          .fontSize(11)
+          .height(28)
+          .layoutWeight(1)
+          .backgroundColor('#1e6b62')
+          .fontColor('#e2fff9')
+          .borderRadius(7)
+          .onClick(() => { this.applySelectionMorph('border'); })
+      }
+      .width('100%')
+      .margin({ top: 6 })
+
       if (this.selectionKind === 'wand' && this.tool === 'select') {
         Row({ space: 8 }) {
           Text('容差')
@@ -12734,9 +14681,68 @@ struct Index {
         this.SelectAction('全选', 'all')
         this.SelectAction('取消', 'none')
         this.SelectAction('反选', 'invert')
+        Button('内容识别填充')
+          .fontSize(10)
+          .height(28)
+          .padding({ left: 8, right: 8 })
+          .backgroundColor(this.selectionActive && this.canFilter() ? COLOR_SELECT_ACCENT : FX_GROUP_BG)
+          .fontColor(this.selectionActive && this.canFilter() ? '#0b1220' : FX_DISABLED)
+          .borderRadius(6)
+          .enabled(this.selectionActive && this.canFilter() && !this.busy)
+          .onClick(() => {
+            this.contentAwareFill();
+          })
       }
       .width('100%')
       .margin({ top: 8 })
+      Row({ space: 6 }) {
+        Button(this.cafBrushMode ? '退出笔刷' : '采样笔刷')
+          .fontSize(10)
+          .height(28)
+          .padding({ left: 8, right: 8 })
+          .backgroundColor(this.cafBrushMode ? COLOR_SELECT_ACCENT : FX_GROUP_BG)
+          .fontColor(this.cafBrushMode ? '#0b1220' : FX_DISABLED)
+          .borderRadius(6)
+          .enabled(this.selectionActive && this.canFilter() && !this.busy)
+          .onClick(() => {
+            this.toggleCafBrush();
+          })
+        Button(this.cafBrushAdd ? '加采样' : '减采样')
+          .fontSize(10)
+          .height(28)
+          .padding({ left: 8, right: 8 })
+          .backgroundColor(FX_GROUP_BG)
+          .fontColor(this.cafBrushMode ? FX_TEXT : FX_DISABLED)
+          .borderRadius(6)
+          .enabled(this.cafBrushMode)
+          .onClick(() => {
+            this.cafBrushAdd = !this.cafBrushAdd;
+          })
+        Button('清除采样')
+          .fontSize(10)
+          .height(28)
+          .padding({ left: 8, right: 8 })
+          .backgroundColor(FX_GROUP_BG)
+          .fontColor(this.cafStrokes.length > 0 ? FX_TEXT : FX_DISABLED)
+          .borderRadius(6)
+          .enabled(this.cafStrokes.length > 0)
+          .onClick(() => {
+            this.clearCafStrokes();
+          })
+      }
+      .width('100%')
+      if (this.cafBrushMode) {
+        Row({ space: 8 }) {
+          Text('笔刷').fontSize(9).fontColor(FX_TEXT_MUTED).width(30)
+          Slider({ value: this.cafBrushSize, min: 4, max: 300, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number) => {
+              this.cafBrushSize = value;
+            })
+          Text(Math.round(this.cafBrushSize).toString()).fontSize(9).fontColor(FX_TEXT_MUTED).width(34)
+        }
+        .width('100%')
+      }
 
       Text(this.selectionActive ? '选区 ' + Math.abs(this.selX1 - this.selX0) + ' × ' + Math.abs(this.selY1 - this.selY0) + ' px · 画笔与滤镜仅作用于选区内' : '未选择区域：效果作用于整幅图像')
         .fontSize(10)
@@ -12766,15 +14772,23 @@ struct Index {
 
   @Builder
   FilterChip(def: FilterDef) {
-    Text(def.label)
+    Text((this.filterManageMode && this.isFilterHidden(def.id) ? '隐藏·' : '') + def.label)
       .fontSize(10)
-      .fontColor(this.filterKind === def.id ? '#2a0b18' : '#f7b7d2')
+      .fontColor(this.filterManageMode
+        ? (this.isFilterHidden(def.id) ? '#9d6b80' : '#f7b7d2')
+        : (this.filterKind === def.id ? '#2a0b18' : '#f7b7d2'))
       .height(26)
       .padding({ left: 8, right: 8 })
-      .backgroundColor(this.filterKind === def.id ? COLOR_FILTER_ACCENT : '#4a1a30')
+      .backgroundColor(this.filterManageMode
+        ? (this.isFilterHidden(def.id) ? '#2a1a22' : '#4a1a30')
+        : (this.filterKind === def.id ? COLOR_FILTER_ACCENT : '#4a1a30'))
       .borderRadius(6)
       .onClick(() => {
-        this.filterKind = def.id;
+        if (this.filterManageMode) {
+          this.toggleFilterHidden(def.id);
+        } else {
+          this.filterKind = def.id;
+        }
       })
   }
 
@@ -12785,12 +14799,35 @@ struct Index {
         .fontSize(10)
         .fontColor('#f0a8c6')
         .width(52)
-      Slider({ value: this.filterParamValue(param), min: param.min, max: param.max, step: param.step })
+      Slider({
+        value: wholeStepDomain(param.min, param.max, param.step, this.filterParamValue(param)).viewValue,
+        min: wholeStepDomain(param.min, param.max, param.step, this.filterParamValue(param)).viewMin,
+        max: wholeStepDomain(param.min, param.max, param.step, this.filterParamValue(param)).viewMax,
+        step: 1
+      })
         .layoutWeight(1)
-        .onChange((value: number, _mode: SliderChangeMode) => {
-          this.setFilterParam(param, value);
+        .focusable(true)
+        .onKeyEvent((event: KeyEvent) => {
+          if (event.type !== KeyType.Down) {
+            return false;
+          }
+          if (event.keyCode === KeyCode.KEYCODE_DPAD_LEFT || event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
+            this.stepFilterParam(param, -1);
+            return true;
+          }
+          if (event.keyCode === KeyCode.KEYCODE_DPAD_RIGHT || event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
+            this.stepFilterParam(param, 1);
+            return true;
+          }
+          return false;
         })
-      Text((Math.round(this.filterParamValue(param) * 10) / 10).toString())
+        .onChange((value: number, mode: SliderChangeMode) => {
+          this.filterBeginHistory(mode);
+          this.setFilterParam(param, wholeStepValue(value,
+            wholeStepDomain(param.min, param.max, param.step, this.filterParamValue(param)).scale));
+          this.filterEndHistory(mode);
+        })
+      Text(wholeStepDomain(param.min, param.max, param.step, this.filterParamValue(param)).text)
         .fontSize(10)
         .fontColor('#f0a8c6')
         .width(46)
@@ -12834,12 +14871,34 @@ struct Index {
         .fontSize(10)
         .fontColor('#f0a8c6')
         .width(52)
-      Slider({ value: this.galleryParamValue(param), min: param.min, max: param.max, step: param.step })
+      Slider({
+        value: wholeStepDomain(param.min, param.max, param.step, this.galleryParamValue(param)).viewValue,
+        min: wholeStepDomain(param.min, param.max, param.step, this.galleryParamValue(param)).viewMin,
+        max: wholeStepDomain(param.min, param.max, param.step, this.galleryParamValue(param)).viewMax,
+        step: 1
+      })
         .layoutWeight(1)
-        .onChange((value: number, _mode: SliderChangeMode) => {
-          this.setGalleryParam(param, value);
+        .focusable(true)
+        .onKeyEvent((event: KeyEvent) => {
+          if (event.type !== KeyType.Down) {
+            return false;
+          }
+          if (event.keyCode === KeyCode.KEYCODE_DPAD_LEFT || event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
+            this.stepGalleryParam(param, -1);
+            return true;
+          }
+          if (event.keyCode === KeyCode.KEYCODE_DPAD_RIGHT || event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
+            this.stepGalleryParam(param, 1);
+            return true;
+          }
+          return false;
         })
-      Text(this.galleryParamText(param))
+        .onChange((value: number, _mode: SliderChangeMode) => {
+          this.setGalleryParam(param, wholeStepValue(value,
+            wholeStepDomain(param.min, param.max, param.step, this.galleryParamValue(param)).scale));
+        })
+      Text(param.choices.length > 0 ? this.galleryParamText(param) :
+        wholeStepDomain(param.min, param.max, param.step, this.galleryParamValue(param)).text)
         .fontSize(10)
         .fontColor('#f0a8c6')
         .width(46)
@@ -12861,17 +14920,49 @@ struct Index {
           .fontSize(14)
           .fontWeight(FontWeight.Bold)
           .fontColor('#ffe4f0')
-        Text((this.filterKind === 'filterGallery' ? '画廊 47 预设 · ' : '61 种 · ') + this.filterLabel())
+        Text((this.filterKind === 'filterGallery' ? '画廊 47 预设 · ' : (this.visibleFilterCount() + ' 种 · ')) + this.filterLabel())
           .fontSize(10)
           .fontColor('#c98aa8')
           .layoutWeight(1)
+        Button(this.filterManageMode ? '完成' : '管理')
+          .fontSize(10)
+          .height(24)
+          .padding({ left: 10, right: 10 })
+          .backgroundColor(this.filterManageMode ? COLOR_FILTER_ACCENT : '#4a1a30')
+          .fontColor(this.filterManageMode ? '#2a0b18' : '#f7b7d2')
+          .borderRadius(6)
+          .onClick(() => {
+            this.toggleFilterManageMode();
+          })
       }
       .width('100%')
       .margin({ bottom: 10 })
 
+      if (this.filterManageMode) {
+        Row({ space: 8 }) {
+          Text('点按滤镜隐藏或恢复；隐藏后不在列表展示')
+            .fontSize(9)
+            .fontColor('#c98aa8')
+            .layoutWeight(1)
+          Button('全部显示')
+            .fontSize(10)
+            .height(24)
+            .padding({ left: 8, right: 8 })
+            .backgroundColor('#4a1a30')
+            .fontColor(this.hiddenFilterIds.length > 0 ? '#ffe4f0' : '#9d6b80')
+            .borderRadius(6)
+            .enabled(this.hiddenFilterIds.length > 0)
+            .onClick(() => {
+              this.resetHiddenFilters();
+            })
+        }
+        .width('100%')
+        .margin({ bottom: 6 })
+      }
+
       // 1.3.2：六组分类，组内滤镜芯片可滚动，避免旧版固定 10 个按钮的天花板。
       Flex({ wrap: FlexWrap.Wrap }) {
-        ForEach(FILTER_GROUPS, (group: string) => {
+        ForEach(this.filterGroupList(), (group: string) => {
           this.FilterGroupChip(group)
         }, (group: string) => group)
       }
@@ -12879,7 +14970,7 @@ struct Index {
 
       Scroll() {
         Flex({ wrap: FlexWrap.Wrap }) {
-          ForEach(filtersInGroup(this.filterGroup), (def: FilterDef) => {
+          ForEach(this.filterGroupFilters(this.filterGroup), (def: FilterDef) => {
             this.FilterChip(def)
           }, (def: FilterDef) => def.id)
         }
@@ -12892,6 +14983,40 @@ struct Index {
       ForEach(this.currentFilterDef().params, (param: FilterParamDef) => {
         this.FilterParam(param)
       }, (param: FilterParamDef) => param.key + '|' + this.filterParamValue(param))
+
+      // CMP-193@2/@3：中心十字定位 + 面板局部撤销/重做（对标 Compositor 1.9.3）。
+      Row({ space: 8 }) {
+        if (this.filterSupportsCenter()) {
+          Button(this.filterPickCenter ? '取消十字定位' : '十字定位中心')
+            .fontSize(10)
+            .height(26)
+            .layoutWeight(1)
+            .backgroundColor(this.filterPickCenter ? COLOR_FILTER_ACCENT : '#4a1a30')
+            .fontColor(this.filterPickCenter ? '#2a0b18' : '#f0a8c6')
+            .borderRadius(6)
+            .onClick(() => { this.toggleFilterPickCenter(); })
+        }
+        Button('↶ 撤销参数')
+          .fontSize(10)
+          .height(26)
+          .layoutWeight(1)
+          .backgroundColor('#4a1a30')
+          .fontColor(this.filterUndoCount > 0 ? '#ffe4f0' : '#9d6b80')
+          .borderRadius(6)
+          .enabled(this.filterUndoCount > 0)
+          .onClick(() => { this.filterUndo(); })
+        Button('↷ 重做参数')
+          .fontSize(10)
+          .height(26)
+          .layoutWeight(1)
+          .backgroundColor('#4a1a30')
+          .fontColor(this.filterRedoCount > 0 ? '#ffe4f0' : '#9d6b80')
+          .borderRadius(6)
+          .enabled(this.filterRedoCount > 0)
+          .onClick(() => { this.filterRedo(); })
+      }
+      .width('100%')
+      .margin({ top: 8 })
 
       if (this.filterKind === 'filterGallery') {
         // 47 种 Filter Gallery 预设：两层芯片（分类 → 预设）+ 预设自己的参数滑杆。
@@ -13270,6 +15395,211 @@ struct Index {
   }
 
   @Builder
+  StickerChip(def: StickerDef) {
+    Column({ space: 2 }) {
+      Text(def.glyph)
+        .fontSize(20)
+        .fontColor('#ffd1e6')
+      Text(def.label)
+        .fontSize(9)
+        .fontColor('#e7b8cc')
+    }
+    .width(52)
+    .height(48)
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor('#3b2433')
+    .borderRadius(9)
+    .margin({ right: 6, bottom: 6 })
+    .onClick(() => {
+      this.addSticker(def.id);
+    })
+  }
+
+  @Builder
+  StickerCard() {
+    Column() {
+      Row({ space: 8 }) {
+        Column()
+          .width(4)
+          .height(18)
+          .backgroundColor(COLOR_STICKER_ACCENT)
+          .borderRadius(2)
+        Text('贴纸')
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#ffe4ef')
+        Text('矢量 · 缩放不糊')
+          .fontSize(10)
+          .fontColor('#c98fa8')
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .margin({ bottom: 8 })
+
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(this.stickerCatalog(), (def: StickerDef) => {
+          this.StickerChip(def)
+        }, (def: StickerDef) => def.id)
+      }
+      .width('100%')
+
+      Text('点击添加为矢量图层，再用「变换」调整位置/大小/角度')
+        .fontSize(9)
+        .fontColor('#b07d93')
+        .margin({ top: 2 })
+    }
+    .width('100%')
+    .padding(12)
+    .backgroundColor(COLOR_STICKER_CARD)
+    .borderRadius(14)
+    .border({ width: { left: 4 }, color: COLOR_STICKER_ACCENT })
+  }
+
+  @Builder
+  CollageTemplateChip(def: CollageTemplate) {
+    Text(def.label)
+      .fontSize(10)
+      .fontColor(this.collageTemplate === def.id ? '#061a24' : '#9fd8ef')
+      .height(26)
+      .padding({ left: 9, right: 9 })
+      .backgroundColor(this.collageTemplate === def.id ? COLOR_COLLAGE_ACCENT : '#223641')
+      .borderRadius(7)
+      .margin({ right: 6, bottom: 6 })
+      .onClick(() => {
+        if (!this.busy) {
+          this.collageTemplate = def.id;
+        }
+      })
+  }
+
+  @Builder
+  CollageCard() {
+    Column() {
+      Row({ space: 8 }) {
+        Column()
+          .width(4)
+          .height(18)
+          .backgroundColor(COLOR_COLLAGE_ACCENT)
+          .borderRadius(2)
+        Text('拼图')
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#dcf6ff')
+        Text(this.collageTemplateDef().label + ' · 2048²')
+          .fontSize(10)
+          .fontColor('#7fb8cc')
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .margin({ bottom: 8 })
+
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(this.collageTemplates(), (def: CollageTemplate) => {
+          this.CollageTemplateChip(def)
+        }, (def: CollageTemplate) => def.id)
+      }
+      .width('100%')
+
+      Button(this.busy ? '处理中…' : '选择图片并拼图')
+        .fontSize(12)
+        .height(32)
+        .width('100%')
+        .backgroundColor(COLOR_COLLAGE_ACCENT)
+        .fontColor('#061a24')
+        .borderRadius(8)
+        .enabled(!this.busy)
+        .margin({ top: 2 })
+        .onClick(() => {
+          this.createCollage();
+        })
+
+      Text('按模板自动裁切填满，白底留缝 · 全程本地')
+        .fontSize(9)
+        .fontColor('#72a4b8')
+        .margin({ top: 6 })
+    }
+    .width('100%')
+    .padding(12)
+    .backgroundColor(COLOR_COLLAGE_CARD)
+    .borderRadius(14)
+    .border({ width: { left: 4 }, color: COLOR_COLLAGE_ACCENT })
+  }
+
+  @Builder
+  BorderChip(def: BorderPreset) {
+    Text(def.label)
+      .fontSize(10)
+      .fontColor(this.borderColorId === def.id ? '#16220d' : '#b7d69a')
+      .height(26)
+      .padding({ left: 11, right: 11 })
+      .backgroundColor(this.borderColorId === def.id ? COLOR_BORDER_ACCENT : '#2b3a2c')
+      .borderRadius(7)
+      .margin({ right: 6, bottom: 6 })
+      .onClick(() => {
+        this.borderColorId = def.id;
+      })
+  }
+
+  @Builder
+  BorderCard() {
+    Column() {
+      Row({ space: 8 }) {
+        Column()
+          .width(4)
+          .height(18)
+          .backgroundColor(COLOR_BORDER_ACCENT)
+          .borderRadius(2)
+        Text('边框')
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#eaffd6')
+        Text('矢量描边 · 不损画质')
+          .fontSize(10)
+          .fontColor('#9fbd8a')
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .margin({ bottom: 8 })
+
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(this.borderPresets(), (def: BorderPreset) => {
+          this.BorderChip(def)
+        }, (def: BorderPreset) => def.id)
+      }
+      .width('100%')
+
+      Row({ space: 8 }) {
+        Text('宽度').fontSize(11).fontColor('#b7d69a').width(34)
+        Slider({ value: this.borderStrokeWidth, min: 8, max: 240, step: 2 })
+          .layoutWeight(1)
+          .onChange((value: number) => {
+            this.borderStrokeWidth = value;
+          })
+        Text(Math.round(this.borderStrokeWidth).toString()).fontSize(10).fontColor('#b7d69a').width(28)
+      }
+      .width('100%')
+      .margin({ top: 4 })
+
+      Button('添加边框')
+        .fontSize(12)
+        .height(30)
+        .width('100%')
+        .backgroundColor(COLOR_BORDER_ACCENT)
+        .fontColor('#16220d')
+        .borderRadius(8)
+        .margin({ top: 6 })
+        .onClick(() => {
+          this.addBorder();
+        })
+    }
+    .width('100%')
+    .padding(12)
+    .backgroundColor(COLOR_BORDER_CARD)
+    .borderRadius(14)
+    .border({ width: { left: 4 }, color: COLOR_BORDER_ACCENT })
+  }
+
+  @Builder
   AdjustmentCard() {
     Column() {
       Row({ space: 8 }) {
@@ -13399,11 +15729,26 @@ struct Index {
           Text('色相').fontSize(11).fontColor('#b9a9e0').width(52)
           Slider({ value: this.hslFieldValue('hue'), min: -180, max: 180, step: 1 })
             .layoutWeight(1)
+            .focusable(true)
+            .onKeyEvent((event: KeyEvent) => {
+              if (event.type !== KeyType.Down) { return false; }
+              if (event.keyCode === KeyCode.KEYCODE_DPAD_LEFT || event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
+                this.stepHslField('hue', -1, -180, 180);
+                return true;
+              }
+              if (event.keyCode === KeyCode.KEYCODE_DPAD_RIGHT || event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
+                this.stepHslField('hue', 1, -180, 180);
+                return true;
+              }
+              return false;
+            })
             .onChange((value: number, mode: SliderChangeMode) => {
+              this.hslBeginHistory(mode);
               this.setHslField('hue', value);
               if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
                 this.commitHueSaturation();
               }
+              this.hslEndHistory(mode);
             })
           Text(Math.round(this.hslFieldValue('hue')).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
         }.width('100%').margin({ top: 6 })
@@ -13411,11 +15756,26 @@ struct Index {
           Text('饱和度').fontSize(11).fontColor('#b9a9e0').width(52)
           Slider({ value: this.hslFieldValue('saturation'), min: -100, max: 100, step: 1 })
             .layoutWeight(1)
+            .focusable(true)
+            .onKeyEvent((event: KeyEvent) => {
+              if (event.type !== KeyType.Down) { return false; }
+              if (event.keyCode === KeyCode.KEYCODE_DPAD_LEFT || event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
+                this.stepHslField('saturation', -1, -100, 100);
+                return true;
+              }
+              if (event.keyCode === KeyCode.KEYCODE_DPAD_RIGHT || event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
+                this.stepHslField('saturation', 1, -100, 100);
+                return true;
+              }
+              return false;
+            })
             .onChange((value: number, mode: SliderChangeMode) => {
+              this.hslBeginHistory(mode);
               this.setHslField('saturation', value);
               if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
                 this.commitHueSaturation();
               }
+              this.hslEndHistory(mode);
             })
           Text(Math.round(this.hslFieldValue('saturation')).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
         }.width('100%')
@@ -13423,14 +15783,49 @@ struct Index {
           Text('明度').fontSize(11).fontColor('#b9a9e0').width(52)
           Slider({ value: this.hslFieldValue('lightness'), min: -100, max: 100, step: 1 })
             .layoutWeight(1)
+            .focusable(true)
+            .onKeyEvent((event: KeyEvent) => {
+              if (event.type !== KeyType.Down) { return false; }
+              if (event.keyCode === KeyCode.KEYCODE_DPAD_LEFT || event.keyCode === KeyCode.KEYCODE_DPAD_DOWN) {
+                this.stepHslField('lightness', -1, -100, 100);
+                return true;
+              }
+              if (event.keyCode === KeyCode.KEYCODE_DPAD_RIGHT || event.keyCode === KeyCode.KEYCODE_DPAD_UP) {
+                this.stepHslField('lightness', 1, -100, 100);
+                return true;
+              }
+              return false;
+            })
             .onChange((value: number, mode: SliderChangeMode) => {
+              this.hslBeginHistory(mode);
               this.setHslField('lightness', value);
               if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
                 this.commitHueSaturation();
               }
+              this.hslEndHistory(mode);
             })
           Text(Math.round(this.hslFieldValue('lightness')).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
         }.width('100%')
+        Row({ space: 8 }) {
+          Button('↶ 撤销参数')
+            .fontSize(10)
+            .height(26)
+            .layoutWeight(1)
+            .backgroundColor('#332a4a')
+            .fontColor(this.hslUndoCount > 0 ? '#d7c8ff' : '#6f6488')
+            .borderRadius(6)
+            .enabled(this.hslUndoCount > 0)
+            .onClick(() => { this.hslUndo(); })
+          Button('↷ 重做参数')
+            .fontSize(10)
+            .height(26)
+            .layoutWeight(1)
+            .backgroundColor('#332a4a')
+            .fontColor(this.hslRedoCount > 0 ? '#d7c8ff' : '#6f6488')
+            .borderRadius(6)
+            .enabled(this.hslRedoCount > 0)
+            .onClick(() => { this.hslRedo(); })
+        }.width('100%').margin({ top: 8 })
       } else if (this.adjust.type === 'posterize') {
         Row({ space: 8 }) {
           Text('色阶').fontSize(11).fontColor('#b9a9e0').width(52)
@@ -13493,6 +15888,49 @@ struct Index {
         this.ColorBalanceSlider('亮青红', 'highlights', 0)
         this.ColorBalanceSlider('亮洋绿', 'highlights', 1)
         this.ColorBalanceSlider('亮黄蓝', 'highlights', 2)
+      } else if (this.adjust.type === 'vignette') {
+        Text('正数压暗边缘，负数提亮；中点越大暗角越向内')
+          .fontSize(10).fontColor('#8d7bb5').margin({ bottom: 4 })
+        Row({ space: 8 }) {
+          Text('数量').fontSize(11).fontColor('#b9a9e0').width(52)
+          Slider({ value: this.adjust.amount ?? 0, min: -100, max: 100, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, mode: SliderChangeMode) => {
+              this.adjust = this.adjustWith({ amount: value });
+              if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) { this.commitVignette(); }
+            })
+          Text(Math.round(this.adjust.amount ?? 0).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+        }.width('100%')
+        Row({ space: 8 }) {
+          Text('中点').fontSize(11).fontColor('#b9a9e0').width(52)
+          Slider({ value: this.adjust.midpoint ?? 50, min: 0, max: 100, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, mode: SliderChangeMode) => {
+              this.adjust = this.adjustWith({ midpoint: value });
+              if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) { this.commitVignette(); }
+            })
+          Text(Math.round(this.adjust.midpoint ?? 50).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+        }.width('100%')
+        Row({ space: 8 }) {
+          Text('圆度').fontSize(11).fontColor('#b9a9e0').width(52)
+          Slider({ value: this.adjust.roundness ?? 0, min: -100, max: 100, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, mode: SliderChangeMode) => {
+              this.adjust = this.adjustWith({ roundness: value });
+              if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) { this.commitVignette(); }
+            })
+          Text(Math.round(this.adjust.roundness ?? 0).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+        }.width('100%')
+        Row({ space: 8 }) {
+          Text('羽化').fontSize(11).fontColor('#b9a9e0').width(52)
+          Slider({ value: this.adjust.feather ?? 50, min: 0, max: 100, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, mode: SliderChangeMode) => {
+              this.adjust = this.adjustWith({ feather: value });
+              if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) { this.commitVignette(); }
+            })
+          Text(Math.round(this.adjust.feather ?? 50).toString()).fontSize(11).fontColor('#b9a9e0').width(34)
+        }.width('100%')
       } else if (this.adjust.type === 'channelMixer') {
         Text('行为输出通道，列为输入贡献，−100…100').fontSize(10).fontColor('#8d7bb5').margin({ bottom: 4 })
         this.ChannelMixerSlider('R→R', 0, 0)
@@ -13637,6 +16075,7 @@ struct Index {
         this.AdjustButton('色相/饱和', 'hueSaturation')
         this.AdjustButton('白平衡', 'whiteBalance')
         this.AdjustButton('色彩平衡', 'colorBalance')
+        this.AdjustButton('暗角', 'vignette')
         this.AdjustButton('通道混合器', 'channelMixer')
         this.AdjustButton('照片滤镜', 'photoFilter')
         this.AdjustButton('黑白', 'blackWhite')
@@ -14205,6 +16644,27 @@ struct Index {
         .width('100%')
         .margin({ top: 8 })
       }
+
+      Row({ space: 4 }) {
+        Text('尺寸')
+          .fontSize(11)
+          .fontColor('#9fd8bb')
+          .width(34)
+        Flex({ wrap: FlexWrap.Wrap }) {
+          this.ExportSizeChip('原始', 0)
+          this.ExportSizeChip('2048', 2048)
+          this.ExportSizeChip('1080', 1080)
+          this.ExportSizeChip('720', 720)
+        }
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .margin({ top: 8 })
+
+      Text(this.exportFormat === 'psd' || this.exportFormat === 'psb' ? 'PSD/PSB 保存文档，仅原尺寸' : this.exportSizeLabel())
+        .fontSize(9)
+        .fontColor('#6f9e86')
+        .margin({ top: 4 })
     }
     .width('100%')
     .padding(12)
@@ -14418,6 +16878,9 @@ struct Index {
         this.ShapeCard()
         this.PenCard()
         this.TypeCard()
+        this.StickerCard()
+        this.CollageCard()
+        this.BorderCard()
         this.AdjustmentCard()
         this.HistogramCard()
         this.InfoCard()
@@ -14566,9 +17029,67 @@ struct Index {
     .height('100%')
     .backgroundColor(COLOR_ROOT)
   }
+  private clearCutoutPreview(): void {
+    this.cutoutPreviewGeneration++;
+    if (this.cutoutPreviewTimer !== 0) {
+      clearTimeout(this.cutoutPreviewTimer);
+      this.cutoutPreviewTimer = 0;
+    }
+    const old = this.cutoutPreviewMap;
+    this.cutoutPreviewMap = undefined;
+    if (old !== undefined) {
+      old.release();
+    }
+  }
+
+  /** 滑杆连续拖动时防抖，最后一次参数胜出。 */
+  private scheduleCutoutPreview(): void {
+    if (this.docId === 0 || this.selectedLayerId === 0 || !this.cutoutMode) {
+      return;
+    }
+    if (this.cutoutPreviewTimer !== 0) {
+      clearTimeout(this.cutoutPreviewTimer);
+    }
+    this.cutoutPreviewTimer = setTimeout(() => {
+      this.cutoutPreviewTimer = 0;
+      this.refreshCutoutPreview();
+    }, 120);
+  }
+
+  /** 实时预览走独立 ABI：在文档副本上算蒙版，不改原文档、不进撤销栈。 */
+  private async refreshCutoutPreview(): Promise<void> {
+    if (this.docId === 0 || this.selectedLayerId === 0 || !this.cutoutMode) {
+      return;
+    }
+    const token = ++this.cutoutPreviewGeneration;
+    try {
+      const png = await Engine.previewCutout(
+        this.docId, this.selectedLayerId, this.cutoutSeedX, this.cutoutSeedY,
+        this.cutoutTolerance, this.cutoutFeather
+      );
+      if (token !== this.cutoutPreviewGeneration || !this.cutoutMode) {
+        return;
+      }
+      const source = image.createImageSource(png);
+      const next = await source.createPixelMap();
+      source.release();
+      const old = this.cutoutPreviewMap;
+      this.cutoutPreviewMap = next;
+      if (old !== undefined) {
+        old.release();
+      }
+      this.status = '抠图预览已更新 · 容差 ' + Math.round(this.cutoutTolerance) + ' / 羽化 ' + Math.round(this.cutoutFeather);
+    } catch (err) {
+      if (token === this.cutoutPreviewGeneration) {
+        this.status = '抠图预览失败：' + this.messageOf(err as Object);
+      }
+    }
+  }
+
   // 传统抠图处理（M7）
   private async cutoutApply(): Promise<void> {
     if (this.docId === 0 || this.selectedLayerId === 0) return;
+    this.clearCutoutPreview();
     this.busy = true;
     this.status = '抠图处理中…';
     try {
@@ -14599,11 +17120,13 @@ struct Index {
     this.cutoutSeedX = x;
     this.cutoutSeedY = y;
     this.status = '种子点 (' + Math.round(x) + ', ' + Math.round(y) + ') 已设置';
+    this.scheduleCutoutPreview();
   }
 
   // 取消抠图模式
   private cancelCutout(): void {
     this.cutoutMode = false;
+    this.clearCutoutPreview();
     this.status = '已取消抠图';
   }
 
