@@ -236,13 +236,17 @@ pub(crate) fn composite_clipped_individually(layer: &Layer, clipped: &[Layer], b
     if clip.len() != n {
         return;
     }
+    // A fully covered result never mixes with the previous backdrop (#21521).
+    let needs_mix = clip.iter().any(|&k| k < 1.0);
     for c in clipped.iter().filter(|c| c.visible) {
-        let before = backdrop.clone();
+        let before = needs_mix.then(|| backdrop.clone());
         let t = knockout_target(c, floor.as_ref(), rect, cx, Scope { root: false, ..scope });
         composite_layer(c, &[], backdrop, cx, t.as_deref(), scope);
-        for ((p, b), k) in backdrop.px.iter_mut().zip(&before.px).zip(&clip) {
-            if *k < 1.0 {
-                *p = mix(*b, *p, k.max(0.0));
+        if let Some(before) = before {
+            for ((p, b), k) in backdrop.px.iter_mut().zip(&before.px).zip(&clip) {
+                if *k < 1.0 {
+                    *p = mix(*b, *p, k.max(0.0));
+                }
             }
         }
     }
