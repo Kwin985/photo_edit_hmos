@@ -666,7 +666,7 @@ export default function engineTest() {
     });
 
     it('allFilterCatalogEntriesApply', 0, async () => {
-      // 1.3.2 滤镜目录契约：61 个 serde tag 的默认值必须全部能在真机通过 pc_filter_apply，
+      // 1.3.2 滤镜目录契约：62 个 serde tag 的默认值必须全部能在真机通过 pc_filter_apply，
       // 防止 UI 出现"点了报错"的假按钮。
       const created = Engine.newDocument(64, 48, 'filter-catalog');
       const docId: number = created.id;
@@ -683,6 +683,36 @@ export default function engineTest() {
           }
         }
         expect(failures.join(' | ')).assertEqual('');
+      } finally {
+        Engine.close(docId);
+      }
+    });
+
+    it('cameraRawFilterDevelopsAndRejectsInvalidCurve', 0, async () => {
+      // CMP-CAMERA-RAW@1（Compositor 2.2.1）：Camera Raw 滤镜改像素且只记一次撤销；非法点曲线 reject。
+      const docId: number = Engine.newDocument(48, 40, 'camera-raw').id;
+      try {
+        const layerId: number = Engine.info(docId).layers[0].id;
+        const before: ArrayBuffer = Engine.renderPixels(docId, 0, 0, 48, 40);
+        const rev0: number = Engine.revision(docId);
+        await Engine.filterApply(docId, layerId, JSON.stringify({
+          filter: 'cameraRaw', exposure: -0.8, contrast: 25, clarity: 20, dehaze: 15, vibrance: 25, vignetteAmount: -40
+        }));
+        expect(Engine.revision(docId) > rev0).assertTrue();
+        const after: ArrayBuffer = Engine.renderPixels(docId, 0, 0, 48, 40);
+        const a = new Uint8Array(before);
+        const b = new Uint8Array(after);
+        let diff: number = 0;
+        for (let i = 0; i < a.length; i++) {
+          if (a[i] !== b[i]) {
+            diff++;
+          }
+        }
+        expect(diff > 0).assertTrue();
+        const bad: string = await caughtMessageAsync(async () => {
+          await Engine.filterApply(docId, layerId, JSON.stringify({ filter: 'cameraRaw', pointCurve: [[10, 10]] }));
+        });
+        expect(bad.indexOf('pointCurve') >= 0).assertTrue();
       } finally {
         Engine.close(docId);
       }

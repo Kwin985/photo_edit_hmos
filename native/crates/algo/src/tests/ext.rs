@@ -77,6 +77,23 @@ fn new_filters() -> Vec<FilterParams> {
         FilterParams::Relight { angle: 45.0, elevation: 40.0, intensity: 40.0, ambient: 55.0, warmth: 0.0, softness: 25.0 },
         FilterParams::Bloom { threshold: 120.0, radius: 5.0, intensity: 80.0 },
         FilterParams::RetroPrint { dot_size: 6.0, grain: 30.0, ink_wear: 20.0, glow: 30.0, seed: 11 },
+        FilterParams::CameraRaw {
+            settings: Box::new(crate::camera_raw::CameraRaw {
+                exposure: 0.4,
+                contrast: 20.0,
+                highlights: -25.0,
+                shadows: 25.0,
+                clarity: 15.0,
+                dehaze: 15.0,
+                vibrance: 30.0,
+                saturation: 10.0,
+                sharpen_amount: 40.0,
+                noise_luminance: 20.0,
+                grain_amount: 15.0,
+                vignette_amount: -30.0,
+                ..Default::default()
+            }),
+        },
         FilterParams::ReduceNoise { strength: 6.0, preserve_details: 60.0, reduce_color_noise: 45.0, sharpen_details: 25.0, remove_jpeg_artifact: true },
         FilterParams::SmartBlur { radius: 3.0, threshold: 40.0, quality: BlurQuality::High, mode: SmartBlurMode::Normal },
         FilterParams::SmartBlur { radius: 3.0, threshold: 25.0, quality: BlurQuality::Low, mode: SmartBlurMode::OverlayEdge },

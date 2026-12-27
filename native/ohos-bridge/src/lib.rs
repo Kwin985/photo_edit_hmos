@@ -50,8 +50,10 @@ pub use crate::algo::op_cache::{OpCache, OpKey, hash_params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const MAX_UNDO: usize = 24;
-const DEFAULT_HISTORY_BUDGET: usize = 192 << 20;
+// CMP-UNDO-DEPTH@1（对标 Compositor 2.1）：撤销步数与像素预算上调；快照按 tile 写时复制，
+// 预算只约束唯一像素字节，未改动的大图层不会因步数增加而重复占用内存。
+const MAX_UNDO: usize = 64;
+const DEFAULT_HISTORY_BUDGET: usize = 256 << 20;
 static HISTORY_BUDGET: AtomicUsize = AtomicUsize::new(DEFAULT_HISTORY_BUDGET);
 const MAX_PREVIEW_SIDE: u32 = 8192;
 const MAX_RENDER_PIXELS: u64 = 16 << 20;
@@ -1440,7 +1442,7 @@ pub extern "C" fn pc_configure_memory(dir_ptr: *const u8, dir_len: usize, spill_
         let dir = String::from_utf8_lossy(dir_bytes).to_string();
         let mut warnings: Vec<String> = Vec::new();
         let spill = usize::try_from(spill_budget).unwrap_or(usize::MAX);
-        let history = if spill == 0 { DEFAULT_HISTORY_BUDGET } else { (spill / 2).clamp(64 << 20, 512 << 20) };
+        let history = if spill == 0 { DEFAULT_HISTORY_BUDGET } else { (spill / 2 + spill / 4).clamp(128 << 20, 512 << 20) };
         HISTORY_BUDGET.store(history, Ordering::Relaxed);
         let spill_dir = (!dir.is_empty() && spill > 0).then(|| std::path::PathBuf::from(&dir));
         if let Err(e) = photocraft_raster::spill::configure(spill_dir.as_deref(), spill) {
@@ -2828,6 +2830,13 @@ fn filter_apply(
             Ok(p) => p,
             Err(e) => return fail(format!("invalid filter parameters: {e}")),
         };
+        // Camera Raw's point curves are validated before the checked-filter path: its
+        // `None` fallback would otherwise turn a malformed curve into a silent no-op.
+        if let FilterParams::CameraRaw { settings } = &filter
+            && let Err(e) = settings.validate()
+        {
+            return fail(e);
+        }
         // The raw context pointer is not `Sync`, but `Interrupt::new` requires a `Sync` closure
         // because Rayon workers call it. Carry it as a `usize`; the pointer round-trips unchanged
         // and the caller keeps the context alive for the duration of the call.

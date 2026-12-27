@@ -1,5 +1,5 @@
 /**
- * 滤镜目录（1.3.2）：与 Rust `photocraft_algo::FilterParams` 的 61 个 serde tag 一一对应。
+ * 滤镜目录（1.3.2）：与 Rust `photocraft_algo::FilterParams` 的 62 个 serde tag 一一对应。
  *
  * 每个条目给出中文名、所属分组、少量可调数值参数，以及枚举/颜色/结构参数的 sane 默认值
  * （`fixed`）。UI 只渲染数值滑杆；非数值项固定为引擎已验证的默认值，避免"点了报错"的假按钮。
@@ -252,6 +252,26 @@ export const FILTERS: FilterDef[] = [
   // ---- Compositor 2.0 对齐 ----
   f('bloom', '泛光', '艺术渲染', [p('threshold', '阈值', 0, 255, 1, 160), p('radius', '半径', 0.1, 100, 0.1, 18), p('intensity', '强度', 0, 200, 1, 60)], {}),
   f('retroPrint', '复古印刷', '艺术渲染', [p('dotSize', '网点大小', 2, 80, 1, 12), p('grain', '颗粒', 0, 100, 1, 35), p('inkWear', '油墨磨损', 0, 100, 1, 30), p('glow', '柔光', 0, 100, 1, 25)], { 'seed': 12345 }),
+  // ---- Compositor 2.2.1 对齐：Camera Raw 显影滤镜（预设见 Index.ets 滤镜面板） ----
+  f('cameraRaw', 'Camera Raw', '艺术渲染', [
+    p('temperature', '色温', -100, 100, 1, 0),
+    p('tint', '色调', -100, 100, 1, 0),
+    p('exposure', '曝光', -5, 5, 0.05, 0),
+    p('contrast', '对比度', -100, 100, 1, 0),
+    p('highlights', '高光', -100, 100, 1, 0),
+    p('shadows', '阴影', -100, 100, 1, 0),
+    p('whites', '白色', -100, 100, 1, 0),
+    p('blacks', '黑色', -100, 100, 1, 0),
+    p('texture', '纹理', -100, 100, 1, 0),
+    p('clarity', '清晰度', -100, 100, 1, 0),
+    p('dehaze', '去朦胧', -100, 100, 1, 0),
+    p('vibrance', '自然饱和', -100, 100, 1, 0),
+    p('saturation', '饱和度', -100, 100, 1, 0),
+    p('sharpenAmount', '锐化', 0, 150, 1, 0),
+    p('noiseLuminance', '降噪', 0, 100, 1, 0),
+    p('grainAmount', '颗粒', 0, 100, 1, 0),
+    p('vignetteAmount', '暗角', -100, 100, 1, 0)
+  ], {}),
   f('filterGallery', '滤镜画廊', '艺术渲染', [], {
     'effects': [watercolorEffect()]
   }),

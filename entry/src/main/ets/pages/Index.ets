@@ -62,6 +62,7 @@ const PREF_KEY_RECENT_FILES: string = 'recentFiles';
 const PREF_KEY_FX_PRESETS: string = 'fxPresets';
 const PREF_KEY_PALETTES: string = 'palettes';
 const PREF_KEY_HIDDEN_FILTERS: string = 'hiddenFilters';
+const PREF_KEY_FILTER_PRESETS: string = 'filterPresets';
 /** 最多保存 12 个命名色板（与最近颜色 8 个色点/行同量级）。 */
 const MAX_PALETTES: number = 12;
 
@@ -364,6 +365,17 @@ interface FxPreset {
   data: LayerEffectsInfo;
 }
 
+// Camera Raw 预设（CMP-CAMERA-RAW@1，对标 Compositor 2.2.1）：一组滤镜滑杆值的命名快照。
+interface FilterPresetValue {
+  key: string;
+  value: number;
+}
+
+interface FilterPreset {
+  name: string;
+  values: FilterPresetValue[];
+}
+
 /** 命名调色板（GIMP/Krita 色板的最小可用形态）：名称 + 最多 8 个十六进制颜色。 */
 interface SavedPalette {
   name: string;
@@ -552,6 +564,11 @@ struct Index {
   @State filterValues: Map<string, number> = new Map<string, number>();
   // CMP-FILTER-MENU@1（Compositor 2.0）：隐藏滤镜仅从列表移除，偏好持久化在 preferences。
   @State hiddenFilterIds: string[] = [];
+  // CMP-CAMERA-RAW@1（Compositor 2.2.1）：Camera Raw 预设，名称 + 滑杆值，跨项目持久化。
+  @State cameraRawPresets: FilterPreset[] = [];
+  @State cameraRawPresetName: string = '';
+  @State cameraRawPresetError: string = '';
+  @State cameraRawPresetRenaming: string = '';
   @State filterManageMode: boolean = false;
   // CMP-193@2：滤镜中心十字定位；仅对目录里声明 centerX/centerY 的滤镜可用。
   @State filterPickCenter: boolean = false;
@@ -8087,6 +8104,166 @@ struct Index {
     }
   }
 
+  // ===== Camera Raw 预设（CMP-CAMERA-RAW@1，对标 Compositor 2.2.1）=====
+  private cameraRawPresetsLoad(): void {
+    try {
+      const store = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME });
+      const raw = store.getSync(PREF_KEY_FILTER_PRESETS, '[]') as string;
+      this.cameraRawPresets = this.sanitizeFilterPresets(JSON.parse(raw) as FilterPreset[]);
+    } catch (err) {
+      this.cameraRawPresets = [];
+    }
+  }
+
+  /** 过滤损坏/重复条目：名称 1–64 字符、大小写不敏感去重、仅保留有限数值，按名称排序。 */
+  private sanitizeFilterPresets(list: FilterPreset[]): FilterPreset[] {
+    const out: FilterPreset[] = [];
+    if (!Array.isArray(list)) {
+      return out;
+    }
+    for (const item of list) {
+      if (item === null || item === undefined || typeof item.name !== 'string' || !Array.isArray(item.values)) {
+        continue;
+      }
+      const name: string = item.name.trim();
+      if (name.length === 0 || name.length > 64) {
+        continue;
+      }
+      let duplicate: boolean = false;
+      for (const kept of out) {
+        if (kept.name.toLowerCase() === name.toLowerCase()) {
+          duplicate = true;
+        }
+      }
+      if (duplicate) {
+        continue;
+      }
+      const values: FilterPresetValue[] = [];
+      for (const v of item.values) {
+        if (v !== null && v !== undefined && typeof v.key === 'string' && typeof v.value === 'number' && isFinite(v.value)) {
+          values.push({ key: v.key, value: v.value });
+        }
+      }
+      out.push({ name: name, values: values });
+    }
+    out.sort((a: FilterPreset, b: FilterPreset) =>
+      a.name.toLowerCase() < b.name.toLowerCase() ? -1 : (a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0));
+    return out;
+  }
+
+  private cameraRawPresetsPersist(): void {
+    try {
+      const store = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME });
+      store.putSync(PREF_KEY_FILTER_PRESETS, JSON.stringify(this.cameraRawPresets));
+      store.flush().catch(() => {});
+    } catch (err) {}
+  }
+
+  private filterPresetNameError(name: string, ignore: string): string {
+    const trimmed: string = name.trim();
+    if (trimmed.length === 0 || trimmed.length > 64) {
+      return '预设名称需为 1–64 个字符';
+    }
+    for (const preset of this.cameraRawPresets) {
+      if (preset.name === ignore) {
+        continue;
+      }
+      if (preset.name.toLowerCase() === trimmed.toLowerCase()) {
+        return '预设名称已存在';
+      }
+    }
+    return '';
+  }
+
+  private cameraRawSavePreset(): void {
+    const renaming: string = this.cameraRawPresetRenaming;
+    const error: string = this.filterPresetNameError(this.cameraRawPresetName, renaming);
+    if (error.length > 0) {
+      this.cameraRawPresetError = error;
+      return;
+    }
+    const name: string = this.cameraRawPresetName.trim();
+    const def: FilterDef = findFilter('cameraRaw');
+    const values: FilterPresetValue[] = [];
+    for (const param of def.params) {
+      values.push({ key: param.key, value: this.filterParamValue(param) });
+    }
+    const next: FilterPreset[] = this.cameraRawPresets.slice();
+    if (renaming.length > 0) {
+      let found: boolean = false;
+      for (let i = 0; i < next.length; i++) {
+        if (next[i].name === renaming) {
+          next[i] = { name: name, values: next[i].values };
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        next.push({ name: name, values: values });
+      }
+      this.status = '已重命名预设：' + name;
+    } else {
+      next.push({ name: name, values: values });
+      this.status = '已保存预设：' + name;
+    }
+    next.sort((a: FilterPreset, b: FilterPreset) =>
+      a.name.toLowerCase() < b.name.toLowerCase() ? -1 : (a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0));
+    this.cameraRawPresets = next;
+    this.cameraRawPresetName = '';
+    this.cameraRawPresetRenaming = '';
+    this.cameraRawPresetError = '';
+    this.cameraRawPresetsPersist();
+  }
+
+  private cameraRawRenameStart(name: string): void {
+    this.cameraRawPresetRenaming = name;
+    this.cameraRawPresetName = name;
+    this.cameraRawPresetError = '';
+  }
+
+  private cameraRawRenameCancel(): void {
+    this.cameraRawPresetRenaming = '';
+    this.cameraRawPresetName = '';
+    this.cameraRawPresetError = '';
+  }
+
+  private cameraRawDeletePreset(name: string): void {
+    this.cameraRawPresets = this.cameraRawPresets.filter((preset: FilterPreset) => preset.name !== name);
+    if (this.cameraRawPresetRenaming === name) {
+      this.cameraRawRenameCancel();
+    }
+    this.cameraRawPresetsPersist();
+    this.status = '已删除预设：' + name;
+  }
+
+  /** 点按预设即载入滑杆并套用滤镜：一次 checkpoint，单次撤销即可回到套用前。 */
+  private async cameraRawApplyPreset(preset: FilterPreset): Promise<void> {
+    if (this.filterKind !== 'cameraRaw') {
+      return;
+    }
+    const def: FilterDef = findFilter('cameraRaw');
+    const next: Map<string, number> = new Map<string, number>();
+    for (const param of def.params) {
+      next.set(param.key, param.value);
+    }
+    for (const item of preset.values) {
+      for (const param of def.params) {
+        if (param.key === item.key) {
+          next.set(param.key, Math.min(param.max, Math.max(param.min, item.value)));
+        }
+      }
+    }
+    this.filterValues = next;
+    if (this.busy) {
+      this.status = '已载入预设：' + preset.name + '（当前忙碌，稍后点应用滤镜）';
+      return;
+    }
+    await this.applyFilter();
+    if (this.status === '已应用滤镜：Camera Raw') {
+      this.status = '已套用预设：' + preset.name;
+    }
+  }
+
   // ===== 图层样式预设（G7）=====
   private fxLoadPresets(): void {
     try {
@@ -11496,6 +11673,7 @@ struct Index {
       this.redrawCanvas();
       this.fxLoadPresets();
       this.loadPalettes();
+      this.cameraRawPresetsLoad();
     } catch (err) {
       // 读取失败：全部保持默认值，不改变任何 @State。
     }
@@ -11508,7 +11686,7 @@ struct Index {
       const store = preferences.getPreferencesSync(getContext(this), { name: PREFS_NAME });
       const keys: string[] = [PREF_KEY_RULERS, PREF_KEY_GRID_SIZE, PREF_KEY_GUIDES,
         PREF_KEY_DEFAULT_ZOOM, PREF_KEY_NEW_DOC_W, PREF_KEY_NEW_DOC_H,
-        PREF_KEY_RECENT_FILES, PREF_KEY_FX_PRESETS, PREF_KEY_PALETTES, PREF_KEY_HIDDEN_FILTERS];
+        PREF_KEY_RECENT_FILES, PREF_KEY_FX_PRESETS, PREF_KEY_PALETTES, PREF_KEY_HIDDEN_FILTERS, PREF_KEY_FILTER_PRESETS];
       const touched: string[] = [];
       for (const key of keys) {
         if (store.hasSync(key)) {
@@ -15142,6 +15320,115 @@ struct Index {
       ForEach(this.currentFilterDef().params, (param: FilterParamDef) => {
         this.FilterParam(param)
       }, (param: FilterParamDef) => param.key + '|' + this.filterParamValue(param))
+
+      // CMP-CAMERA-RAW@1（Compositor 2.2.1）：Camera Raw 预设，保存当前滑杆值并可一键套用。
+      if (this.filterKind === 'cameraRaw') {
+        Column({ space: 6 }) {
+          Row({ space: 6 }) {
+            Text('预设')
+              .fontSize(11)
+              .fontColor('#ffe4f0')
+              .fontWeight(FontWeight.Medium)
+            if (this.cameraRawPresetRenaming.length > 0) {
+              Text('正在重命名：' + this.cameraRawPresetRenaming)
+                .fontSize(9)
+                .fontColor('#f0a8c6')
+                .layoutWeight(1)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text('取消')
+                .fontSize(9)
+                .fontColor('#ff8b8b')
+                .height(20)
+                .padding({ left: 8, right: 8 })
+                .backgroundColor('#3a2026')
+                .borderRadius(5)
+                .onClick(() => { this.cameraRawRenameCancel(); })
+            } else {
+              Text('保存当前显影参数，跨项目复用')
+                .fontSize(9)
+                .fontColor('#c98aa8')
+                .layoutWeight(1)
+            }
+          }
+          .width('100%')
+
+          Row({ space: 6 }) {
+            TextInput({ placeholder: '预设名称（1–64 字符）', text: this.cameraRawPresetName })
+              .fontSize(10)
+              .height(28)
+              .layoutWeight(1)
+              .onChange((value: string) => {
+                this.cameraRawPresetName = value;
+                this.cameraRawPresetError = '';
+              })
+            Text(this.cameraRawPresetRenaming.length > 0 ? '改名' : '保存')
+              .fontSize(10)
+              .fontColor('#2a0b18')
+              .height(28)
+              .padding({ left: 10, right: 10 })
+              .backgroundColor(COLOR_FILTER_ACCENT)
+              .borderRadius(5)
+              .onClick(() => { this.cameraRawSavePreset(); })
+          }
+          .width('100%')
+
+          if (this.cameraRawPresetError.length > 0) {
+            Text(this.cameraRawPresetError)
+              .fontSize(9)
+              .fontColor('#ff8b8b')
+              .width('100%')
+          }
+
+          if (this.cameraRawPresets.length === 0) {
+            Text('暂无预设：调好参数后点保存')
+              .fontSize(9)
+              .fontColor('#a97189')
+              .width('100%')
+          } else {
+            ForEach(this.cameraRawPresets, (preset: FilterPreset) => {
+              Row({ space: 6 }) {
+                Text(preset.name)
+                  .fontSize(10)
+                  .fontColor('#ffe4f0')
+                  .layoutWeight(1)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text('套用')
+                  .fontSize(9)
+                  .fontColor('#2a0b18')
+                  .height(20)
+                  .padding({ left: 8, right: 8 })
+                  .backgroundColor(COLOR_FILTER_ACCENT)
+                  .borderRadius(5)
+                  .onClick(() => { this.cameraRawApplyPreset(preset); })
+                Text('改名')
+                  .fontSize(9)
+                  .fontColor('#f0a8c6')
+                  .height(20)
+                  .padding({ left: 8, right: 8 })
+                  .backgroundColor('#4a1a30')
+                  .borderRadius(5)
+                  .onClick(() => { this.cameraRawRenameStart(preset.name); })
+                Text('删除')
+                  .fontSize(9)
+                  .fontColor('#ff8b8b')
+                  .height(20)
+                  .padding({ left: 8, right: 8 })
+                  .backgroundColor('#3a2026')
+                  .borderRadius(5)
+                  .onClick(() => { this.cameraRawDeletePreset(preset.name); })
+              }
+              .width('100%')
+            }, (preset: FilterPreset) => 'camera-raw-preset-' + preset.name)
+          }
+        }
+        .width('100%')
+        .padding(8)
+        .backgroundColor('#3a1628')
+        .borderRadius(8)
+        .margin({ top: 8 })
+      }
 
       // CMP-193@2/@3：中心十字定位 + 面板局部撤销/重做（对标 Compositor 1.9.3）。
       Row({ space: 8 }) {

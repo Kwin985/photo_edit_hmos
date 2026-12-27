@@ -482,6 +482,13 @@ pub enum FilterParams {
         glow: f32,
         seed: u32,
     },
+    /// Camera Raw develop: ACR slider settings in camelCase (exposure, contrast,
+    /// highlights, shadows, whites, blacks, texture, clarity, dehaze, vibrance,
+    /// saturation, curves, mixer, grading, detail, effects).
+    CameraRaw {
+        #[serde(flatten)]
+        settings: Box<camera_raw::CameraRaw>,
+    },
 
     // ---- Noise ----
     /// Strength 0–10, the rest 0–100 %.
@@ -757,6 +764,7 @@ impl FilterParams {
             FilterParams::Relight { .. } => "Relight",
             FilterParams::Bloom { .. } => "Bloom",
             FilterParams::RetroPrint { .. } => "Retro Print",
+            FilterParams::CameraRaw { .. } => "Camera Raw",
             FilterParams::ReduceNoise { .. } => "Reduce Noise",
             FilterParams::SmartBlur { .. } => "Smart Blur",
             FilterParams::LensBlur { .. } => "Lens Blur",
@@ -829,6 +837,8 @@ fn halo_ext(p: &FilterParams) -> Halo {
                 r((dot_size.clamp(2.0, 80.0) * 0.75 + 1.0).clamp(0.5, 60.0) * 3.0)
             }
         }
+        // Camera Raw is a whole-image develop (tone, haze, vignette): it reads the bounds.
+        FilterParams::CameraRaw { .. } => Halo::Bounds,
         FilterParams::ReduceNoise { .. } => r(denoise::reach()),
         // The kernels clamp the radius to 100 px: size the source window by what they use.
         FilterParams::SmartBlur { radius, .. } => r(radius.min(100.0)),
@@ -989,6 +999,7 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
         FilterParams::RetroPrint { dot_size, grain, ink_wear, glow, seed } => {
             retro_print::retro_print(src, out, ctx, *dot_size, *grain, *ink_wear, *glow, *seed)
         }
+        FilterParams::CameraRaw { settings } => camera_raw::filter::run_image(src, out, ctx, settings),
         FilterParams::ReduceNoise { strength, preserve_details, reduce_color_noise, sharpen_details, remove_jpeg_artifact } => denoise::reduce_noise(
             src,
             out,
@@ -1265,6 +1276,9 @@ fn apply_tiled_with_impl(
         FilterParams::Percentile(options) => return rank::apply_with(surface, options, area, domain, selection, ctl).ok(),
         FilterParams::ChannelNoise(options) => return channel_noise::apply_with(surface, options, area, domain, selection, ctl).ok(),
         FilterParams::Convolution(options) => return convolution::apply_with(surface, options, area, domain, selection, ctl).ok(),
+        FilterParams::CameraRaw { settings } => {
+            return camera_raw::filter::apply_with(surface, settings, area, domain, selection, ctl).ok();
+        }
         FilterParams::Average => {
             // Without an owner extent, Average's whole-operation domain is the requested area.
             return average::apply_preserving_alpha_with(surface, area, extent.unwrap_or(area), selection, ctl).ok();

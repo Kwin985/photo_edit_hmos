@@ -58,6 +58,7 @@ use crate::photo_util::{hash01, linear_to_srgb, par_rows, srgb_to_linear};
 mod local_tone;
 mod per_pixel;
 mod whites_blacks;
+pub(crate) mod filter;
 
 pub use per_pixel::{CURVE_LUT, Grade, Grain, PerPixel, Vignette, VignetteStyle, WB_STEPS, WhitesBlacks, per_pixel, white_black_points};
 
@@ -1402,5 +1403,70 @@ mod tests {
         let mut a = vec![[2.0f32, 1.5, 0.5, 1.0]; 16];
         develop(&mut a, 4, 4, &CameraRaw { exposure: 0.5, ..Default::default() }, true);
         assert!(a[0][0] > 2.0);
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use crate::{FilterParams, apply, output_area};
+    use photocraft_color::{ColorMode, PixelFormat, SampleType};
+    use photocraft_geom::Rect;
+    use photocraft_raster::Surface;
+
+    fn gradient(w: u32, h: u32) -> Surface {
+        let fmt = PixelFormat::new(ColorMode::Rgb, SampleType::U8, true);
+        let mut surf = Surface::new(fmt);
+        let mut data = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                data.extend_from_slice(&[x as f32 / w as f32, y as f32 / h as f32, 0.5, 1.0]);
+            }
+        }
+        surf.write_region(Rect::new(0, 0, w as i32, h as i32), &data);
+        surf
+    }
+
+    #[test]
+    fn camera_raw_filter_json_flattens_and_develops() {
+        let p: FilterParams = serde_json::from_str(r#"{"filter":"cameraRaw","exposure":0.5,"clarity":20,"vignetteAmount":-30}"#)
+            .unwrap_or_else(|e| panic!("cameraRaw JSON: {e}"));
+        match &p {
+            FilterParams::CameraRaw { settings } => {
+                assert_eq!(settings.exposure, 0.5);
+                assert_eq!(settings.clarity, 20.0);
+                assert_eq!(settings.vignette_amount, -30.0);
+                assert_eq!(settings.saturation, 0.0, "unspecified fields keep their defaults");
+            }
+            other => panic!("unexpected filter: {other:?}"),
+        }
+        assert_eq!(p.label(), "Camera Raw");
+        assert!(matches!(p.halo_for(Rect::new(0, 0, 32, 32)), crate::Halo::Bounds));
+
+        let bounds = Rect::new(0, 0, 32, 32);
+        let src = gradient(32, 32);
+        let area = output_area(&p, src.content_bounds(), bounds, None);
+        assert_eq!(area, bounds, "Camera Raw develops the whole bounds");
+        let out = apply(&src, &p, area, bounds, None);
+        assert_ne!(out.read_region(bounds), src.read_region(bounds), "non-neutral settings change pixels");
+        let before = src.read_region(bounds);
+        let after = out.read_region(bounds);
+        assert!(after.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "8-bit result stays clamped and finite");
+
+        // A zero selection leaves every pixel untouched; a full one applies the develop.
+        let sel_fmt = PixelFormat::new(ColorMode::Grayscale, SampleType::U8, false);
+        let mut empty = Surface::new(sel_fmt);
+        empty.fill_rect(bounds, &[0.0]);
+        let masked = apply(&src, &p, area, bounds, Some(&empty));
+        assert_eq!(masked.read_region(bounds), before, "zero selection keeps pixels");
+        let mut full = Surface::new(sel_fmt);
+        full.fill_rect(bounds, &[1.0]);
+        let selected = apply(&src, &p, area, bounds, Some(&full));
+        assert_eq!(selected.read_region(bounds), after, "full selection equals the unmasked result");
+
+        // Hostile values are clamped: exposure 1e9 must not produce inf/NaN.
+        let wild: FilterParams = serde_json::from_str(r#"{"filter":"cameraRaw","exposure":1000000000,"noiseLuminance":1e9}"#)
+            .unwrap_or_else(|e| panic!("cameraRaw wild JSON: {e}"));
+        let clamped = apply(&src, &wild, area, bounds, None);
+        assert!(clamped.read_region(bounds).iter().all(|v| v.is_finite()), "out-of-range settings are clamped");
     }
 }
