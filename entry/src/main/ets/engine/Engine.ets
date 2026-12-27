@@ -1877,6 +1877,15 @@ export class Engine {
     return normalizeInfo(parsed.data);
   }
 
+  /** 扩展背景：按四边留白扩画布并生成边缘像素层，mode 为 mirror / contentAware，可撤销。 */
+  static async documentExtendBackground(documentId: number, paramsJson: string): Promise<DocumentInfo> {
+    const parsed = JSON.parse(await native.documentExtendBackground(documentId, paramsJson)) as InfoResponse;
+    if (parsed.ok !== true) {
+      throw new Error(parsed.error);
+    }
+    return normalizeInfo(parsed.data);
+  }
+
   /** 内容识别填充：用选区外像素填充选区，异步执行，一次 checkpoint 可撤销。 */
   static async contentAwareFill(documentId: number, layerId: number, paramsJson: string = '{}'): Promise<ContentAwareFillOutcome> {
     const parsed = JSON.parse(await native.contentAwareFillWith(documentId, layerId, paramsJson)) as ContentAwareFillResponse;
@@ -2045,6 +2054,26 @@ export function perspectiveQuadSize(points: number[]): number[] {
   const w: number = (dist(points[0], points[1], points[2], points[3]) + dist(points[6], points[7], points[4], points[5])) / 2;
   const h: number = (dist(points[0], points[1], points[6], points[7]) + dist(points[2], points[3], points[4], points[5])) / 2;
   return [Math.max(1, Math.round(w)), Math.max(1, Math.round(h))];
+}
+
+export interface ExtendMargins {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/** 由留白宽度与方向键生成四边留白，取值与原生 0..2048 校验一致。 */
+export function extendBackgroundMargins(margin: number, sides: string): ExtendMargins {
+  const m: number = Math.max(0, Math.min(2048, Math.round(margin)));
+  const horizontal: boolean = sides === 'horizontal' || sides === 'all';
+  const vertical: boolean = sides === 'vertical' || sides === 'all';
+  return {
+    left: horizontal || sides === 'left' ? m : 0,
+    right: horizontal || sides === 'right' ? m : 0,
+    top: vertical || sides === 'top' ? m : 0,
+    bottom: vertical || sides === 'bottom' ? m : 0,
+  };
 }
 
 

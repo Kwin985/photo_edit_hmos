@@ -8187,6 +8187,220 @@ pub extern "C" fn pc_document_resize_canvas(
     })
 }
 
+// ===== 扩展背景（CMP-EXTEND-BG@1）=====
+// 对标 Compositor v1.9.4「up to 8× faster background extensions」：
+// 先合成可见像素，按四边留白扩展画布，再把新露出的边缘填进最底层的独立像素层。
+// 镜像模式直接全分辨率反射，内容识别模式在 ≤640px 的工作缓冲求解后放大，
+// 避免大图上使用全分辨率 PatchMatch 造成内存/耗时爆炸；原图层保持可编辑，一次撤销全恢复。
+
+#[derive(Deserialize)]
+struct ExtendBackgroundParams {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// 在扩展后的新画布坐标中生成仅含边缘像素的图层内容；旧图区域内保持透明。
+fn build_extended_background_surface(
+    doc: &Document,
+    margins: (usize, usize, usize, usize),
+    mode: &str,
+    fmt: PixelFormat,
+) -> Result<Surface, String> {
+    let (left, top, right, bottom) = margins;
+    let old_w = doc.size.width as usize;
+    let old_h = doc.size.height as usize;
+    let new_w = old_w + left + right;
+    let new_h = old_h + top + bottom;
+    let rgba = PixelFormat::new(ColorMode::Rgb, SampleType::U8, true);
+    let flat = photocraft_compose::flatten_to_surface(doc, rgba, Some([1.0, 1.0, 1.0]));
+    let src = flat.try_read_region(Rect::from_xywh(0, 0, old_w as u32, old_h as u32))
+        .map_err(|e| format!("could not flatten visible pixels: {e:?}"))?;
+    let mut out = vec![0.0f32; new_w * new_h * 4];
+    let n = fmt.channels();
+    let mut tmp = [0.0f32; 8];
+
+    if mode == "mirror" {
+        for y in 0..new_h {
+            let sy = if y < top {
+                top + (top - 1 - y) % old_h
+            } else if y >= top + old_h {
+                top + old_h - 1 - (y - top - old_h) % old_h
+            } else {
+                y
+            };
+            for x in 0..new_w {
+                if x >= left && x < left + old_w && y >= top && y < top + old_h {
+                    continue;
+                }
+                let sx = if x < left {
+                    left + (left - 1 - x) % old_w
+                } else if x >= left + old_w {
+                    left + old_w - 1 - (x - left - old_w) % old_w
+                } else {
+                    x
+                };
+                let s = ((sy - top) * old_w + (sx - left)) * 4;
+                let d = (y * new_w + x) * n;
+                let k = from_rgba_into(&fmt, [src[s], src[s + 1], src[s + 2], 1.0], &mut tmp);
+                out[d..d + k].copy_from_slice(&tmp[..k]);
+            }
+        }
+    } else {
+        // 内容识别模式：在 ≤640px 工作缓冲上求解边缘，再放大回全分辨率。
+        let scale = (640.0 / new_w.max(new_h) as f64).min(1.0);
+        let sw = ((new_w as f64 * scale).round() as usize).max(1);
+        let sh = ((new_h as f64 * scale).round() as usize).max(1);
+        let ol = ((left as f64 * scale).round() as usize).min(sw.saturating_sub(1));
+        let ot = ((top as f64 * scale).round() as usize).min(sh.saturating_sub(1));
+        let ow = ((old_w as f64 * scale).round() as usize).min(sw - ol).max(1);
+        let oh = ((old_h as f64 * scale).round() as usize).min(sh - ot).max(1);
+        let small_src = photocraft_algo::resample::resize_surface(
+            &flat,
+            ow as f64 / old_w as f64,
+            oh as f64 / old_h as f64,
+            photocraft_algo::resample::Resample::Bicubic,
+        );
+        let small_px = small_src.try_read_region(Rect::from_xywh(0, 0, ow as u32, oh as u32))
+            .map_err(|e| format!("could not downscale visible pixels: {e:?}"))?;
+        let mut img = vec![1.0f32; sw * sh * 4];
+        let mut hole = vec![true; sw * sh];
+        let mut source = vec![false; sw * sh];
+        for y in 0..oh {
+            for x in 0..ow {
+                let s = (y * ow + x) * 4;
+                let d = ((ot + y) * sw + (ol + x)) * 4;
+                img[d..d + 4].copy_from_slice(&small_px[s..s + 4]);
+                let p = (ot + y) * sw + (ol + x);
+                hole[p] = false;
+                source[p] = true;
+            }
+        }
+        let filled = content_aware::fill(sw, sh, 4, &img, &hole, &source, &FillOptions::default());
+        let mut small = Surface::new(rgba);
+        small.try_write_region(Rect::from_xywh(0, 0, sw as u32, sh as u32), &filled)
+            .map_err(|e| format!("could not build fill buffer: {e:?}"))?;
+        let big = photocraft_algo::resample::resize_surface(
+            &small,
+            new_w as f64 / sw as f64,
+            new_h as f64 / sh as f64,
+            photocraft_algo::resample::Resample::Bilinear,
+        );
+        let up = big.try_read_region(Rect::from_xywh(0, 0, new_w as u32, new_h as u32))
+            .map_err(|e| format!("could not upscale fill buffer: {e:?}"))?;
+        for y in 0..new_h {
+            for x in 0..new_w {
+                if x >= left && x < left + old_w && y >= top && y < top + old_h {
+                    continue;
+                }
+                let s = (y * new_w + x) * 4;
+                let d = (y * new_w + x) * n;
+                let k = from_rgba_into(&fmt, [up[s], up[s + 1], up[s + 2], 1.0], &mut tmp);
+                out[d..d + k].copy_from_slice(&tmp[..k]);
+            }
+        }
+    }
+
+    let mut surface = Surface::new(fmt);
+    surface.try_write_region(Rect::from_xywh(0, 0, new_w as u32, new_h as u32), &out)
+        .map_err(|e| format!("could not write extended background: {e:?}"))?;
+    Ok(surface)
+}
+
+/// 扩展背景：按四边留白扩画布，并在最底层新增一个只含边缘像素的「扩展背景」层。
+/// `mode`: `mirror`（默认，快速镜像反射）或 `contentAware`（低分辨率内容识别求解后放大）。
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_document_extend_background(
+    session: *mut Session,
+    id: u64,
+    params_ptr: *const u8,
+    params_len: usize,
+) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        if params_ptr.is_null() || params_len == 0 {
+            return fail("missing extend background parameters");
+        }
+        let raw = match unsafe { slice(params_ptr, params_len) } {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let params: ExtendBackgroundParams = match serde_json::from_slice(raw) {
+            Ok(p) => p,
+            Err(_) => return fail("invalid extend background parameters"),
+        };
+        let mode = params.mode.as_deref().unwrap_or("mirror");
+        if mode != "mirror" && mode != "contentAware" {
+            return fail(format!("invalid extend background mode: {mode}"));
+        }
+        let m = [params.left, params.top, params.right, params.bottom];
+        if m.iter().any(|v| !(0..=2048).contains(v)) {
+            return fail("extend margins must be between 0 and 2048");
+        }
+        if m.iter().all(|v| *v == 0) {
+            return fail("at least one margin must be positive");
+        }
+        let margins = (m[0] as usize, m[1] as usize, m[2] as usize, m[3] as usize);
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &*entry_guard;
+        let doc = &entry.doc;
+        let (old_w, old_h) = (doc.size.width, doc.size.height);
+        let new_w = u64::from(old_w) + m[0] as u64 + m[2] as u64;
+        let new_h = u64::from(old_h) + m[1] as u64 + m[3] as u64;
+        if let Err(e) = Document::validate_canvas_size(new_w as u32, new_h as u32) {
+            return fail(e);
+        }
+        if new_w * new_h > 16_000_000 {
+            return fail("extended canvas is too large for background extension");
+        }
+        let name = params.name.as_deref().map(str::trim).filter(|v| !v.is_empty()).unwrap_or("扩展背景");
+        if name.chars().count() > 200 {
+            return fail("layer name is too long");
+        }
+        let fmt = doc.pixel_format();
+        let surface = match build_extended_background_surface(doc, margins, mode, fmt) {
+            Ok(s) => s,
+            Err(e) => return fail(e),
+        };
+        let mut layer = Layer::raster(name.to_string(), fmt);
+        if let Some(s) = layer.surface_mut() {
+            *s = surface;
+        }
+        let new_id = layer.id.0;
+        drop(entry_guard);
+
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        entry.checkpoint_named("扩展背景");
+        if let Err(e) = entry.doc.extend_canvas(m[0] as u32, m[1] as u32, m[2] as u32, m[3] as u32) {
+            return fail(e);
+        }
+        let index = if entry.doc.background().is_some() { 1 } else { 0 };
+        entry.doc.layers.insert(index, layer);
+        let mut info = doc_info(entry);
+        info["layerId"] = json!(new_id);
+        info["bounds"] = json!([m[0], m[1], m[0] + old_w as i32, m[1] + old_h as i32]);
+        ok(info)
+    })
+}
+
 // ===== 参考线 / 标尺原点（C-GUIDES-API@1）=====
 //
 // `Document::guides` 与 `Document::ruler_origin` 早已存在于 doc crate（含 `Guides::color` /
@@ -12019,6 +12233,78 @@ mod edit_api_tests {
         );
         assert_err(&failed, "persp 非法四边形", "convex quadrilateral");
         assert_eq!(ctx.revision(), rev, "非法四边形不得递增 revision");
+    }
+
+    /// 扩展背景：四边留白、新增边缘图层、镜像/内容识别两模式与单次 undo 恢复；非法参数零副作用。
+    #[test]
+    fn extend_background_expands_canvas_and_undoes() {
+        let ctx = open_sample();
+        let info0 = ctx.info();
+        let w0 = info0["data"]["width"].as_u64().unwrap_or(0);
+        let h0 = info0["data"]["height"].as_u64().unwrap_or(0);
+        let layers0 = info0["data"]["layers"].as_array().map(|a| a.len()).unwrap_or(0);
+        let region = (0, 0, 16, 16);
+        let before = ctx.render(region, "extend 基线");
+        let rev0 = ctx.revision();
+
+        let params = json!({"left": 32, "top": 24, "right": 16, "bottom": 8, "mode": "mirror"});
+        let body = params.to_string();
+        let state = read_json(
+            pc_document_extend_background(ctx.session, ctx.doc, body.as_ptr(), body.len()),
+            "pc_document_extend_background",
+        );
+        assert_ok(&state, "pc_document_extend_background");
+        let info1 = ctx.info();
+        assert_eq!(info1["data"]["width"].as_u64(), Some(w0 + 48), "扩展后宽度");
+        assert_eq!(info1["data"]["height"].as_u64(), Some(h0 + 32), "扩展后高度");
+        assert_eq!(
+            info1["data"]["layers"].as_array().map(|a| a.len()).unwrap_or(0),
+            layers0 + 1,
+            "扩展背景应新增一个像素层"
+        );
+        assert_eq!(ctx.revision(), rev0 + 1, "扩展背景只递增一次 revision");
+        let after = ctx.render(region, "extend 扩展后");
+        assert!(after[3] > 0, "扩展边缘应是不透明像素");
+        assert_pixels_changed("extend", region.2, &before, &after);
+
+        ctx.undo();
+        let info2 = ctx.info();
+        assert_eq!(info2["data"]["width"].as_u64(), Some(w0), "undo 恢复宽度");
+        assert_eq!(info2["data"]["height"].as_u64(), Some(h0), "undo 恢复高度");
+        assert_eq!(
+            info2["data"]["layers"].as_array().map(|a| a.len()).unwrap_or(0),
+            layers0,
+            "undo 移除扩展层"
+        );
+        assert_pixels_identical("extend undo", region.2, &before, &ctx.render(region, "extend 撤销后"));
+
+        let rev = ctx.revision();
+        let bad = json!({"left": 0, "top": 0, "right": 0, "bottom": 0});
+        let body = bad.to_string();
+        let failed = read_json(
+            pc_document_extend_background(ctx.session, ctx.doc, body.as_ptr(), body.len()),
+            "extend 零留白",
+        );
+        assert_err(&failed, "extend 零留白", "at least one margin");
+        let bad2 = json!({"left": 10, "top": 0, "right": 0, "bottom": 0, "mode": "unknown"});
+        let body = bad2.to_string();
+        let failed2 = read_json(
+            pc_document_extend_background(ctx.session, ctx.doc, body.as_ptr(), body.len()),
+            "extend 非法模式",
+        );
+        assert_err(&failed2, "extend 非法模式", "invalid extend background mode");
+        assert_eq!(ctx.revision(), rev, "非法参数不得递增 revision");
+
+        // 内容识别模式：小图求解 + 放大，不崩溃且边缘不透明。
+        let caf = json!({"left": 16, "top": 16, "right": 0, "bottom": 0, "mode": "contentAware"});
+        let body = caf.to_string();
+        let state = read_json(
+            pc_document_extend_background(ctx.session, ctx.doc, body.as_ptr(), body.len()),
+            "extend contentAware",
+        );
+        assert_ok(&state, "extend contentAware");
+        let edge = ctx.render((0, 0, 8, 8), "extend caf 边缘");
+        assert!(edge[3] > 0, "内容识别扩展边缘应不透明");
     }
 
     /// E23：新建文档 ABI —— 尺寸、白色 Background、默认名与尺寸校验。

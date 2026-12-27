@@ -14,7 +14,7 @@
  *      说明工程缺少 entry/src/ohosTest/ets/testrunner/OpenHarmonyTestRunner.ets。
  */
 import { describe, it, expect } from '@ohos/hypium';
-import { Engine, flattenLayers, visibleRectLeavesTile, perspectiveQuadValid, perspectiveQuadSize, LayerInfo } from '../../../main/ets/engine/Engine';
+import { Engine, flattenLayers, visibleRectLeavesTile, perspectiveQuadValid, perspectiveQuadSize, extendBackgroundMargins, LayerInfo } from '../../../main/ets/engine/Engine';
 import { FILTERS, buildFilterArgs, wholeStepDomain, wholeStepValue, visibleFiltersInGroup, firstVisibleFilter, sanitizeHiddenFilterIds } from '../../../main/ets/engine/FilterCatalog';
 import { GALLERY_PRESETS, buildGalleryArgs } from '../../../main/ets/engine/GalleryCatalog';
 
@@ -856,6 +856,48 @@ export default function engineTest() {
           await Engine.layerPuppetWarp(docId, layerId, JSON.stringify(identity));
         });
         expect(bad.indexOf('at least one moved pin') >= 0).assertTrue();
+      } finally {
+        Engine.close(docId);
+      }
+    });
+
+    it('extendBackgroundMarginsAndAbiRoundTrip', 0, async () => {
+      // CMP-EXTEND-BG@1：纯函数按方向生成四边留白；ABI 扩画布并新增边缘层，非法模式 reject。
+      const all = extendBackgroundMargins(64, 'all');
+      expect(all.left).assertEqual(64);
+      expect(all.top).assertEqual(64);
+      expect(all.right).assertEqual(64);
+      expect(all.bottom).assertEqual(64);
+      const horizontal = extendBackgroundMargins(3000, 'horizontal');
+      expect(horizontal.left).assertEqual(2048);
+      expect(horizontal.right).assertEqual(2048);
+      expect(horizontal.top).assertEqual(0);
+      expect(horizontal.bottom).assertEqual(0);
+      const left = extendBackgroundMargins(12, 'left');
+      expect(left.left).assertEqual(12);
+      expect(left.right).assertEqual(0);
+
+      const docId: number = Engine.newDocument(64, 48, 'extend-bg').id;
+      try {
+        const before = Engine.info(docId);
+        const state = await Engine.documentExtendBackground(docId, JSON.stringify({
+          left: 8, top: 4, right: 6, bottom: 2, mode: 'mirror'
+        }));
+        expect(state.width).assertEqual(78);
+        expect(state.height).assertEqual(54);
+        expect(state.layers.length).assertEqual(before.layers.length + 1);
+        const bad: string = await caughtMessageAsync(async () => {
+          await Engine.documentExtendBackground(docId, JSON.stringify({
+            left: 4, top: 0, right: 0, bottom: 0, mode: 'unknown'
+          }));
+        });
+        expect(bad.indexOf('invalid extend background mode') >= 0).assertTrue();
+        expect(Engine.info(docId).width).assertEqual(78);
+        const caf = await Engine.documentExtendBackground(docId, JSON.stringify({
+          left: 4, top: 4, right: 4, bottom: 4, mode: 'contentAware'
+        }));
+        expect(caf.width).assertEqual(86);
+        expect(caf.height).assertEqual(62);
       } finally {
         Engine.close(docId);
       }

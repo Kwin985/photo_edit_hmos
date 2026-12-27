@@ -142,6 +142,26 @@ impl Document {
         Ok(true)
     }
 
+    /// 按四边留白扩展画布：旧内容平移到 `(left, top)`，新露出的边缘为透明（默认像素）。
+    ///
+    /// 与 [`Self::resize_canvas`] 共享 `apply_canvas`，因此图层/选区/蒙版/参考线的几何语义一致；
+    /// 四边全为 0 时返回 `Ok(false)`。用于「扩展背景」这类需要非对称留白的场景。
+    pub fn extend_canvas(&mut self, left: u32, top: u32, right: u32, bottom: u32) -> Result<bool, String> {
+        let width = i64::from(self.size.width) + i64::from(left) + i64::from(right);
+        let height = i64::from(self.size.height) + i64::from(top) + i64::from(bottom);
+        let width = u32::try_from(width).map_err(|_| "invalid canvas size".to_string())?;
+        let height = u32::try_from(height).map_err(|_| "invalid canvas size".to_string())?;
+        Self::validate_canvas_size(width, height)?;
+        if width == self.size.width && height == self.size.height {
+            return Ok(false);
+        }
+        let x0 = -i32::try_from(left).map_err(|_| "invalid canvas margin".to_string())?;
+        let y0 = -i32::try_from(top).map_err(|_| "invalid canvas margin".to_string())?;
+        let target = Rect::from_xywh(x0, y0, width, height);
+        self.apply_canvas(target);
+        Ok(true)
+    }
+
     /// 单一变换入口：`target` = 新画布在**旧**文档坐标中的矩形（调用方已保证非空）。
     ///
     /// **先算后写**：在文档副本上完成全部变换，成功后才替换自身，中途 panic 不会留下半变换。

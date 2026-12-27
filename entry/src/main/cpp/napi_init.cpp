@@ -104,6 +104,7 @@ PcBuffer *pc_layer_clipped(void *session, uint64_t id, uint64_t layer, uint8_t c
 PcBuffer *pc_layer_delete_many(void *session, uint64_t id, const uint8_t *ids, size_t ids_len);
 PcBuffer *pc_document_crop(void *session, uint64_t id, int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 PcBuffer *pc_document_perspective_crop(void *session, uint64_t id, const uint8_t *params, size_t params_len);
+PcBuffer *pc_document_extend_background(void *session, uint64_t id, const uint8_t *params, size_t params_len);
 PcBuffer *pc_content_aware_fill(void *session, uint64_t id, uint64_t layer);
 PcBuffer *pc_content_aware_fill_with(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
 PcBuffer *pc_layer_warp(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
@@ -237,7 +238,7 @@ uint64_t GetU64(napi_env env, napi_value value) {
     return 0;
 }
 
-enum class AsyncOp { Open, Export, Filter, Cutout, CutoutSeed, CutoutPreview, CopyVisible, Histogram, PreviewAsync, RenderPixelsAsync, FillPhoto, PerspectiveCrop, ContentAwareFill, ContentAwareFillWith, LayerWarp, LayerPuppetWarp };
+enum class AsyncOp { Open, Export, Filter, Cutout, CutoutSeed, CutoutPreview, CopyVisible, Histogram, PreviewAsync, RenderPixelsAsync, FillPhoto, PerspectiveCrop, ExtendBackground, ContentAwareFill, ContentAwareFillWith, LayerWarp, LayerPuppetWarp };
 struct FilterJobState;
 
 // 入参在 JS 线程拷入，execute 线程只调 pc_*（Session 已线程安全），complete 回 JS 线程 resolve/reject。
@@ -366,6 +367,11 @@ void AsyncExecute(napi_env env, void *data) {
             break;
         case AsyncOp::PerspectiveCrop:
             w->result = TakeString(pc_document_perspective_crop(
+                session, w->id,
+                reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
+            break;
+        case AsyncOp::ExtendBackground:
+            w->result = TakeString(pc_document_extend_background(
                 session, w->id,
                 reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
             break;
@@ -2066,6 +2072,24 @@ napi_value DocumentPerspectiveCrop(napi_env env, napi_callback_info info) {
     return QueueAsync(env, w);
 }
 
+napi_value DocumentExtendBackground(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 2) {
+        return Throw(env, "documentExtendBackground(documentId, paramsJson) needs two arguments");
+    }
+    std::string params;
+    if (!GetString(env, argv[1], params)) {
+        return Throw(env, "documentExtendBackground: paramsJson must be a string");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::ExtendBackground;
+    w->id = GetU64(env, argv[0]);
+    w->params = params;
+    return QueueAsync(env, w);
+}
+
 napi_value ContentAwareFill(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2] = {nullptr, nullptr};
@@ -2300,6 +2324,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"layerClipped", nullptr, LayerClipped, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"documentCrop", nullptr, DocumentCrop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"documentPerspectiveCrop", nullptr, DocumentPerspectiveCrop, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"documentExtendBackground", nullptr, DocumentExtendBackground, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"contentAwareFill", nullptr, ContentAwareFill, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"contentAwareFillWith", nullptr, ContentAwareFillWith, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerWarp", nullptr, LayerWarp, nullptr, nullptr, nullptr, napi_default, nullptr},

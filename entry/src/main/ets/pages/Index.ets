@@ -7,7 +7,7 @@ import { bundleManager, common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { systemShare } from '@kit.ShareKit';
 import { KeyCode } from '@kit.InputKit';
-import { Engine, DocumentInfo, LayerInfo, AdjustmentInfo, HueRangeInfo, GradientStopInfo, LevelsAdjustmentInfo, LevelsChannelInfo, CurvesAdjustmentInfo, CurvePointInfo, SelectionInfo, HistogramInfo, ImageMetadataInfo, emptyAdjustment, flattenLayers, visibleRectLeavesTile, perspectiveQuadValid, perspectiveQuadSize, LayerEffectInfo, LayerEffectsInfo, FxGradientInfo, FxGradientStop, LayerEditInfo, LayerMaskInfo, GuidesInfo, CutoutOutcome, identityLevelsChannel, identityCurve, defaultLevelsAdjustment, defaultCurvesAdjustment, normalizeCurvePoints, curveSamples } from '../engine/Engine';
+import { Engine, DocumentInfo, LayerInfo, AdjustmentInfo, HueRangeInfo, GradientStopInfo, LevelsAdjustmentInfo, LevelsChannelInfo, CurvesAdjustmentInfo, CurvePointInfo, SelectionInfo, HistogramInfo, ImageMetadataInfo, emptyAdjustment, flattenLayers, visibleRectLeavesTile, perspectiveQuadValid, perspectiveQuadSize, extendBackgroundMargins, LayerEffectInfo, LayerEffectsInfo, FxGradientInfo, FxGradientStop, LayerEditInfo, LayerMaskInfo, GuidesInfo, CutoutOutcome, identityLevelsChannel, identityCurve, defaultLevelsAdjustment, defaultCurvesAdjustment, normalizeCurvePoints, curveSamples } from '../engine/Engine';
 import { FilterDef, FilterParamDef, FILTER_GROUPS, FILTERS, filtersInGroup, visibleFiltersInGroup, visibleFilterGroups, firstVisibleFilter, sanitizeHiddenFilterIds, findFilter, buildFilterArgs, wholeStepDomain, wholeStepValue } from '../engine/FilterCatalog';
 import { GalleryParamDef, GalleryPresetDef, GALLERY_CATEGORIES, GALLERY_PRESETS, galleryPresetsInCategory, findGalleryPreset, buildGalleryArgs } from '../engine/GalleryCatalog';
 
@@ -295,6 +295,11 @@ interface WarpStyleOption {
   value: string;
 }
 
+interface ExtendBgOption {
+  label: string;
+  value: string;
+}
+
 interface CafStroke {
   mode: string;
   size: number;
@@ -397,6 +402,21 @@ const WARP_STYLE_OPTIONS: WarpStyleOption[] = [
   { label: '挤压', value: 'squeeze' },
   { label: '扭曲', value: 'twist' },
   { label: '旗帜', value: 'flag' }
+];
+
+const EXT_BG_SIDES: ExtendBgOption[] = [
+  { label: '四周', value: 'all' },
+  { label: '左右', value: 'horizontal' },
+  { label: '上下', value: 'vertical' },
+  { label: '左侧', value: 'left' },
+  { label: '右侧', value: 'right' },
+  { label: '顶部', value: 'top' },
+  { label: '底部', value: 'bottom' }
+];
+
+const EXT_BG_MODES: ExtendBgOption[] = [
+  { label: '镜像扩展', value: 'mirror' },
+  { label: '内容识别', value: 'contentAware' }
 ];
 
 const PHOTO_FIT_OPTIONS: PhotoFitOption[] = [
@@ -681,6 +701,9 @@ struct Index {
   @State warpPoints: number[] = [];
   @State warpStyle: string = 'custom';
   @State warpBend: number = 50;
+  @State extBgMargin: number = 64;
+  @State extBgSides: string = 'all';
+  @State extBgMode: string = 'mirror';
   @State puppetMode: boolean = false;
   @State puppetPins: PuppetPinState[] = [];
   @State cropX0: number = 0;
@@ -1699,6 +1722,46 @@ struct Index {
     } catch (err) {
       this.status = '透视裁剪失败：' + this.messageOf(err as Object);
       this.cropMode = true;
+    } finally {
+      this.busy = false;
+      this.clearBrushPreview();
+      this.redrawCanvas();
+    }
+  }
+
+  /** 扩展背景（CMP-EXTEND-BG@1）：按留白扩画布并在底层生成边缘像素层，可撤销。 */
+  private async extendBackground(): Promise<void> {
+    if (this.docId === 0 || this.busy) {
+      return;
+    }
+    const m = extendBackgroundMargins(this.extBgMargin, this.extBgSides);
+    if (m.left + m.top + m.right + m.bottom <= 0) {
+      this.status = '扩展背景：请调大留白宽度';
+      return;
+    }
+    const params: string = JSON.stringify({
+      left: m.left,
+      top: m.top,
+      right: m.right,
+      bottom: m.bottom,
+      mode: this.extBgMode
+    });
+    const before = this.info;
+    this.busy = true;
+    this.status = '正在扩展背景…';
+    try {
+      const next = await Engine.documentExtendBackground(this.docId, params);
+      const changed: boolean = before === undefined || next.width !== before.width || next.height !== before.height;
+      if (changed) {
+        this.resetView();
+        this.clearAllLayerThumbs();
+      }
+      await this.afterEdit();
+      this.syncSelection();
+      this.syncCanvasDraft();
+      this.status = '已扩展背景 · ' + next.width + ' × ' + next.height;
+    } catch (err) {
+      this.status = '扩展背景失败：' + this.messageOf(err as Object);
     } finally {
       this.busy = false;
       this.clearBrushPreview();
@@ -12027,6 +12090,70 @@ struct Index {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .width('100%')
+
+          // 扩展背景（对标 Compositor 1.9.4 快速背景扩展）。
+          Row({ space: 6 }) {
+            Text('扩展背景').fontSize(9).fontColor(FX_TEXT_MUTED).width(48)
+            Slider({ value: this.extBgMargin, min: 8, max: 256, step: 8 })
+              .layoutWeight(1)
+              .onChange((value: number, mode: SliderChangeMode) => {
+                this.extBgMargin = Math.round(value);
+              })
+            Text(this.extBgMargin + ' px').fontSize(9).fontColor(FX_TEXT_MUTED).width(44)
+          }
+          .width('100%')
+          .margin({ top: 6 })
+
+          Row({ space: 4 }) {
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(EXT_BG_SIDES, (option: ExtendBgOption) => {
+                Text(option.label)
+                  .fontSize(9)
+                  .fontColor(this.extBgSides === option.value ? '#0b1220' : FX_TEXT)
+                  .height(22)
+                  .padding({ left: 6, right: 6 })
+                  .backgroundColor(this.extBgSides === option.value ? COLOR_LAYER_ACCENT : FX_GROUP_BG)
+                  .borderRadius(5)
+                  .onClick(() => {
+                    this.extBgSides = option.value;
+                  })
+              }, (option: ExtendBgOption) => option.value)
+            }
+            .layoutWeight(1)
+          }
+          .width('100%')
+
+          Row({ space: 4 }) {
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(EXT_BG_MODES, (option: ExtendBgOption) => {
+                Text(option.label)
+                  .fontSize(9)
+                  .fontColor(this.extBgMode === option.value ? '#0b1220' : FX_TEXT)
+                  .height(22)
+                  .padding({ left: 6, right: 6 })
+                  .backgroundColor(this.extBgMode === option.value ? COLOR_LAYER_ACCENT : FX_GROUP_BG)
+                  .borderRadius(5)
+                  .onClick(() => {
+                    this.extBgMode = option.value;
+                  })
+              }, (option: ExtendBgOption) => option.value)
+            }
+            .layoutWeight(1)
+            Button('扩展背景')
+              .id('extendBackgroundBtn')
+              .fontSize(10)
+              .height(26)
+              .padding({ left: 10, right: 10 })
+              .backgroundColor(this.docId !== 0 && !this.busy ? COLOR_LAYER_ACCENT : FX_GROUP_BG)
+              .fontColor(this.docId !== 0 && !this.busy ? '#0b1220' : FX_DISABLED)
+              .borderRadius(6)
+              .enabled(this.docId !== 0 && !this.busy)
+              .onClick(() => {
+                this.extendBackground();
+              })
+          }
+          .width('100%')
+          .margin({ bottom: 6 })
 
           // Warp 预设样式与弯曲强度（对标 Compositor 1.9.4/5）。
           if (this.cropWarp) {

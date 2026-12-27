@@ -196,6 +196,7 @@ declare const native: {
   documentCrop(documentId: number, x0: number, y0: number, x1: number, y1: number): string;
   /** 透视裁剪：paramsJson = {"corners":[[x,y]x4],"width"?,"height"?,"interpolation"?}；返回 Promise<DocumentInfo JSON>。 */
   documentPerspectiveCrop(documentId: number, paramsJson: string): Promise<string>;
+  documentExtendBackground(documentId: number, paramsJson: string): Promise<string>;
   /** 内容识别填充：用选区外像素填充当前像素图层，返回 Promise<{"layerId","bounds","filled","info"}>。 */
   contentAwareFill(documentId: number, layerId: number): Promise<string>;
   /** 带采样笔刷的内容识别填充；paramsJson = {"samplingStrokes":[{mode:"add|subtract",size,points:[[x,y]]}]}。 */
