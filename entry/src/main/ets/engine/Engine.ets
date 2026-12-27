@@ -1895,6 +1895,11 @@ export class Engine {
     return parsed.data;
   }
 
+  /** 变形实时预览：返回 `[w u32][h u32][RGBA8]` 低分辨率预览字节，只读、不改文档。 */
+  static async layerWarpPreview(documentId: number, layerId: number, paramsJson: string): Promise<ArrayBuffer> {
+    return native.layerWarpPreview(documentId, layerId, paramsJson);
+  }
+
   /** 网格变形：points 为 4×4 锚点（行主序，文档 px），异步执行，一次 checkpoint 可撤销。 */
   static async layerWarp(documentId: number, layerId: number, paramsJson: string): Promise<WarpOutcome> {
     const parsed = JSON.parse(await native.layerWarp(documentId, layerId, paramsJson)) as WarpResponse;

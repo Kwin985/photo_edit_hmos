@@ -203,6 +203,7 @@ declare const native: {
   contentAwareFillWith(documentId: number, layerId: number, paramsJson: string): Promise<string>;
   /** 网格变形：paramsJson = {"cols":3,"rows":3,"points":[[x,y]×16]}；返回 Promise<{"layerId","bounds","info"}>。 */
   layerWarp(documentId: number, layerId: number, paramsJson: string): Promise<string>;
+  layerWarpPreview(documentId: number, layerId: number, paramsJson: string): Promise<ArrayBuffer>;
   /** 多图钉变形：paramsJson = {"pins":[{"src":[x,y],"dst":[x,y]}],"mode":"normal","density":"normal","expansion":2}。 */
   layerPuppetWarp(documentId: number, layerId: number, paramsJson: string): Promise<string>;
   /** 画布尺寸调整；anchor ∈ 0..8（row*3+col，行=上/中/下，列=左/中/右），默认 4=中心。 */

@@ -105,6 +105,7 @@ PcBuffer *pc_layer_delete_many(void *session, uint64_t id, const uint8_t *ids, s
 PcBuffer *pc_document_crop(void *session, uint64_t id, int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 PcBuffer *pc_document_perspective_crop(void *session, uint64_t id, const uint8_t *params, size_t params_len);
 PcBuffer *pc_document_extend_background(void *session, uint64_t id, const uint8_t *params, size_t params_len);
+PcBuffer *pc_layer_warp_preview(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len, PcBuffer **out);
 PcBuffer *pc_content_aware_fill(void *session, uint64_t id, uint64_t layer);
 PcBuffer *pc_content_aware_fill_with(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
 PcBuffer *pc_layer_warp(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
@@ -238,7 +239,7 @@ uint64_t GetU64(napi_env env, napi_value value) {
     return 0;
 }
 
-enum class AsyncOp { Open, Export, Filter, Cutout, CutoutSeed, CutoutPreview, CopyVisible, Histogram, PreviewAsync, RenderPixelsAsync, FillPhoto, PerspectiveCrop, ExtendBackground, ContentAwareFill, ContentAwareFillWith, LayerWarp, LayerPuppetWarp };
+enum class AsyncOp { Open, Export, Filter, Cutout, CutoutSeed, CutoutPreview, CopyVisible, Histogram, PreviewAsync, RenderPixelsAsync, FillPhoto, PerspectiveCrop, ExtendBackground, ContentAwareFill, ContentAwareFillWith, LayerWarp, LayerPuppetWarp, WarpPreview };
 struct FilterJobState;
 
 // 入参在 JS 线程拷入，execute 线程只调 pc_*（Session 已线程安全），complete 回 JS 线程 resolve/reject。
@@ -388,6 +389,11 @@ void AsyncExecute(napi_env env, void *data) {
                 session, w->id, w->layer,
                 reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
             break;
+        case AsyncOp::WarpPreview:
+            w->result = TakeString(pc_layer_warp_preview(
+                session, w->id, w->layer,
+                reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size(), &w->bytes));
+            break;
         case AsyncOp::LayerPuppetWarp:
             w->result = TakeString(pc_layer_puppet_warp(
                 session, w->id, w->layer,
@@ -499,7 +505,7 @@ void AsyncComplete(napi_env env, napi_status status, void *data) {
             ResolveAsyncBytes(env, w->deferred, w->bytes->ptr, w->bytes->len);
             pc_buffer_free(w->bytes);
         }
-    } else if (w->op == AsyncOp::PreviewAsync || w->op == AsyncOp::RenderPixelsAsync) {
+    } else if (w->op == AsyncOp::PreviewAsync || w->op == AsyncOp::RenderPixelsAsync || w->op == AsyncOp::WarpPreview) {
         if (w->bytes == nullptr) {
             reject("engine returned no bytes");
         } else {
@@ -2142,6 +2148,25 @@ napi_value LayerWarp(napi_env env, napi_callback_info info) {
     return QueueAsync(env, w);
 }
 
+napi_value LayerWarpPreview(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 3) {
+        return Throw(env, "layerWarpPreview(documentId, layerId, paramsJson) needs three arguments");
+    }
+    std::string params;
+    if (!GetString(env, argv[2], params)) {
+        return Throw(env, "layerWarpPreview: paramsJson must be a string");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::WarpPreview;
+    w->id = GetU64(env, argv[0]);
+    w->layer = GetU64(env, argv[1]);
+    w->params = params;
+    return QueueAsync(env, w);
+}
+
 napi_value LayerPuppetWarp(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3] = {nullptr, nullptr, nullptr};
@@ -2328,6 +2353,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"contentAwareFill", nullptr, ContentAwareFill, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"contentAwareFillWith", nullptr, ContentAwareFillWith, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerWarp", nullptr, LayerWarp, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"layerWarpPreview", nullptr, LayerWarpPreview, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerPuppetWarp", nullptr, LayerPuppetWarp, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"documentResizeCanvas", nullptr, DocumentResizeCanvas, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"guidesGet", nullptr, GuidesGet, nullptr, nullptr, nullptr, napi_default, nullptr},

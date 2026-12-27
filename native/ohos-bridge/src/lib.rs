@@ -7566,24 +7566,85 @@ pub extern "C" fn pc_layer_puppet_warp(session: *mut Session, id: u64, layer: u6
     })
 }
 
+#[derive(Deserialize)]
+struct LayerWarpParams {
+    #[serde(default)]
+    cols: Option<usize>,
+    #[serde(default)]
+    rows: Option<usize>,
+    #[serde(default)]
+    points: Vec<[f64; 2]>,
+    #[serde(default)]
+    style: Option<String>,
+    #[serde(default)]
+    bend: Option<f64>,
+}
+
+impl LayerWarpParams {
+    /// 按预览缩放比例变换控制点坐标；样式预设本身尺寸无关，无需缩放。
+    fn scaled(&self, sx: f64, sy: f64) -> Self {
+        Self {
+            cols: self.cols,
+            rows: self.rows,
+            points: self.points.iter().map(|p| [p[0] * sx, p[1] * sy]).collect(),
+            style: self.style.clone(),
+            bend: self.bend,
+        }
+    }
+
+    /// 校验并构造 Bezier 网格变形；与 `pc_layer_warp` 完全同语义。
+    fn to_warp(&self, bounds: [f64; 4]) -> Result<Warp, String> {
+        let cols = self.cols.unwrap_or(3).clamp(1, 8);
+        let rows = self.rows.unwrap_or(3).clamp(1, 8);
+        let preset = self.style.as_deref().filter(|s| !s.is_empty() && *s != "custom" && *s != "none");
+        let style = match preset {
+            Some(id) => match WarpStyle::parse(id) {
+                Some(v) if v.is_preset() => Some(v),
+                _ => return Err(format!("invalid warp style: {id}")),
+            },
+            None => None,
+        };
+        let bend = self.bend.unwrap_or(50.0);
+        if !bend.is_finite() || !(-100.0..=100.0).contains(&bend) {
+            return Err("warp bend must be a number from -100 to 100".into());
+        }
+        if style.is_none() {
+            let expected = (cols + 1) * (rows + 1);
+            if self.points.len() != expected {
+                return Err(format!("warp expects {} control points, got {}", expected, self.points.len()));
+            }
+            if self.points.iter().flatten().any(|v| !v.is_finite() || v.abs() > 1e7) {
+                return Err("warp control points must be finite".into());
+            }
+        }
+        Ok(if let Some(style) = style {
+            Warp::preset(style, bend, bounds)
+        } else {
+            let mut mesh = BezierMesh::identity(bounds, cols, rows);
+            let mut base = mesh.points.clone();
+            let nx = mesh.nx();
+            for (k, want) in self.points.iter().enumerate() {
+                let i = (k % (cols + 1)) * 3;
+                let j = (k / (cols + 1)) * 3;
+                let index = j * nx + i;
+                let from = base.get(index).copied().unwrap_or([0.0, 0.0]);
+                let delta = [want[0] - from[0], want[1] - from[1]];
+                if delta[0].abs() < 1e-9 && delta[1].abs() < 1e-9 {
+                    continue;
+                }
+                mesh.drag_point(&base, index, delta);
+                base = mesh.points.clone();
+            }
+            Warp::custom(mesh, bounds)
+        })
+    }
+}
+
 /// 网格变形（对标 Compositor Warp 的鸿蒙子集）：4×4 控制点（默认 3×3 网格）拖动后生成 Bezier 网格，
 /// 用 `warp_mesh_surface` 重采样目标图层与蒙版，一次 checkpoint 可撤销。
 /// 参数：`{"cols":3,"rows":3,"points":[[x,y],…]}`（行主序，文档 px）。
 #[unsafe(no_mangle)]
 pub extern "C" fn pc_layer_warp(session: *mut Session, id: u64, layer: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
-    #[derive(Deserialize)]
-    struct Params {
-        #[serde(default)]
-        cols: Option<usize>,
-        #[serde(default)]
-        rows: Option<usize>,
-        #[serde(default)]
-        points: Vec<[f64; 2]>,
-        #[serde(default)]
-        style: Option<String>,
-        #[serde(default)]
-        bend: Option<f64>,
-    }
     guard(move || {
         if session.is_null() {
             return fail("null session");
@@ -7592,33 +7653,10 @@ pub extern "C" fn pc_layer_warp(session: *mut Session, id: u64, layer: u64, para
             Ok(b) => b,
             Err(e) => return fail(e),
         };
-        let params = match serde_json::from_slice::<Params>(raw) {
+        let params = match serde_json::from_slice::<LayerWarpParams>(raw) {
             Ok(p) => p,
             Err(_) => return fail("invalid warp parameters"),
         };
-        let cols = params.cols.unwrap_or(3).clamp(1, 8);
-        let rows = params.rows.unwrap_or(3).clamp(1, 8);
-        let preset = params.style.as_deref().filter(|s| !s.is_empty() && *s != "custom" && *s != "none");
-        let style = match preset {
-            Some(id) => match WarpStyle::parse(id) {
-                Some(v) if v.is_preset() => Some(v),
-                _ => return fail(format!("invalid warp style: {id}")),
-            },
-            None => None,
-        };
-        let bend = params.bend.unwrap_or(50.0);
-        if !bend.is_finite() || !(-100.0..=100.0).contains(&bend) {
-            return fail("warp bend must be a number from -100 to 100");
-        }
-        if style.is_none() {
-            let expected = (cols + 1) * (rows + 1);
-            if params.points.len() != expected {
-                return fail(format!("warp expects {} control points, got {}", expected, params.points.len()));
-            }
-            if params.points.iter().flatten().any(|v| !v.is_finite() || v.abs() > 1e7) {
-                return fail("warp control points must be finite");
-            }
-        }
         // SAFETY: live session pointer.
         let s = unsafe { &*session };
         let entry = match s.entry_mut(id) {
@@ -7639,25 +7677,9 @@ pub extern "C" fn pc_layer_warp(session: *mut Session, id: u64, layer: u64, para
             };
             let b = doc.bounds();
             let bounds = [b.x0 as f64, b.y0 as f64, b.x1 as f64, b.y1 as f64];
-            let warp = if let Some(style) = style {
-                Warp::preset(style, bend, bounds)
-            } else {
-                let mut mesh = BezierMesh::identity(bounds, cols, rows);
-                let mut base = mesh.points.clone();
-                let nx = mesh.nx();
-                for (k, want) in params.points.iter().enumerate() {
-                    let i = (k % (cols + 1)) * 3;
-                    let j = (k / (cols + 1)) * 3;
-                    let index = j * nx + i;
-                    let from = base.get(index).copied().unwrap_or([0.0, 0.0]);
-                    let delta = [want[0] - from[0], want[1] - from[1]];
-                    if delta[0].abs() < 1e-9 && delta[1].abs() < 1e-9 {
-                        continue;
-                    }
-                    mesh.drag_point(&base, index, delta);
-                    base = mesh.points.clone();
-                }
-                Warp::custom(mesh, bounds)
+            let warp = match params.to_warp(bounds) {
+                Ok(w) => w,
+                Err(e) => return fail(e),
             };
             let map = |x: f64, y: f64| warp.map(x, y);
             let warped = warp_mesh_surface(&surface, b, &map, Interp::Bicubic);
@@ -7688,6 +7710,126 @@ pub extern "C" fn pc_layer_warp(session: *mut Session, id: u64, layer: u64, para
             }
             None => fail(format!("layer not found: {layer}")),
         }
+    })
+}
+
+/// Warp / 图钉的实时低分辨率预览：对合成缩略图施加同等变形，输出 `[w u32][h u32][RGBA8]`。
+/// 只读，不 checkpoint、不改 revision；所有坐标按预览比例缩放，几何与提交式变形一致。
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_layer_warp_preview(
+    session: *mut Session,
+    id: u64,
+    layer: u64,
+    params_ptr: *const u8,
+    params_len: usize,
+    out: *mut *mut PcBuffer,
+) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        if out.is_null() {
+            return fail("null warp preview output");
+        }
+        let raw = match unsafe { slice(params_ptr, params_len) } {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let mut value: Value = match serde_json::from_slice(raw) {
+            Ok(v) => v,
+            Err(_) => return fail("invalid warp preview parameters"),
+        };
+        let kind = value.get("kind").and_then(Value::as_str).unwrap_or("warp").to_string();
+        if kind != "warp" && kind != "puppet" {
+            return fail(format!("invalid warp preview kind: {kind}"));
+        }
+        let side = value.get("side").and_then(Value::as_u64).unwrap_or(320).clamp(64, 640) as u32;
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("kind");
+            obj.remove("side");
+        }
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let entry_guard = entry.read().unwrap_or_else(|e| e.into_inner());
+        let doc = &entry_guard.doc;
+        if find_layer(&doc.layers, layer).is_none() {
+            return fail(format!("layer not found: {layer}"));
+        }
+        let (pw, ph) = photocraft_compose::thumbnail_size(doc, side);
+        let sx = pw as f64 / doc.size.width.max(1) as f64;
+        let sy = ph as f64 / doc.size.height.max(1) as f64;
+        let flat = photocraft_compose::thumbnail(doc, side);
+        let fmt = PixelFormat::new(ColorMode::Rgb, SampleType::U8, true);
+        let mut input = vec![0.0f32; pw as usize * ph as usize * 4];
+        for (i, px) in flat.pixels.chunks_exact(4).enumerate() {
+            input[i * 4] = px[0] as f32 / 255.0;
+            input[i * 4 + 1] = px[1] as f32 / 255.0;
+            input[i * 4 + 2] = px[2] as f32 / 255.0;
+            input[i * 4 + 3] = px[3] as f32 / 255.0;
+        }
+        let mut surface = Surface::new(fmt);
+        if let Err(e) = surface.try_write_region(Rect::from_xywh(0, 0, pw, ph), &input) {
+            return fail(format!("could not build warp preview: {e:?}"));
+        }
+        let rect = Rect::from_xywh(0, 0, pw, ph);
+        let preview = if kind == "warp" {
+            let params: LayerWarpParams = match serde_json::from_value(value) {
+                Ok(p) => p,
+                Err(_) => return fail("invalid warp preview parameters"),
+            };
+            let warp = match params.scaled(sx, sy).to_warp([0.0, 0.0, pw as f64, ph as f64]) {
+                Ok(w) => w,
+                Err(e) => return fail(e),
+            };
+            let map = |x: f64, y: f64| warp.map(x, y);
+            warp_mesh_surface(&surface, rect, &map, Interp::Bilinear)
+        } else {
+            let mut warp: PuppetWarp = match serde_json::from_value(value) {
+                Ok(w) => w,
+                Err(_) => return fail("invalid puppet warp preview parameters"),
+            };
+            if warp.pins.len() > 100 {
+                return fail("puppet warp supports at most 100 pins");
+            }
+            if !warp.expansion.is_finite() || !(-100.0..=100.0).contains(&warp.expansion) {
+                return fail("puppet warp expansion must be from -100 to 100");
+            }
+            for pin in &mut warp.pins {
+                if pin.src.iter().chain(pin.dst.iter()).any(|v| !v.is_finite() || v.abs() > 1e7) {
+                    return fail("puppet warp pin points must be finite");
+                }
+                pin.src[0] *= sx;
+                pin.src[1] *= sy;
+                pin.dst[0] *= sx;
+                pin.dst[1] *= sy;
+            }
+            warp.expansion *= sx;
+            if warp.is_identity() {
+                return fail("puppet warp needs at least one moved pin");
+            }
+            match puppet_warp_with_mask(&surface, rect, &warp, Interp::Bilinear, None) {
+                Some((out, _)) => out,
+                None => return fail("puppet warp stretches the content too far"),
+            }
+        };
+        let data = match preview.try_read_region(rect) {
+            Ok(v) => v,
+            Err(e) => return fail(format!("could not read warp preview: {e:?}")),
+        };
+        let mut rgba = vec![0u8; pw as usize * ph as usize * 4];
+        for (i, px) in data.chunks_exact(4).enumerate() {
+            rgba[i * 4] = (px[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[i * 4 + 1] = (px[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[i * 4 + 2] = (px[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[i * 4 + 3] = (px[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        // SAFETY: out is a caller-provided slot.
+        unsafe { *out = PcBuffer::from_vec(preview_bytes(Rgba8Image { width: pw, height: ph, pixels: rgba })) };
+        ok(json!({ "width": pw, "height": ph }))
     })
 }
 
@@ -12128,6 +12270,52 @@ mod edit_api_tests {
         let failed = read_json(pc_layer_warp(ctx.session, ctx.doc, layer, body.as_ptr(), body.len()), "warp 控制点错误");
         assert_eq!(failed["ok"].as_bool(), Some(false), "控制点数量错误应失败");
         assert_eq!(ctx.revision(), rev1, "失败不得递增 revision");
+    }
+
+    /// 实时变形预览：只读、返回带宽高头的 RGBA8 缩略图，warp 预设与 puppet 图钉均可提交。
+    #[test]
+    fn layer_warp_preview_is_readonly_and_scaled() {
+        let ctx = open_sample();
+        let layer = sample_base_layer(&ctx);
+        let rev0 = ctx.revision();
+        let body = json!({"kind": "warp", "style": "bulge", "bend": 80.0, "side": 256}).to_string();
+        let mut out: *mut PcBuffer = std::ptr::null_mut();
+        let state = read_json(
+            pc_layer_warp_preview(ctx.session, ctx.doc, layer, body.as_ptr(), body.len(), &mut out),
+            "pc_layer_warp_preview warp",
+        );
+        assert_ok(&state, "pc_layer_warp_preview warp");
+        let bytes = take_bytes(out, "warp preview bytes");
+        let w = state["data"]["width"].as_u64().unwrap_or(0) as usize;
+        let h = state["data"]["height"].as_u64().unwrap_or(0) as usize;
+        assert!(w > 0 && h > 0 && w <= 256 && h <= 256, "预览尺寸受限: {w}x{h}");
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4])) as usize, w, "头宽一致");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4])) as usize, h, "头高一致");
+        assert_eq!(bytes.len(), 8 + w * h * 4, "RGBA8 字节长度契约");
+        assert_eq!(ctx.revision(), rev0, "预览不得递增 revision");
+
+        let pins = json!({"kind": "puppet", "pins": [{"src": [120, 120], "dst": [160, 150]}], "side": 128}).to_string();
+        let mut out2: *mut PcBuffer = std::ptr::null_mut();
+        let state2 = read_json(
+            pc_layer_warp_preview(ctx.session, ctx.doc, layer, pins.as_ptr(), pins.len(), &mut out2),
+            "pc_layer_warp_preview puppet",
+        );
+        assert_ok(&state2, "pc_layer_warp_preview puppet");
+        let bytes2 = take_bytes(out2, "puppet preview bytes");
+        let w2 = state2["data"]["width"].as_u64().unwrap_or(0) as usize;
+        let h2 = state2["data"]["height"].as_u64().unwrap_or(0) as usize;
+        assert!(w2 > 0 && h2 > 0 && w2 <= 128 && h2 <= 128, "图钉预览尺寸受限: {w2}x{h2}");
+        assert_eq!(bytes2.len(), 8 + w2 * h2 * 4, "图钉预览字节长度契约");
+        assert_eq!(ctx.revision(), rev0, "图钉预览不得递增 revision");
+
+        let bad = json!({"kind": "unknown"}).to_string();
+        let mut out3: *mut PcBuffer = std::ptr::null_mut();
+        let failed = read_json(
+            pc_layer_warp_preview(ctx.session, ctx.doc, layer, bad.as_ptr(), bad.len(), &mut out3),
+            "warp preview 非法 kind",
+        );
+        assert_err(&failed, "warp preview 非法 kind", "invalid warp preview kind");
+        assert!(out3.is_null(), "失败不得分配输出缓冲");
     }
 
     /// 内容识别填充：选区内像素被替换、一次 undo 逐像素恢复；无选区零副作用。

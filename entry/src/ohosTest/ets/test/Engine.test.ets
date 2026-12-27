@@ -60,6 +60,12 @@ interface PuppetParamsTest {
   expansion: number;
 }
 
+interface WarpPreviewPuppetTest {
+  kind: string;
+  pins: PuppetPinTest[];
+  side: number;
+}
+
 /** 构造最简图层，供 flattenLayers 的结构化断言使用。 */
 function makeLayer(id: number, isGroup: boolean, expanded: boolean, children: LayerInfo[]): LayerInfo {
   return {
@@ -898,6 +904,41 @@ export default function engineTest() {
         }));
         expect(caf.width).assertEqual(86);
         expect(caf.height).assertEqual(62);
+      } finally {
+        Engine.close(docId);
+      }
+    });
+
+    it('layerWarpPreviewIsReadonlyAndBounded', 0, async () => {
+      // CMP-WARP-PREVIEW@1：低分辨率预览返回带 [w u32][h u32] 头的 RGBA8，且不改文档 revision。
+      const docId: number = Engine.newDocument(64, 48, 'warp-preview').id;
+      try {
+        const layerId: number = Engine.info(docId).layers[0].id;
+        const rev0: number = Engine.revision(docId);
+        const warpParams: string = JSON.stringify({ kind: 'warp', style: 'bulge', bend: 60, side: 128 });
+        const bytes: ArrayBuffer = await Engine.layerWarpPreview(docId, layerId, warpParams);
+        const view = new DataView(bytes);
+        const w: number = view.getUint32(0, true);
+        const h: number = view.getUint32(4, true);
+        expect(w > 0 && w <= 128 && h > 0 && h <= 128).assertTrue();
+        expect(bytes.byteLength).assertEqual(8 + w * h * 4);
+        expect(Engine.revision(docId)).assertEqual(rev0);
+
+        const pin: PuppetPinTest = { src: [10, 10], dst: [20, 20] };
+        const puppet: WarpPreviewPuppetTest = { kind: 'puppet', pins: [pin], side: 64 };
+        const puppetParams: string = JSON.stringify(puppet);
+        const bytes2: ArrayBuffer = await Engine.layerWarpPreview(docId, layerId, puppetParams);
+        const view2 = new DataView(bytes2);
+        const w2: number = view2.getUint32(0, true);
+        const h2: number = view2.getUint32(4, true);
+        expect(w2 > 0 && w2 <= 64 && h2 > 0 && h2 <= 64).assertTrue();
+        expect(bytes2.byteLength).assertEqual(8 + w2 * h2 * 4);
+        expect(Engine.revision(docId)).assertEqual(rev0);
+
+        const bad: string = await caughtMessageAsync(async () => {
+          await Engine.layerWarpPreview(docId, layerId, JSON.stringify({ kind: 'unknown' }));
+        });
+        expect(bad.indexOf('invalid warp preview kind') >= 0).assertTrue();
       } finally {
         Engine.close(docId);
       }

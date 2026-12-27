@@ -586,6 +586,9 @@ struct Index {
   @State cutoutPreviewMap: image.PixelMap | undefined = undefined;
   private cutoutPreviewGeneration: number = 0;
   private cutoutPreviewTimer: number = 0;
+  @State warpPreviewMap: image.PixelMap | undefined = undefined;
+  private warpPreviewGeneration: number = 0;
+  private warpPreviewTimer: number = 0;
   @State shapeRadius: number = 0;
   @State shapeLineWidth: number = 12;
   @State textContent: string = 'ArtPhoto';
@@ -901,6 +904,7 @@ struct Index {
 
   // 进入裁剪模式（R1.1）：无文档/忙时直接 return（零副作用）。
   private cropEnter(): void {
+    this.clearWarpPreview();
     const info = this.info;
     if (!this.cropEnabled() || info === undefined) {
       return;
@@ -943,6 +947,7 @@ struct Index {
     if (!this.cropMode) {
       return;
     }
+    this.clearWarpPreview();
     // 恢复进入时的视图快照（R6.3，浮点精确回写，无容差累积）。
     this.zoom = this.cropViewZoom;
     this.panX = this.cropViewPanX;
@@ -980,6 +985,7 @@ struct Index {
     if (!this.cropMode) {
       return;
     }
+    this.clearWarpPreview();
     this.cropMode = false;
     this.cropPerspective = false;
     this.cropWarp = false;
@@ -1551,6 +1557,7 @@ struct Index {
   // ---- 透视裁剪（CMP-PERSPECTIVE@1）：四角拖拽，复用 cropMode 生命周期 ----
 
   private perspEnter(): void {
+    this.clearWarpPreview();
     const info = this.info;
     if (!this.cropEnabled() || info === undefined) {
       return;
@@ -1772,6 +1779,7 @@ struct Index {
   // ---- 网格变形（CMP-WARP@1）：4×4 锚点，复用 cropMode 生命周期 ----
 
   private warpEnter(): void {
+    this.clearWarpPreview();
     const info = this.info;
     if (!this.cropEnabled() || info === undefined || !this.canFilter()) {
       this.status = '网格变形：请先在图层列表选中像素图层';
@@ -1847,6 +1855,7 @@ struct Index {
     next[this.warpIndex * 2] = Math.max(0, Math.min(info.width, (screenX - this.displayLeft()) / scale + this.regionX));
     next[this.warpIndex * 2 + 1] = Math.max(0, Math.min(info.height, (screenY - this.displayTop()) / scale + this.regionY));
     this.warpPoints = next;
+    this.scheduleWarpPreview();
     this.redrawCanvas();
   }
 
@@ -1901,6 +1910,7 @@ struct Index {
   }
 
   private async warpApply(): Promise<void> {
+    this.clearWarpPreview();
     if (!this.cropWarp || this.busy || this.docId === 0 || !this.canFilter() || this.warpPoints.length !== 32) {
       return;
     }
@@ -1941,6 +1951,7 @@ struct Index {
   // ---- 多图钉变形（CMP-PUPPET@1）：点画布添加图钉，拖动图钉末端变形 ----
 
   private puppetEnter(): void {
+    this.clearWarpPreview();
     const info = this.info;
     if (!this.cropEnabled() || info === undefined || !this.canFilter()) {
       this.status = '图钉变形：请先在图层列表选中像素图层';
@@ -2008,6 +2019,7 @@ struct Index {
       this.puppetDragging = next.length - 1;
       this.status = '已添加图钉 ' + next.length + '：拖到目标位置';
     }
+    this.scheduleWarpPreview();
     this.redrawCanvas();
   }
 
@@ -2020,6 +2032,7 @@ struct Index {
     const pin: PuppetPinState = next[this.puppetDragging];
     next[this.puppetDragging] = { src: pin.src, dst: point };
     this.puppetPins = next;
+    this.scheduleWarpPreview();
     this.redrawCanvas();
   }
 
@@ -2058,6 +2071,7 @@ struct Index {
   }
 
   private async puppetApply(): Promise<void> {
+    this.clearWarpPreview();
     if (!this.puppetMode || this.busy || this.docId === 0 || !this.canFilter() || this.puppetPins.length === 0) {
       if (this.puppetPins.length === 0) {
         this.status = '图钉变形：请先点画布添加至少一个图钉';
@@ -10405,6 +10419,16 @@ struct Index {
             .position({ x: this.displayLeft(), y: this.displayTop() })
             .hitTestBehavior(HitTestMode.None)
         }
+        // Warp / 图钉实时低分辨率预览：与底图同尺寸同位置叠加，不拦截画布手势。
+        if (this.cropMode && (this.cropWarp || this.puppetMode) && this.warpPreviewMap !== undefined) {
+          Image(this.warpPreviewMap as image.PixelMap)
+            .objectFit(ImageFit.Fill)
+            .interpolation(ImageInterpolation.Medium)
+            .width(this.displayWidth())
+            .height(this.displayHeight())
+            .position({ x: this.displayLeft(), y: this.displayTop() })
+            .hitTestBehavior(HitTestMode.None)
+        }
       } else if (this.info === undefined) {
         Column({ space: 10 }) {
           Text('还没有打开图片')
@@ -12170,6 +12194,11 @@ struct Index {
                     .borderRadius(5)
                     .onClick(() => {
                       this.warpStyle = option.value;
+                      if (option.value !== 'custom') {
+                        this.scheduleWarpPreview();
+                      } else {
+                        this.clearWarpPreview();
+                      }
                     })
                 }, (option: WarpStyleOption) => option.value)
               }
@@ -12180,6 +12209,9 @@ struct Index {
                   .layoutWeight(1)
                   .onChange((value: number) => {
                     this.warpBend = value;
+                    if (this.warpStyle !== 'custom') {
+                      this.scheduleWarpPreview();
+                    }
                   })
                 Text(Math.round(this.warpBend).toString()).fontSize(9).fontColor(FX_TEXT_MUTED).width(30)
               }
@@ -17156,6 +17188,97 @@ struct Index {
     .height('100%')
     .backgroundColor(COLOR_ROOT)
   }
+  private clearWarpPreview(): void {
+    this.warpPreviewGeneration++;
+    if (this.warpPreviewTimer !== 0) {
+      clearTimeout(this.warpPreviewTimer);
+      this.warpPreviewTimer = 0;
+    }
+    const old = this.warpPreviewMap;
+    this.warpPreviewMap = undefined;
+    if (old !== undefined) {
+      this.safeRelease(old);
+    }
+  }
+
+  /** 拖拽锚点/图钉或调预设时防抖，最后一次参数胜出。 */
+  private scheduleWarpPreview(): void {
+    if (this.docId === 0 || this.selectedLayerId === 0 || !this.cropMode ||
+      (!this.cropWarp && !this.puppetMode)) {
+      return;
+    }
+    if (this.warpPreviewTimer !== 0) {
+      clearTimeout(this.warpPreviewTimer);
+    }
+    this.warpPreviewTimer = setTimeout(() => {
+      this.warpPreviewTimer = 0;
+      this.refreshWarpPreview();
+    }, 120);
+  }
+
+  /** 实时变形预览走只读 ABI：在合成缩略图上施加同等变形，不改文档、不进撤销栈。 */
+  private async refreshWarpPreview(): Promise<void> {
+    if (this.docId === 0 || this.selectedLayerId === 0 || !this.cropMode ||
+      (!this.cropWarp && !this.puppetMode)) {
+      return;
+    }
+    let params: string = '';
+    if (this.cropWarp) {
+      if (this.warpStyle !== 'custom') {
+        params = JSON.stringify({ kind: 'warp', style: this.warpStyle, bend: this.warpBend, side: 320 });
+      } else if (this.warpPoints.length === 32) {
+        const corners: number[][] = [];
+        for (let i = 0; i < 16; i++) {
+          corners.push([this.warpPoints[i * 2], this.warpPoints[i * 2 + 1]]);
+        }
+        params = JSON.stringify({ kind: 'warp', cols: 3, rows: 3, points: corners, side: 320 });
+      }
+    } else if (this.puppetPins.length > 0) {
+      params = JSON.stringify({
+        kind: 'puppet', pins: this.puppetPins, mode: 'normal', density: 'normal', expansion: 2, side: 320
+      });
+    } else {
+      this.clearWarpPreview();
+      return;
+    }
+    if (params.length === 0) {
+      return;
+    }
+    const token = ++this.warpPreviewGeneration;
+    try {
+      const bytes = await Engine.layerWarpPreview(this.docId, this.selectedLayerId, params);
+      if (token !== this.warpPreviewGeneration || !this.cropMode ||
+        (!this.cropWarp && !this.puppetMode)) {
+        return;
+      }
+      const view = new DataView(bytes);
+      const width = view.getUint32(0, true);
+      const height = view.getUint32(4, true);
+      if (width === 0 || height === 0) {
+        return;
+      }
+      const options: image.InitializationOptions = {
+        size: { width: width, height: height },
+        pixelFormat: image.PixelMapFormat.RGBA_8888,
+        srcPixelFormat: image.PixelMapFormat.RGBA_8888,
+        alphaType: image.AlphaType.UNPREMUL
+      };
+      const next = await image.createPixelMap(bytes.slice(8), options);
+      if (token !== this.warpPreviewGeneration || !this.cropMode ||
+        (!this.cropWarp && !this.puppetMode)) {
+        this.safeRelease(next);
+        return;
+      }
+      const old = this.warpPreviewMap;
+      this.warpPreviewMap = next;
+      if (old !== undefined) {
+        this.safeRelease(old);
+      }
+    } catch (err) {
+      // 预览失败不打断编辑；提交时由原生 ABI 给出准确错误。
+    }
+  }
+
   private clearCutoutPreview(): void {
     this.cutoutPreviewGeneration++;
     if (this.cutoutPreviewTimer !== 0) {
