@@ -293,6 +293,40 @@ fn apply_depth_mode(adj: &Adjustment, buf: &mut Buffer, transfer: Transfer, dept
             let curves = BalanceCurve::rgb([*shadows, *midtones, *highlights], *preserve_luminosity);
             map_rgb(buf, |c| std::array::from_fn(|ch| curves[ch].eval(c[ch])))
         }
+        Adjustment::Vignette { amount, midpoint, roundness, feather } => {
+            if *amount == 0.0 || buf.px.is_empty() {
+                return;
+            }
+            let w = buf.rect.width().max(1) as usize;
+            let h = buf.rect.height().max(1) as usize;
+            let (wf, hf) = (w as f32, h as f32);
+            let (cx, cy) = (wf * 0.5, hf * 0.5);
+            // 0 = 矩形遮罩，1 = 圆形遮罩；边缘中点为 1，四角约 1.414。
+            let round = ((*roundness / 100.0).clamp(-1.0, 1.0) + 1.0) * 0.5;
+            let start = (*midpoint / 100.0).clamp(0.0, 1.0) * 0.9;
+            let width = (*feather / 100.0).clamp(0.0, 1.0) * 0.7 + 0.02;
+            let amount = (*amount / 100.0).clamp(-1.0, 1.0);
+            let smooth = |x: f32| {
+                let t = ((x - start) / width).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            for (i, p) in buf.px.iter_mut().enumerate() {
+                if p[3] <= 0.0 {
+                    continue;
+                }
+                let x = (i % w) as f32 + 0.5;
+                let y = (i / w) as f32 + 0.5;
+                let dx = (x - cx) / cx;
+                let dy = (y - cy) / cy;
+                let rect = dx.abs().max(dy.abs());
+                let radial = ((dx * dx + dy * dy) * 0.5).sqrt();
+                let d = rect + (radial - rect) * round;
+                let factor = (1.0 - amount * smooth(d)).max(0.0);
+                p[0] = (p[0] * factor).clamp(0.0, 1.0);
+                p[1] = (p[1] * factor).clamp(0.0, 1.0);
+                p[2] = (p[2] * factor).clamp(0.0, 1.0);
+            }
+        }
         Adjustment::SelectiveColor { relative, adjustments } => map_rgb(buf, |c| selective_color(c, *relative, adjustments)),
         Adjustment::ColorLookup { lut: Some(table), size, tetrahedral, dither, .. } if lut3d_len(*size).is_some_and(|len| table.len() >= len) => {
             let (n, w, x0, y0) = (*size as usize, buf.rect.width().max(1) as usize, buf.rect.x0, buf.rect.y0);
@@ -479,6 +513,45 @@ mod white_balance_tests {
         let half = vec![[0.5, 0.5, 0.5, 0.4]];
         let out = apply(&Adjustment::WhiteBalance { temperature: 80.0, tint: 30.0 }, half.clone());
         assert!((out[0][3] - 0.4).abs() < 1e-6, "alpha {:?}", out[0]);
+    }
+}
+
+#[cfg(test)]
+mod vignette_tests {
+    use super::*;
+
+    fn grid(w: i32, h: i32) -> Vec<[f32; 4]> {
+        vec![[0.5, 0.5, 0.5, 1.0]; (w * h) as usize]
+    }
+
+    fn run(adj: &Adjustment, w: i32, h: i32) -> Vec<[f32; 4]> {
+        let mut buf = Buffer { rect: crate::Rect::new(0, 0, w, h), px: grid(w, h) };
+        apply(adj, &mut buf);
+        std::mem::take(&mut buf.px)
+    }
+
+    #[test]
+    fn vignette_zero_is_identity() {
+        let original = grid(5, 5);
+        let out = run(&Adjustment::Vignette { amount: 0.0, midpoint: 50.0, roundness: 0.0, feather: 50.0 }, 5, 5);
+        assert_eq!(out, original);
+    }
+
+    #[test]
+    fn positive_amount_darkens_corners_and_keeps_the_centre() {
+        let out = run(&Adjustment::Vignette { amount: 100.0, midpoint: 50.0, roundness: 100.0, feather: 50.0 }, 9, 9);
+        let centre = out[4 * 9 + 4];
+        let corner = out[0];
+        assert!((centre[0] - 0.5).abs() < 1e-4, "centre {centre:?}");
+        assert!(corner[0] < 0.2, "corner {corner:?}");
+        assert!((corner[3] - 1.0).abs() < 1e-6, "alpha {corner:?}");
+    }
+
+    #[test]
+    fn negative_amount_lightens_edges() {
+        let out = run(&Adjustment::Vignette { amount: -100.0, midpoint: 50.0, roundness: 100.0, feather: 50.0 }, 9, 9);
+        assert!(out[0][0] > 0.9, "corner {:?}", out[0]);
+        assert!((out[4 * 9 + 4][0] - 0.5).abs() < 1e-4);
     }
 }
 

@@ -130,6 +130,9 @@ fn adjustments() -> Vec<(Adjustment, bool)> {
             // preserved, sliders approximated); the native manifest keeps it verbatim, so it
             // has no exact PSD round-trip case in the corpus above.
             | Adjustment::WhiteBalance { .. }
+            // Vignette has no PSD adjustment record (Lens Correction is a filter): PSD export
+            // warns and rasterises it, while the native manifest keeps the sliders verbatim.
+            | Adjustment::Vignette { .. }
             | Adjustment::ChannelMixer { .. }
             | Adjustment::ColorLookup { .. }
             | Adjustment::Invert

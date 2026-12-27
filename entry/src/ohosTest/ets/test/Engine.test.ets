@@ -14,8 +14,8 @@
  *      说明工程缺少 entry/src/ohosTest/ets/testrunner/OpenHarmonyTestRunner.ets。
  */
 import { describe, it, expect } from '@ohos/hypium';
-import { Engine, flattenLayers, visibleRectLeavesTile, LayerInfo } from '../../../main/ets/engine/Engine';
-import { FILTERS, buildFilterArgs } from '../../../main/ets/engine/FilterCatalog';
+import { Engine, flattenLayers, visibleRectLeavesTile, perspectiveQuadValid, perspectiveQuadSize, LayerInfo } from '../../../main/ets/engine/Engine';
+import { FILTERS, buildFilterArgs, wholeStepDomain, wholeStepValue, visibleFiltersInGroup, firstVisibleFilter, sanitizeHiddenFilterIds } from '../../../main/ets/engine/FilterCatalog';
 import { GALLERY_PRESETS, buildGalleryArgs } from '../../../main/ets/engine/GalleryCatalog';
 
 /** 执行动作并返回其抛出的错误信息；未抛错时返回空串。 */
@@ -36,6 +36,16 @@ async function caughtMessageAsync(action: () => Promise<void>): Promise<string> 
     return error instanceof Error ? error.message : String(error);
   }
   return '';
+}
+
+interface CafStrokeTest {
+  mode: string;
+  size: number;
+  points: number[][];
+}
+
+interface CafParamsTest {
+  samplingStrokes: CafStrokeTest[];
 }
 
 /** 构造最简图层，供 flattenLayers 的结构化断言使用。 */
@@ -444,6 +454,24 @@ export default function engineTest() {
       }
     });
 
+    it('previewCutoutReturnsPngWithoutMutation', 0, async () => {
+      const created = Engine.newDocument(64, 48, 'cutout-preview');
+      const docId: number = created.id;
+      const layerId: number = created.info.layers[0].id;
+      try {
+        const before = Engine.history(docId);
+        const png: ArrayBuffer = await Engine.previewCutout(docId, layerId, 0, 0, 32, 0);
+        const head = new Uint8Array(png);
+        expect(head[0]).assertEqual(0x89);
+        expect(head[1]).assertEqual(0x50);
+        const after = Engine.history(docId);
+        expect(after.undo.length).assertEqual(before.undo.length);
+        expect(after.redo.length).assertEqual(before.redo.length);
+      } finally {
+        Engine.close(docId);
+      }
+    });
+
     it('cutoutUnknownDocumentThrows', 0, async () => {
       const created = Engine.newDocument(64, 48, 'cutout-closed');
       const docId: number = created.id;
@@ -639,6 +667,164 @@ export default function engineTest() {
         expect(failures.join(' | ')).assertEqual('');
       } finally {
         Engine.close(docId);
+      }
+    });
+
+    it('wholeStepDomainUsesIntegerTicksForFractionalParams', 0, () => {
+      // CMP-193@1：0.1 步长的滤镜参数映射到 1..1000 整数刻度。
+      const d = wholeStepDomain(0.1, 100, 0.1, 4);
+      expect(d.viewMin).assertEqual(1);
+      expect(d.viewMax).assertEqual(1000);
+      expect(d.viewValue).assertEqual(40);
+      expect(d.scale).assertEqual(0.1);
+      expect(d.text).assertEqual('4.0');
+      expect(wholeStepValue(403, 0.1)).assertEqual(40.3);
+    });
+
+    it('wholeStepDomainUsesPercentTicksForNormalizedParams', 0, () => {
+      // CMP-193@1：0..1 的中心点参数显示为 0..100 整数百分比。
+      const d = wholeStepDomain(0, 1, 0.01, 0.5);
+      expect(d.viewMin).assertEqual(0);
+      expect(d.viewMax).assertEqual(100);
+      expect(d.viewValue).assertEqual(50);
+      expect(d.scale).assertEqual(0.01);
+      expect(d.text).assertEqual('0.50');
+      expect(wholeStepValue(37, 1)).assertEqual(37);
+    });
+
+    it('hiddenFiltersAreSanitizedAndExcludedFromLists', 0, () => {
+      // CMP-FILTER-MENU@1：脏数据去重/剔除；隐藏项从分组列表移除；选中项被隐藏时回退到首个可见项。
+      const clean: string[] = sanitizeHiddenFilterIds(['gaussianBlur', 'notARealFilter', 'gaussianBlur']);
+      expect(clean.length).assertEqual(1);
+      expect(clean[0]).assertEqual('gaussianBlur');
+      const visible = visibleFiltersInGroup('模糊锐化', clean);
+      let hasHidden: boolean = false;
+      for (const def of visible) {
+        if (def.id === 'gaussianBlur') {
+          hasHidden = true;
+        }
+      }
+      expect(hasHidden).assertFalse();
+      const first = firstVisibleFilter(clean);
+      expect(first === undefined ? '' : first.id).assertEqual('boxBlur');
+      const allIds: string[] = [];
+      for (const def of FILTERS) {
+        allIds.push(def.id);
+      }
+      expect(firstVisibleFilter(allIds) === undefined).assertTrue();
+    });
+
+    it('perspectiveQuadHelpersAndCropRoundTrip', 0, async () => {
+      // CMP-PERSPECTIVE@1：UI 凸判定/尺寸估算与 Rust 同语义；ABI 四角映射后画布缩小且可拒绝非法四边形。
+      const quad: number[] = [10, 10, 90, 6, 86, 70, 8, 66];
+      expect(perspectiveQuadValid(quad)).assertTrue();
+      const size: number[] = perspectiveQuadSize(quad);
+      expect(size[0] > 0 && size[1] > 0).assertTrue();
+      expect(perspectiveQuadValid([0, 0, 100, 100, 0, 100, 100, 0])).assertFalse();
+
+      const docId: number = Engine.newDocument(100, 80, 'perspective').id;
+      try {
+        const before = Engine.info(docId);
+        const state = await Engine.documentPerspectiveCrop(docId, JSON.stringify({
+          corners: [[10, 10], [90, 6], [86, 70], [8, 66]],
+          width: 80,
+          height: 60
+        }));
+        expect(state.width).assertEqual(80);
+        expect(state.height).assertEqual(60);
+        expect(before.layers.length).assertEqual(state.layers.length);
+        const bad: string = await caughtMessageAsync(async () => {
+          await Engine.documentPerspectiveCrop(docId, JSON.stringify({
+            corners: [[0, 0], [100, 100], [0, 100], [100, 0]]
+          }));
+        });
+        expect(bad.indexOf('convex quadrilateral') >= 0).assertTrue();
+      } finally {
+        Engine.close(docId);
+      }
+    });
+
+    it('layerWarpRequiresSixteenPointsAndApplies', 0, async () => {
+      // CMP-WARP@1：4×4 锚点提交后返回变形包围盒；控制点数量错误走 reject。
+      const docId: number = Engine.newDocument(60, 60, 'warp').id;
+      try {
+        const layerId: number = Engine.info(docId).layers[0].id;
+        const bad: string = await caughtMessageAsync(async () => {
+          await Engine.layerWarp(docId, layerId, JSON.stringify({ cols: 3, rows: 3, points: [[0, 0]] }));
+        });
+        expect(bad.indexOf('expects 16 control points') >= 0).assertTrue();
+        const points: number[][] = [];
+        for (let j = 0; j <= 3; j++) {
+          for (let i = 0; i <= 3; i++) {
+            points.push([i * 20, j * 20]);
+          }
+        }
+        points[5][0] += 8;
+        points[5][1] += 6;
+        const outcome = await Engine.layerWarp(docId, layerId, JSON.stringify({ cols: 3, rows: 3, points: points }));
+        expect(outcome.layerId).assertEqual(layerId);
+        expect(outcome.bounds.length).assertEqual(4);
+        const preset = await Engine.layerWarp(docId, layerId, JSON.stringify({ style: 'bulge', bend: 60 }));
+        expect(preset.bounds.length).assertEqual(4);
+        const badStyle: string = await caughtMessageAsync(async () => {
+          await Engine.layerWarp(docId, layerId, JSON.stringify({ style: 'notAStyle', bend: 60 }));
+        });
+        expect(badStyle.indexOf('invalid warp style') >= 0).assertTrue();
+      } finally {
+        Engine.close(docId);
+      }
+    });
+
+    it('contentAwareFillRequiresSelectionAndReturnsBounds', 0, async () => {
+      // CMP-CAF@1：无选区 reject；有选区时异步填充返回采样窗口与填充像素数。
+      const docId: number = Engine.newDocument(64, 64, 'caf').id;
+      try {
+        const layerId: number = Engine.info(docId).layers[0].id;
+        const noSelection: string = await caughtMessageAsync(async () => {
+          await Engine.contentAwareFill(docId, layerId);
+        });
+        expect(noSelection.indexOf('no active selection') >= 0).assertTrue();
+        Engine.select(docId, '{"kind":"rect","x0":0,"y0":0,"x1":32,"y1":64}');
+        const stroke: CafStrokeTest = { mode: 'add', size: 20, points: [[40, 10], [55, 40]] };
+        const cafParams: CafParamsTest = { samplingStrokes: [stroke] };
+        const outcome = await Engine.contentAwareFill(docId, layerId, JSON.stringify(cafParams));
+        expect(outcome.layerId).assertEqual(layerId);
+        expect(outcome.filled > 0).assertTrue();
+        expect(outcome.bounds.length).assertEqual(4);
+        const badCafStroke: CafStrokeTest = { mode: 'bad', size: 20, points: [[1, 1]] };
+        const badCafParams: CafParamsTest = { samplingStrokes: [badCafStroke] };
+        const badStroke: string = await caughtMessageAsync(async () => {
+          await Engine.contentAwareFill(docId, layerId, JSON.stringify(badCafParams));
+        });
+        expect(badStroke.indexOf('invalid sampling stroke mode') >= 0).assertTrue();
+      } finally {
+        Engine.close(docId);
+      }
+    });
+
+    it('fillLayerFromPhotoPaintsBlankLayer', 0, async () => {
+      // PHOTO-FILL@1：外部照片填入空白像素层须返回解码尺寸、改层名；非法 fit 走 reject 且无副作用。
+      const source: number = Engine.newDocument(8, 8, 'photo-source').id;
+      const target: number = Engine.newDocument(16, 12, 'photo-target').id;
+      try {
+        const bytes: ArrayBuffer = await Engine.exportImage(source, 'png', 90);
+        const layerId: number = Engine.createLayer(target, 0, '').layerId;
+        const outcome = await Engine.fillLayerFromPhoto(target, layerId, 'fill.png', 'cover', bytes);
+        expect(outcome.layerId).assertEqual(layerId);
+        expect(outcome.fit).assertEqual('cover');
+        expect(outcome.photoWidth).assertEqual(8);
+        expect(outcome.photoHeight).assertEqual(8);
+        const rows = Engine.info(target).layers;
+        const name: string = rows[0].name;
+        expect(name).assertEqual('fill.png');
+        const bad: string = await caughtMessageAsync(async () => {
+          await Engine.fillLayerFromPhoto(target, layerId, 'x.png', 'oops', bytes);
+        });
+        expect(bad.indexOf('invalid fit mode') >= 0).assertTrue();
+        expect(Engine.info(target).layers[0].name).assertEqual('fill.png');
+      } finally {
+        Engine.close(source);
+        Engine.close(target);
       }
     });
 

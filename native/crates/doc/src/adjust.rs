@@ -275,6 +275,15 @@ pub enum Adjustment {
         matrix: [[f32; 4]; 3],
         monochrome: bool,
     },
+    /// Edge vignette (Xingtu-style 暗角). Positive `amount` darkens the edges, negative lightens
+    /// them; `midpoint` 0..100 moves the falloff inwards, `roundness` −100..100 blends a
+    /// rectangular mask into a circular one, `feather` 0..100 widens the transition.
+    Vignette {
+        amount: f32,
+        midpoint: f32,
+        roundness: f32,
+        feather: f32,
+    },
     /// A 3D LUT: `size`³ RGB triplets, red varying fastest (`((b·size + g)·size + r)·3`), in 0..=1.
     /// `lut` is None for a lookup Photoshop stores as an ICC profile (identity here).
     ColorLookup {
@@ -335,6 +344,7 @@ impl Adjustment {
             Adjustment::BlackWhite { .. } => "Black & White",
             Adjustment::PhotoFilter { .. } => "Photo Filter",
             Adjustment::ChannelMixer { .. } => "Channel Mixer",
+            Adjustment::Vignette { .. } => "Vignette",
             Adjustment::ColorLookup { .. } => "Color Lookup",
             Adjustment::Invert => "Invert",
             Adjustment::Posterize { .. } => "Posterize",

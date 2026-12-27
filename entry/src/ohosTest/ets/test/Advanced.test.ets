@@ -960,6 +960,78 @@ export default function advancedTest() {
       });
     });
 
+    it('stickerVectorPathCreatesShape', 0, () => {
+      withDocument(120, 90, 'sticker-path', (id: number) => {
+        const points: number[][] = [];
+        for (let i = 0; i < 10; i++) {
+          const angle = -Math.PI / 2 + i * Math.PI / 5;
+          const r = i % 2 === 0 ? 40 : 16;
+          points.push([60 + Math.cos(angle) * r, 45 + Math.sin(angle) * r]);
+        }
+        const out = Engine.vectorPathCreate(id, JSON.stringify({
+          name: '贴纸 · 星', fill: [0.1, 0.82, 1.0, 1.0], points: points, closed: true
+        }));
+        expect(out.layerId > 0).assertTrue();
+        expect(Engine.info(id).layers.length).assertEqual(2);
+        let kind: string = '';
+        for (const layer of Engine.info(id).layers) {
+          if (layer.id === out.layerId) {
+            kind = layer.kind;
+          }
+        }
+        expect(kind).assertEqual('Shape');
+      });
+    });
+
+    it('borderVectorPathRendersStroke', 0, () => {
+      withDocument(80, 60, 'border-path', (id: number) => {
+        const points: number[][] = [[4, 4], [76, 4], [76, 56], [4, 56]];
+        const out = Engine.vectorPathCreate(id, JSON.stringify({
+          name: '边框 · 黑', stroke: [0, 0, 0, 1], strokeWidth: 8, points: points, closed: true
+        }));
+        expect(out.layerId > 0).assertTrue();
+        const pixels = Engine.renderPixels(id, 0, 0, 80, 60);
+        const raw = new Uint8Array(pixels);
+        expect(raw[0] < 40).assertTrue();
+        expect(raw[1] < 40).assertTrue();
+        expect(raw[2] < 40).assertTrue();
+      });
+    });
+
+    it('offscreenCanvasPacksPng', 0, async () => {
+      const canvas = new OffscreenCanvas(32, 32);
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ff0000';
+      ctx.fillRect(0, 0, 32, 32);
+      const pixels = ctx.getImageData(0, 0, 32, 32);
+      expect(pixels.data[0]).assertEqual(255);
+      const init: image.InitializationOptions = {
+        size: { width: 32, height: 32 },
+        pixelFormat: image.PixelMapFormat.RGBA_8888,
+        editable: false
+      };
+      const composed = await image.createPixelMap(pixels.data.buffer as ArrayBuffer, init);
+      const packer = image.createImagePacker();
+      const png = await packer.packing(composed, { format: 'image/png', quality: 100 });
+      const head = new Uint8Array(png);
+      expect(head[0]).assertEqual(0x89);
+      expect(head[1]).assertEqual(0x50);
+      composed.release();
+      packer.release();
+    });
+
+    it('vignetteRoundTrip', 0, () => {
+      withDocument(60, 40, 'adj-vignette', (id: number) => {
+        Engine.addAdjustment(id, 'vignette', '{"amount":60,"midpoint":40,"roundness":80,"feather":30}');
+        const v = Engine.adjustment(id, Engine.info(id).layers[0].id);
+        expect(v.type).assertEqual('vignette');
+        expect(v.amount).assertEqual(60);
+        expect(v.midpoint).assertEqual(40);
+        expect(v.roundness).assertEqual(80);
+        expect(v.feather).assertEqual(30);
+      });
+    });
+
     it('blackWhiteGradientMapAndColorLookupRoundTrip', 0, () => {
       withDocument(60, 40, 'adj-color', (id: number) => {
         const backgroundId: number = Engine.info(id).layers[0].id;

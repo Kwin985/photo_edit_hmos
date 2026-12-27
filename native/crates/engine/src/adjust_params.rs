@@ -192,6 +192,18 @@ pub fn from_params(kind: &str, p: &Value, base: Option<&Adjustment>, mode: Color
             }
             Adjustment::ChannelMixer { matrix, monochrome }
         }
+        "vignette" => {
+            let (a0, m0, r0, f0) = match base {
+                Some(Adjustment::Vignette { amount, midpoint, roundness, feather }) => (*amount, *midpoint, *roundness, *feather),
+                _ => (0.0, 50.0, 0.0, 50.0),
+            };
+            Adjustment::Vignette {
+                amount: r.num("amount", a0, -100.0, 100.0)?,
+                midpoint: r.num("midpoint", m0, 0.0, 100.0)?,
+                roundness: r.num("roundness", r0, -100.0, 100.0)?,
+                feather: r.num("feather", f0, 0.0, 100.0)?,
+            }
+        }
         "gradientMap" => {
             let (stops0, rev0, dither0) = match base {
                 Some(Adjustment::GradientMap { stops, reverse, dither }) => (stops.clone(), *reverse, *dither),
@@ -218,6 +230,9 @@ pub fn to_params(adj: &Adjustment) -> Value {
         Adjustment::Posterize { levels } => json!({"levels": levels}),
         Adjustment::Exposure { exposure, offset, gamma } => json!({"exposure": exposure, "offset": offset, "gamma": gamma}),
         Adjustment::Vibrance { vibrance, saturation } => json!({"vibrance": vibrance, "saturation": saturation}),
+        Adjustment::Vignette { amount, midpoint, roundness, feather } => {
+            json!({"amount": amount, "midpoint": midpoint, "roundness": roundness, "feather": feather})
+        }
         Adjustment::HueSaturation { hue, saturation, lightness, colorize, ranges } => {
             let mut v = json!({"hue": hue, "saturation": saturation, "lightness": lightness, "colorize": colorize});
             for (key, r) in HUE_RANGES.iter().zip(ranges.iter()) {

@@ -53,6 +53,7 @@ PcBuffer *pc_vector_path_rasterize(void *session, uint64_t id, const uint8_t *pa
 PcBuffer *pc_vector_path_to_selection(void *session, uint64_t id, const uint8_t *params, size_t params_len);
 PcBuffer *pc_cutout_remove_background(void *session, uint64_t id, const uint8_t *params, size_t params_len);
 PcBuffer *pc_cutout(void *session, uint64_t id, const uint8_t *params, size_t params_len);
+PcBuffer *pc_cutout_preview(void *session, uint64_t id, const uint8_t *params, size_t params_len, PcBuffer **out);
 PcBuffer *pc_font_register(const uint8_t *data, size_t data_len);
 PcBuffer *pc_text_create(void *session, uint64_t id, const uint8_t *params, size_t params_len);
 PcBuffer *pc_layer_edit_get(void *session, uint64_t id, uint64_t layer);
@@ -67,6 +68,8 @@ PcBuffer *pc_layer_blend(void *session, uint64_t id, uint64_t layer, const uint8
 PcBuffer *pc_layer_blend_if_get(void *session, uint64_t id, uint64_t layer);
 PcBuffer *pc_layer_blend_if_set(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
 PcBuffer *pc_layer_create(void *session, uint64_t id, uint64_t above, const uint8_t *name, size_t name_len);
+PcBuffer *pc_layer_fill_from_photo(void *session, uint64_t id, uint64_t layer, const uint8_t *name, size_t name_len,
+                                   const uint8_t *data, size_t data_len, const uint8_t *fit, size_t fit_len);
 PcBuffer *pc_layer_rename(void *session, uint64_t id, uint64_t layer, const uint8_t *name, size_t name_len);
 PcBuffer *pc_layer_move(void *session, uint64_t id, uint64_t layer, int32_t delta);
 PcBuffer *pc_layer_duplicate(void *session, uint64_t id, uint64_t layer);
@@ -100,12 +103,23 @@ PcBuffer *pc_layer_expanded(void *session, uint64_t id, uint64_t layer, uint8_t 
 PcBuffer *pc_layer_clipped(void *session, uint64_t id, uint64_t layer, uint8_t clipped);
 PcBuffer *pc_layer_delete_many(void *session, uint64_t id, const uint8_t *ids, size_t ids_len);
 PcBuffer *pc_document_crop(void *session, uint64_t id, int32_t x0, int32_t y0, int32_t x1, int32_t y1);
+PcBuffer *pc_document_perspective_crop(void *session, uint64_t id, const uint8_t *params, size_t params_len);
+PcBuffer *pc_content_aware_fill(void *session, uint64_t id, uint64_t layer);
+PcBuffer *pc_content_aware_fill_with(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
+PcBuffer *pc_layer_warp(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
+PcBuffer *pc_layer_puppet_warp(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
 PcBuffer *pc_document_resize_canvas(void *session, uint64_t id, int32_t width, int32_t height, int32_t anchor);
 PcBuffer *pc_guides_get(void *session, uint64_t id);
 PcBuffer *pc_guides_set(void *session, uint64_t id, const uint8_t *params, size_t params_len);
 PcBuffer *pc_layer_transform(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
 PcBuffer *pc_compute_profile();
 PcBuffer *pc_configure_memory(const uint8_t *dir, size_t dir_len, uint64_t spill_budget, uint64_t fx_budget, uint64_t scratch_budget);
+PcBuffer *pc_clarity(void *session, uint64_t id, uint64_t layer, int32_t strength, int32_t radius);
+PcBuffer *pc_dehaze(void *session, uint64_t id, uint64_t layer, int32_t strength, int32_t radius);
+PcBuffer *pc_color_zones(void *session, uint64_t id, uint64_t layer,
+                         float shadow_r, float shadow_g, float shadow_b,
+                         float mid_r, float mid_g, float mid_b,
+                         float highlight_r, float highlight_g, float highlight_b);
 }
 
 namespace {
@@ -223,7 +237,7 @@ uint64_t GetU64(napi_env env, napi_value value) {
     return 0;
 }
 
-enum class AsyncOp { Open, Export, Filter, Cutout, CutoutSeed, CopyVisible, Histogram, PreviewAsync, RenderPixelsAsync };
+enum class AsyncOp { Open, Export, Filter, Cutout, CutoutSeed, CutoutPreview, CopyVisible, Histogram, PreviewAsync, RenderPixelsAsync, FillPhoto, PerspectiveCrop, ContentAwareFill, ContentAwareFillWith, LayerWarp, LayerPuppetWarp };
 struct FilterJobState;
 
 // 入参在 JS 线程拷入，execute 线程只调 pc_*（Session 已线程安全），complete 回 JS 线程 resolve/reject。
@@ -343,6 +357,36 @@ void AsyncExecute(napi_env env, void *data) {
             w->result = TakeString(pc_open(session, reinterpret_cast<const uint8_t *>(w->name.data()), w->name.size(),
                                            w->data.data(), w->data.size()));
             break;
+        case AsyncOp::FillPhoto:
+            w->result = TakeString(pc_layer_fill_from_photo(
+                session, w->id, w->layer,
+                reinterpret_cast<const uint8_t *>(w->name.data()), w->name.size(),
+                w->data.data(), w->data.size(),
+                reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
+            break;
+        case AsyncOp::PerspectiveCrop:
+            w->result = TakeString(pc_document_perspective_crop(
+                session, w->id,
+                reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
+            break;
+        case AsyncOp::ContentAwareFill:
+            w->result = TakeString(pc_content_aware_fill(session, w->id, w->layer));
+            break;
+        case AsyncOp::ContentAwareFillWith:
+            w->result = TakeString(pc_content_aware_fill_with(
+                session, w->id, w->layer,
+                reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
+            break;
+        case AsyncOp::LayerWarp:
+            w->result = TakeString(pc_layer_warp(
+                session, w->id, w->layer,
+                reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
+            break;
+        case AsyncOp::LayerPuppetWarp:
+            w->result = TakeString(pc_layer_puppet_warp(
+                session, w->id, w->layer,
+                reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
+            break;
         case AsyncOp::Export:
             if (w->side == 0) {
                 w->result = TakeString(pc_export(session, w->id, reinterpret_cast<const uint8_t *>(w->format.data()), w->format.size(),
@@ -364,6 +408,11 @@ void AsyncExecute(napi_env env, void *data) {
         case AsyncOp::CutoutSeed:
             w->result = TakeString(pc_cutout(session, w->id,
                                             reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size()));
+            break;
+        case AsyncOp::CutoutPreview:
+            w->result = TakeString(pc_cutout_preview(session, w->id,
+                                                    reinterpret_cast<const uint8_t *>(w->params.data()), w->params.size(),
+                                                    &w->bytes));
             break;
         case AsyncOp::CopyVisible:
             w->result = TakeString(pc_copy_visible(session, w->id));
@@ -437,7 +486,7 @@ void AsyncComplete(napi_env env, napi_status status, void *data) {
             pc_buffer_free(w->bytes);
         }
         reject(ErrorOf(w->result));
-    } else if (w->op == AsyncOp::Export) {
+    } else if (w->op == AsyncOp::Export || w->op == AsyncOp::CutoutPreview) {
         if (w->bytes == nullptr) {
             reject("engine returned no bytes");
         } else {
@@ -1076,6 +1125,33 @@ napi_value Cutout(napi_env env, napi_callback_info info) {
     return QueueAsync(env, w);
 }
 
+napi_value CutoutPreview(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value argv[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 6) {
+        return Throw(env, "previewCutout(documentId, layerId, seedX, seedY, tolerance, feather) needs six arguments");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::CutoutPreview;
+    w->id = GetU64(env, argv[0]);
+    w->layer = GetU64(env, argv[1]);
+    int32_t seedX = 0;
+    int32_t seedY = 0;
+    int32_t tolerance = 32;
+    int32_t feather = 0;
+    napi_get_value_int32(env, argv[2], &seedX);
+    napi_get_value_int32(env, argv[3], &seedY);
+    napi_get_value_int32(env, argv[4], &tolerance);
+    napi_get_value_int32(env, argv[5], &feather);
+    w->params = "{\"layer_id\":" + std::to_string(w->layer) +
+                ",\"seed_x\":" + std::to_string(seedX) +
+                ",\"seed_y\":" + std::to_string(seedY) +
+                ",\"tolerance\":" + std::to_string(tolerance) +
+                ",\"feather\":" + std::to_string(feather) + "}";
+    return QueueAsync(env, w);
+}
+
 napi_value LayerEditGet(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2] = {nullptr, nullptr};
@@ -1275,6 +1351,35 @@ napi_value LayerCreate(napi_env env, napi_callback_info info) {
     napi_value out = nullptr;
     napi_create_string_utf8(env, result.c_str(), result.size(), &out);
     return out;
+}
+
+napi_value FillLayerFromPhoto(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value argv[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 5) {
+        return Throw(env, "fillLayerFromPhoto(docId, layerId, name, fit, data) needs five arguments");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::FillPhoto;
+    w->id = GetU64(env, argv[0]);
+    w->layer = GetU64(env, argv[1]);
+    if (!GetString(env, argv[2], w->name)) {
+        delete w;
+        return Throw(env, "fillLayerFromPhoto: name must be a string");
+    }
+    if (!GetString(env, argv[3], w->params)) {
+        delete w;
+        return Throw(env, "fillLayerFromPhoto: fit must be a string");
+    }
+    const uint8_t *data = nullptr;
+    size_t len = 0;
+    if (!GetBytes(env, argv[4], data, len)) {
+        delete w;
+        return Throw(env, "fillLayerFromPhoto: data must be an ArrayBuffer");
+    }
+    w->data.assign(data, data + len);
+    return QueueAsync(env, w);
 }
 
 napi_value LayerRename(napi_env env, napi_callback_info info) {
@@ -1709,6 +1814,71 @@ napi_value LayerMaskSet(napi_env env, napi_callback_info info) {
     return out;
 }
 
+napi_value Clarity(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4] = {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 4) {
+        return Throw(env, "clarity(documentId, layerId, strength, radius) needs four arguments");
+    }
+    int32_t strength = 0;
+    int32_t radius = 8;
+    napi_get_value_int32(env, argv[2], &strength);
+    napi_get_value_int32(env, argv[3], &radius);
+    std::string result = TakeString(pc_clarity(Session(), GetU64(env, argv[0]), GetU64(env, argv[1]), strength, radius));
+    if (!IsOk(result)) {
+        return Throw(env, ErrorOf(result));
+    }
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, result.c_str(), result.size(), &out);
+    return out;
+}
+
+napi_value Dehaze(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4] = {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 4) {
+        return Throw(env, "dehaze(documentId, layerId, strength, radius) needs four arguments");
+    }
+    int32_t strength = 0;
+    int32_t radius = 15;
+    napi_get_value_int32(env, argv[2], &strength);
+    napi_get_value_int32(env, argv[3], &radius);
+    std::string result = TakeString(pc_dehaze(Session(), GetU64(env, argv[0]), GetU64(env, argv[1]), strength, radius));
+    if (!IsOk(result)) {
+        return Throw(env, ErrorOf(result));
+    }
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, result.c_str(), result.size(), &out);
+    return out;
+}
+
+napi_value ColorZones(napi_env env, napi_callback_info info) {
+    size_t argc = 11;
+    napi_value argv[11] = {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 11) {
+        return Throw(env, "colorZones(documentId, layerId, shadowRGB, midRGB, highlightRGB) needs eleven arguments");
+    }
+    double v[9] = {0.0};
+    for (int i = 0; i < 9; ++i) {
+        if (napi_get_value_double(env, argv[i + 2], &v[i]) != napi_ok) {
+            return Throw(env, "colorZones: gain parameters must be numbers");
+        }
+    }
+    std::string result = TakeString(pc_color_zones(Session(), GetU64(env, argv[0]), GetU64(env, argv[1]),
+                                                   static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]),
+                                                   static_cast<float>(v[3]), static_cast<float>(v[4]), static_cast<float>(v[5]),
+                                                   static_cast<float>(v[6]), static_cast<float>(v[7]), static_cast<float>(v[8])));
+    if (!IsOk(result)) {
+        return Throw(env, ErrorOf(result));
+    }
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, result.c_str(), result.size(), &out);
+    return out;
+}
+
 napi_value LayerMaskFillFromSelection(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3] = {nullptr, nullptr, nullptr};
@@ -1878,6 +2048,95 @@ napi_value DocumentCrop(napi_env env, napi_callback_info info) {
     return out;
 }
 
+napi_value DocumentPerspectiveCrop(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 2) {
+        return Throw(env, "documentPerspectiveCrop(documentId, paramsJson) needs two arguments");
+    }
+    std::string params;
+    if (!GetString(env, argv[1], params)) {
+        return Throw(env, "documentPerspectiveCrop: paramsJson must be a string");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::PerspectiveCrop;
+    w->id = GetU64(env, argv[0]);
+    w->params = params;
+    return QueueAsync(env, w);
+}
+
+napi_value ContentAwareFill(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 2) {
+        return Throw(env, "contentAwareFill(documentId, layerId) needs two arguments");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::ContentAwareFill;
+    w->id = GetU64(env, argv[0]);
+    w->layer = GetU64(env, argv[1]);
+    return QueueAsync(env, w);
+}
+
+napi_value ContentAwareFillWith(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 3) {
+        return Throw(env, "contentAwareFillWith(documentId, layerId, paramsJson) needs three arguments");
+    }
+    std::string params;
+    if (!GetString(env, argv[2], params)) {
+        return Throw(env, "contentAwareFillWith: paramsJson must be a string");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::ContentAwareFillWith;
+    w->id = GetU64(env, argv[0]);
+    w->layer = GetU64(env, argv[1]);
+    w->params = params;
+    return QueueAsync(env, w);
+}
+
+napi_value LayerWarp(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 3) {
+        return Throw(env, "layerWarp(documentId, layerId, paramsJson) needs three arguments");
+    }
+    std::string params;
+    if (!GetString(env, argv[2], params)) {
+        return Throw(env, "layerWarp: paramsJson must be a string");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::LayerWarp;
+    w->id = GetU64(env, argv[0]);
+    w->layer = GetU64(env, argv[1]);
+    w->params = params;
+    return QueueAsync(env, w);
+}
+
+napi_value LayerPuppetWarp(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 3) {
+        return Throw(env, "layerPuppetWarp(documentId, layerId, paramsJson) needs three arguments");
+    }
+    std::string params;
+    if (!GetString(env, argv[2], params)) {
+        return Throw(env, "layerPuppetWarp: paramsJson must be a string");
+    }
+    AsyncWork *w = new AsyncWork();
+    w->op = AsyncOp::LayerPuppetWarp;
+    w->id = GetU64(env, argv[0]);
+    w->layer = GetU64(env, argv[1]);
+    w->params = params;
+    return QueueAsync(env, w);
+}
+
 // 画布尺寸调整；anchor ∈ 0..8（row*3+col，4 = 中心）。返回 DocumentInfo 的 JSON 字符串。
 napi_value DocumentResizeCanvas(napi_env env, napi_callback_info info) {
     size_t argc = 4;
@@ -1991,6 +2250,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"vectorPathToSelection", nullptr, VectorPathToSelection, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cutoutRemoveBackground", nullptr, CutoutRemoveBackground, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cutout", nullptr, Cutout, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"previewCutout", nullptr, CutoutPreview, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerEditGet", nullptr, LayerEditGet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerEditApply", nullptr, LayerEditApply, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"filterLayerCreate", nullptr, FilterLayerCreate, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -2003,6 +2263,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"layerBlendIfGet", nullptr, LayerBlendIfGet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerBlendIfSet", nullptr, LayerBlendIfSet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"createLayer", nullptr, LayerCreate, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"fillLayerFromPhoto", nullptr, FillLayerFromPhoto, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"renameLayer", nullptr, LayerRename, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"moveLayer", nullptr, LayerMove, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"duplicateLayer", nullptr, LayerDuplicate, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -2038,10 +2299,18 @@ napi_value Init(napi_env env, napi_value exports) {
         {"layerExpanded", nullptr, LayerExpanded, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerClipped", nullptr, LayerClipped, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"documentCrop", nullptr, DocumentCrop, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"documentPerspectiveCrop", nullptr, DocumentPerspectiveCrop, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"contentAwareFill", nullptr, ContentAwareFill, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"contentAwareFillWith", nullptr, ContentAwareFillWith, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"layerWarp", nullptr, LayerWarp, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"layerPuppetWarp", nullptr, LayerPuppetWarp, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"documentResizeCanvas", nullptr, DocumentResizeCanvas, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"guidesGet", nullptr, GuidesGet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"guidesSet", nullptr, GuidesSet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerTransform", nullptr, LayerTransform, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"clarity", nullptr, Clarity, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"dehaze", nullptr, Dehaze, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"colorZones", nullptr, ColorZones, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

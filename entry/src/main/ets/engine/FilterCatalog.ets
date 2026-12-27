@@ -24,6 +24,44 @@ export interface FilterDef {
   fixed: Record<string, Object>;
 }
 
+/**
+ * CMP-193@1：整步滑杆域。把 0.1/0.01 等细粒度引擎参数映射到整数刻度，
+ * 让滤镜参数与方向键步进都按整步推进，显示仍保留引擎需要的小数精度。
+ */
+export interface WholeStepDomain {
+  viewMin: number;
+  viewMax: number;
+  viewValue: number;
+  scale: number;
+  text: string;
+}
+
+export function wholeStepDomain(min: number, max: number, step: number, value: number): WholeStepDomain {
+  const scale: number = step > 0 && step < 1 ? step : 1;
+  const viewMin: number = Math.round(min / scale);
+  const viewMax: number = Math.round(max / scale);
+  let viewValue: number = Math.round(value / scale);
+  if (viewValue < viewMin) {
+    viewValue = viewMin;
+  }
+  if (viewValue > viewMax) {
+    viewValue = viewMax;
+  }
+  const digits: number = scale >= 1 ? 0 : (scale <= 0.01 ? 2 : 1);
+  return {
+    viewMin: viewMin,
+    viewMax: viewMax,
+    viewValue: viewValue,
+    scale: scale,
+    text: (viewValue * scale).toFixed(digits)
+  };
+}
+
+/** 滑杆整数刻度 → 引擎参数值（消除 0.1/0.01 累积的浮点尾数）。 */
+export function wholeStepValue(viewValue: number, scale: number): number {
+  return Math.round(viewValue * scale * 10000) / 10000;
+}
+
 function p(key: string, label: string, min: number, max: number, step: number, value: number): FilterParamDef {
   const def: FilterParamDef = { key: key, label: label, min: min, max: max, step: step, value: value };
   return def;
@@ -129,7 +167,7 @@ function watercolorEffect(): GalleryEffectDef {
 }
 
 export const FILTER_GROUPS: string[] = [
-  '模糊锐化', '杂色修复', '扭曲变形', '像素风格', '艺术渲染', '其他滤镜'
+  '模糊锐化', '杂色修复', 'Alpha 与蒙版', '扭曲变形', '像素风格', '艺术渲染', '其他滤镜'
 ];
 
 export const FILTERS: FilterDef[] = [
@@ -156,6 +194,15 @@ export const FILTERS: FilterDef[] = [
   f('median', '中间值', '杂色修复', [p('radius', '半径', 1, 20, 1, 3)], {}),
   f('dustAndScratches', '去斑', '杂色修复', [p('radius', '半径', 1, 20, 1, 4), p('threshold', '阈值', 0, 255, 1, 20)], {}),
   f('reduceNoise', '减少杂色', '杂色修复', [p('strength', '强度', 0, 10, 0.1, 5), p('preserveDetails', '保留细节', 0, 100, 1, 50), p('reduceColorNoise', '减少彩噪', 0, 100, 1, 50), p('sharpenDetails', '锐化细节', 0, 100, 1, 20)], { 'removeJpegArtifact': false }),
+  f('average', '平均', '杂色修复', [], {}),
+  f('percentile', '百分位', '杂色修复', [p('radius', '半径', 1, 100, 1, 5), p('colorPercentile', '色彩百分位', 0, 100, 1, 50), p('alphaPercentile', '透明百分位', 0, 100, 1, 50)], { 'shape': 'disc' }),
+  f('channelNoise', '通道杂色', '杂色修复', [], { 'amounts': [15, 15, 15, 0], 'distribution': 'gaussian', 'monochromatic': false, 'relative': true, 'seed': 7 }),
+  // ---- Alpha 与蒙版（移植自上游 storytold/photocraft v0.24）----
+  f('alphaToColor', '透明转色', 'Alpha 与蒙版', [], {}),
+  f('setAlpha', '设置透明', 'Alpha 与蒙版', [p('value', '不透明度', 0, 1, 0.01, 0.5)], {}),
+  f('clampAlpha', '钳制透明', 'Alpha 与蒙版', [p('low', '下限', 0, 1, 0.01, 0), p('high', '上限', 0, 1, 0.01, 1)], {}),
+  f('thresholdAlpha', '透明阈值', 'Alpha 与蒙版', [p('value', '阈值', 0, 1, 0.01, 0.5)], {}),
+  f('fillHoles', '填补孔洞', 'Alpha 与蒙版', [], { 'connectivity': 8, 'alphaOnly': true }),
   f('minimum', '最小值', '杂色修复', [p('radius', '半径', 1, 20, 1, 2)], { 'preserve': 'squareness' }),
   f('maximum', '最大值', '杂色修复', [p('radius', '半径', 1, 20, 1, 2)], { 'preserve': 'squareness' }),
   f('deInterlace', '去隔行', '杂色修复', [], { 'eliminateEven': false, 'interpolate': true }),
@@ -202,6 +249,9 @@ export const FILTERS: FilterDef[] = [
     'metallic': 0, 'ambience': 0, 'texture': 'none', 'whiteIsHigh': false
   }),
   f('relight', '专业补光', '艺术渲染', [p('angle', '角度', -180, 180, 1, 45), p('elevation', '高度', 0, 90, 1, 45), p('intensity', '强度', 0, 100, 1, 60), p('ambient', '环境', 0, 100, 1, 30), p('warmth', '色温', -100, 100, 1, 0), p('softness', '柔和', 1, 100, 1, 40)], {}),
+  // ---- Compositor 2.0 对齐 ----
+  f('bloom', '泛光', '艺术渲染', [p('threshold', '阈值', 0, 255, 1, 160), p('radius', '半径', 0.1, 100, 0.1, 18), p('intensity', '强度', 0, 200, 1, 60)], {}),
+  f('retroPrint', '复古印刷', '艺术渲染', [p('dotSize', '网点大小', 2, 80, 1, 12), p('grain', '颗粒', 0, 100, 1, 35), p('inkWear', '油墨磨损', 0, 100, 1, 30), p('glow', '柔光', 0, 100, 1, 25)], { 'seed': 12345 }),
   f('filterGallery', '滤镜画廊', '艺术渲染', [], {
     'effects': [watercolorEffect()]
   }),
@@ -230,6 +280,59 @@ export function filtersInGroup(group: string): FilterDef[] {
   for (const def of FILTERS) {
     if (def.group === group) {
       out.push(def);
+    }
+  }
+  return out;
+}
+
+/** CMP-FILTER-MENU@1：过滤掉用户隐藏的滤镜；manage 模式展示全部以便恢复。 */
+export function visibleFiltersInGroup(group: string, hiddenIds: string[]): FilterDef[] {
+  const out: FilterDef[] = [];
+  for (const def of filtersInGroup(group)) {
+    if (hiddenIds.indexOf(def.id) < 0) {
+      out.push(def);
+    }
+  }
+  return out;
+}
+
+/** 至少还有一个可见滤镜的分组，避免普通模式下出现空分组。 */
+export function visibleFilterGroups(hiddenIds: string[]): string[] {
+  const out: string[] = [];
+  for (const group of FILTER_GROUPS) {
+    if (visibleFiltersInGroup(group, hiddenIds).length > 0) {
+      out.push(group);
+    }
+  }
+  return out;
+}
+
+/** 第一个可见滤镜；全部隐藏时返回 undefined。 */
+export function firstVisibleFilter(hiddenIds: string[]): FilterDef | undefined {
+  for (const def of FILTERS) {
+    if (hiddenIds.indexOf(def.id) < 0) {
+      return def;
+    }
+  }
+  return undefined;
+}
+
+/** 清洗持久化的隐藏列表：只保留目录里存在的 id，去重，防止旧版本脏数据。 */
+export function sanitizeHiddenFilterIds(raw: string[]): string[] {
+  const out: string[] = [];
+  for (const id of raw) {
+    if (typeof id !== 'string' || out.indexOf(id) >= 0) {
+      continue;
+    }
+    let exists: boolean = false;
+    for (const def of FILTERS) {
+      if (def.id === id) {
+        exists = true;
+        break;
+      }
+    }
+    if (exists) {
+      out.push(id);
     }
   }
   return out;

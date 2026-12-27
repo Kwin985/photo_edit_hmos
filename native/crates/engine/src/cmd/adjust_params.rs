@@ -133,6 +133,7 @@ pub fn adjustment_kind(a: &Adjustment) -> &'static str {
         Adjustment::BlackWhite { .. } => "blackWhite",
         Adjustment::PhotoFilter { .. } => "photoFilter",
         Adjustment::ChannelMixer { .. } => "channelMixer",
+        Adjustment::Vignette { .. } => "vignette",
         Adjustment::Posterize { .. } => "posterize",
         Adjustment::Threshold { .. } => "threshold",
         Adjustment::GradientMap { .. } => "gradientMap",

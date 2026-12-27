@@ -108,6 +108,11 @@ export interface AdjustmentInfo {
   monochrome?: boolean;
   color?: number[];
   density?: number;
+  // 暗角（vignette）：amount −100..100，midpoint/feather 0..100，roundness −100..100。
+  amount?: number;
+  midpoint?: number;
+  roundness?: number;
+  feather?: number;
   weights?: number[];
   tinted?: boolean;
   tintColor?: number[];
@@ -444,6 +449,48 @@ export interface LayerOutcome {
   info: DocumentInfo;
 }
 
+/** 外部照片填入指定像素图层的结果；photoWidth/photoHeight 为解码后的原始尺寸。 */
+export interface PhotoFillOutcome {
+  layerId: number;
+  fit: string;
+  photoWidth: number;
+  photoHeight: number;
+  info: DocumentInfo;
+}
+
+interface PhotoFillResponse {
+  ok: boolean;
+  error: string;
+  data: PhotoFillOutcome;
+}
+
+/** 内容识别填充结果：bounds 为采样窗口（文档 px），filled 为实际填充像素数。 */
+export interface ContentAwareFillOutcome {
+  layerId: number;
+  bounds: number[];
+  filled: number;
+  info: DocumentInfo;
+}
+
+interface ContentAwareFillResponse {
+  ok: boolean;
+  error: string;
+  data: ContentAwareFillOutcome;
+}
+
+/** 网格变形结果：bounds 为变形后图层内容包围盒（文档 px）。 */
+export interface WarpOutcome {
+  layerId: number;
+  bounds: number[];
+  info: DocumentInfo;
+}
+
+interface WarpResponse {
+  ok: boolean;
+  error: string;
+  data: WarpOutcome;
+}
+
 export interface BlendIfRangeInfo {
   thisLayer: number[];
   underlying: number[];
@@ -540,6 +587,28 @@ interface LayerMaskResponse {
   ok: boolean;
   error: string;
   data: LayerMaskInfo;
+}
+
+/** P1-3 算子缓存统计（随 clarity/dehaze/colorZones 响应返回）。 */
+export interface OpCacheStats {
+  entries: number;
+  maxEntries: number;
+  hits: number;
+  misses: number;
+  hitRate: number;
+}
+
+export interface OpCacheOutcome {
+  hit: boolean;
+  width: number;
+  height: number;
+  cache: OpCacheStats;
+}
+
+interface OpCacheResponse {
+  ok: boolean;
+  error: string;
+  data: OpCacheOutcome;
 }
 
 /** 成组结果：新组 id 与其完整图层信息（含 children）。 */
@@ -1124,6 +1193,16 @@ export class Engine {
     return parsed.data.layerId;
   }
 
+  /**
+   * CMP-SELECT@1：选区形态学（Expand / Contract / Border）。
+   * 对标 Compositor 1.6.4「Expand, Contract and Feather share one amount」：
+   * radius 为共享 amount，feather 可在变换后叠加。
+   */
+  static selectionMorph(documentId: number, op: 'expand' | 'contract' | 'border', radius: number, feather: number = 0): SelectionInfo {
+    const params = JSON.stringify({ kind: op, radius: radius, feather: feather });
+    return Engine.select(documentId, params);
+  }
+
   static select(documentId: number, paramsJson: string): SelectionInfo {
     const parsed = JSON.parse(native.select(documentId, paramsJson)) as SelectionResponse;
     if (!parsed.ok) {
@@ -1180,6 +1259,33 @@ export class Engine {
   static filterProgress(jobId: number): number {
     return native.filterProgress(jobId);
   }
+
+  private static parseOpCache(raw: string): OpCacheOutcome {
+    const parsed = JSON.parse(raw) as OpCacheResponse;
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    return parsed.data;
+  }
+
+  static clarity(documentId: number, layerId: number, strength: number, radius: number): OpCacheOutcome {
+    return Engine.parseOpCache(native.clarity(documentId, layerId, Math.round(strength), Math.round(radius)));
+  }
+
+  static dehaze(documentId: number, layerId: number, strength: number, radius: number): OpCacheOutcome {
+    return Engine.parseOpCache(native.dehaze(documentId, layerId, Math.round(strength), Math.round(radius)));
+  }
+
+  static colorZones(documentId: number, layerId: number,
+    shadowR: number, shadowG: number, shadowB: number,
+    midR: number, midG: number, midB: number,
+    highlightR: number, highlightG: number, highlightB: number): OpCacheOutcome {
+    return Engine.parseOpCache(native.colorZones(documentId, layerId,
+      shadowR, shadowG, shadowB, midR, midG, midB, highlightR, highlightG, highlightB));
+  }
+
+  // COMPUTE-BRIDGE@2：未注册的 6 个像素级 ABI 与重复封装已删除；保留下方 computeProfile()
+  // 作为唯一的设备算力探测入口。GPU/NPU/SIMD 能力由 Rust 合成/调整热路径内部使用。
 
   static shapeCreate(documentId: number, paramsJson: string): ShapeOutcome {
     const parsed = JSON.parse(native.shapeCreate(documentId, paramsJson)) as ShapeResponse;
@@ -1271,6 +1377,13 @@ export class Engine {
     return true;
   }
 
+  /** 实时预览：返回按当前种子/容差/羽化裁出的小尺寸 PNG，不改文档、不进撤销栈。 */
+  static async previewCutout(documentId: number, layerId: number, seedX: number, seedY: number,
+    tolerance: number = 32, feather: number = 0): Promise<ArrayBuffer> {
+    return native.previewCutout(documentId, layerId, Math.round(seedX), Math.round(seedY),
+      Math.round(tolerance), Math.round(feather));
+  }
+
   static layerEditGet(documentId: number, layerId: number): LayerEditInfo {
     const parsed = JSON.parse(native.layerEditGet(documentId, layerId)) as LayerEditResponse;
     if (!parsed.ok) {
@@ -1341,6 +1454,20 @@ export class Engine {
 
   static setLayerBlendIf(documentId: number, layerId: number, paramsJson: string): void {
     native.layerBlendIfSet(documentId, layerId, paramsJson);
+  }
+
+  static async fillLayerFromPhoto(
+    documentId: number,
+    layerId: number,
+    name: string,
+    fit: string,
+    data: ArrayBuffer
+  ): Promise<PhotoFillOutcome> {
+    const parsed = JSON.parse(await native.fillLayerFromPhoto(documentId, layerId, name, fit, data)) as PhotoFillResponse;
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    return parsed.data;
   }
 
   static renameLayer(documentId: number, layerId: number, name: string): void {
@@ -1478,6 +1605,10 @@ export class Engine {
       monochrome: d.monochrome,
       color: d.color,
       density: d.density,
+      amount: d.amount,
+      midpoint: d.midpoint,
+      roundness: d.roundness,
+      feather: d.feather,
       weights: d.weights,
       tinted: d.tinted,
       tintColor: d.tintColor,
@@ -1737,6 +1868,42 @@ export class Engine {
     return normalizeInfo(parsed.data);
   }
 
+  /** 透视裁剪：corners 为 TL,TR,BR,BL 四边形（文档 px），异步执行，可撤销。 */
+  static async documentPerspectiveCrop(documentId: number, paramsJson: string): Promise<DocumentInfo> {
+    const parsed = JSON.parse(await native.documentPerspectiveCrop(documentId, paramsJson)) as InfoResponse;
+    if (parsed.ok !== true) {
+      throw new Error(parsed.error);
+    }
+    return normalizeInfo(parsed.data);
+  }
+
+  /** 内容识别填充：用选区外像素填充选区，异步执行，一次 checkpoint 可撤销。 */
+  static async contentAwareFill(documentId: number, layerId: number, paramsJson: string = '{}'): Promise<ContentAwareFillOutcome> {
+    const parsed = JSON.parse(await native.contentAwareFillWith(documentId, layerId, paramsJson)) as ContentAwareFillResponse;
+    if (parsed.ok !== true) {
+      throw new Error(parsed.error);
+    }
+    return parsed.data;
+  }
+
+  /** 网格变形：points 为 4×4 锚点（行主序，文档 px），异步执行，一次 checkpoint 可撤销。 */
+  static async layerWarp(documentId: number, layerId: number, paramsJson: string): Promise<WarpOutcome> {
+    const parsed = JSON.parse(await native.layerWarp(documentId, layerId, paramsJson)) as WarpResponse;
+    if (parsed.ok !== true) {
+      throw new Error(parsed.error);
+    }
+    return parsed.data;
+  }
+
+  /** 多图钉变形：pins 为图钉的原始位置与目标位置，异步执行，一次 checkpoint 可撤销。 */
+  static async layerPuppetWarp(documentId: number, layerId: number, paramsJson: string): Promise<WarpOutcome> {
+    const parsed = JSON.parse(await native.layerPuppetWarp(documentId, layerId, paramsJson)) as WarpResponse;
+    if (parsed.ok !== true) {
+      throw new Error(parsed.error);
+    }
+    return parsed.data;
+  }
+
   /**
    * 按目标尺寸与锚点调整画布；`anchor` ∈ 0..8（`row * 3 + col`，4 = 中心）。
    * 失败（非法尺寸/锚点、超出上限）抛错，成功返回当前 `DocumentInfo`。
@@ -1802,6 +1969,7 @@ export class Engine {
     }
     return normalizeLayerTransform(parsed.data);
   }
+
 }
 
 export function flattenLayers(layers: LayerInfo[], depth: number): LayerInfo[] {
@@ -1840,3 +2008,43 @@ export function visibleRectLeavesTile(
   return visibleX0 < tileX || visibleY0 < tileY ||
     visibleX1 > tileX + tileW || visibleY1 > tileY + tileH;
 }
+
+/** 透视裁剪四角（TL,TR,BR,BL，文档 px）是否构成严格凸四边形，与 Rust convex_quad 同语义。 */
+export function perspectiveQuadValid(points: number[]): boolean {
+  if (points.length !== 8) {
+    return false;
+  }
+  for (const value of points) {
+    if (!Number.isFinite(value)) {
+      return false;
+    }
+  }
+  let area2: number = 0;
+  for (let i = 0; i < 4; i++) {
+    const ax: number = points[i * 2];
+    const ay: number = points[i * 2 + 1];
+    const j: number = ((i + 1) % 4) * 2;
+    const k: number = ((i + 2) % 4) * 2;
+    const e1x: number = points[j] - ax;
+    const e1y: number = points[j + 1] - ay;
+    const e2x: number = points[k] - points[j];
+    const e2y: number = points[k + 1] - points[j + 1];
+    const cross: number = e1x * e2y - e1y * e2x;
+    const lengths: number = Math.sqrt(e1x * e1x + e1y * e1y) * Math.sqrt(e2x * e2x + e2y * e2y);
+    if (cross <= 1e-3 * lengths) {
+      return false;
+    }
+    area2 += ax * points[j + 1] - points[j] * ay;
+  }
+  return area2 >= 2.0;
+}
+
+/** 透视裁剪默认输出尺寸：上下边均值 × 左右边均值（与 Rust quad_size 一致）。 */
+export function perspectiveQuadSize(points: number[]): number[] {
+  const dist = (ax: number, ay: number, bx: number, by: number): number => Math.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+  const w: number = (dist(points[0], points[1], points[2], points[3]) + dist(points[6], points[7], points[4], points[5])) / 2;
+  const h: number = (dist(points[0], points[1], points[6], points[7]) + dist(points[2], points[3], points[4], points[5])) / 2;
+  return [Math.max(1, Math.round(w)), Math.max(1, Math.round(h))];
+}
+
+

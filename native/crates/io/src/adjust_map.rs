@@ -702,6 +702,9 @@ pub fn write(adj: &Adjustment) -> Vec<([u8; 4], Vec<u8>)> {
         Adjustment::ChannelMixer { matrix, monochrome } => {
             return block(b"mixr", encode::channel_mixer(matrix, *monochrome));
         }
+        // Vignette (暗角) has no Photoshop adjustment-layer record (Lens Correction is a filter);
+        // the native manifest keeps it exact, while PSD export warns and rasterises the layer.
+        Adjustment::Vignette { .. } => return Vec::new(),
         // WhiteBalance is not a Photoshop record; export as the closest live Photo Filter so the
         // .psd keeps a valid adjustment carrying (approximately) the same cast. The native
         // manifest keeps the exact sliders.

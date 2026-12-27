@@ -21,11 +21,16 @@
 pub mod art_history;
 mod artistic;
 mod artistic_fx;
+mod average;
+mod bloom;
 mod blur;
 mod blur2;
 pub mod camera_raw;
+mod channel_noise;
 pub mod color_to_alpha;
 pub mod content_aware;
+mod convolution;
+mod coverage;
 mod cutout;
 mod denoise;
 pub mod dff;
@@ -63,12 +68,14 @@ pub mod poisson;
 pub mod puppet;
 pub mod pyramid;
 pub mod quantize;
+mod rank;
 pub mod redeye;
 mod relight;
 pub mod remove;
 mod render;
 pub mod render2;
 pub mod resample;
+mod retro_print;
 pub mod retouch;
 pub mod scancrop;
 pub mod seam;
@@ -461,6 +468,20 @@ pub enum FilterParams {
         warmth: f32,
         softness: f32,
     },
+    /// Bloom / Glow: luma threshold 0–255, blur radius px (0.1–100), intensity % (0–200).
+    Bloom {
+        threshold: f32,
+        radius: f32,
+        intensity: f32,
+    },
+    /// Retro Print: halftone cell px (2–80), grain 0–100, ink wear 0–100, glow 0–100, seed.
+    RetroPrint {
+        dot_size: f32,
+        grain: f32,
+        ink_wear: f32,
+        glow: f32,
+        seed: u32,
+    },
 
     // ---- Noise ----
     /// Strength 0–10, the rest 0–100 %.
@@ -550,6 +571,40 @@ pub enum FilterParams {
         opacity_threshold: f32,
     },
 
+    // ---- Coverage / order statistics / kernels (ported from upstream v0.24) ----
+    /// Mean colour over the selected area, retaining each pixel's alpha.
+    Average,
+    /// Independent color/coverage order statistics: percentile filters per channel and alpha.
+    Percentile(rank::Params),
+    /// Channel-wise additive or signal-relative deterministic noise.
+    ChannelNoise(channel_noise::Params),
+    /// User-supplied convolution kernel with scale, offset, per-channel enable and edge mode.
+    Convolution(convolution::Params),
+    /// Coverage onto model-native neutral axes, producing opaque pixels.
+    AlphaToColor,
+    /// Bounded 256-sample alpha transfer, piecewise-linear between samples.
+    AlphaCurve {
+        values: Vec<f32>,
+    },
+    /// Replace alpha while preserving every color channel.
+    SetAlpha {
+        value: f32,
+    },
+    /// Clamp existing alpha; colors remain unchanged.
+    ClampAlpha {
+        low: f32,
+        high: f32,
+    },
+    /// Strict > threshold on alpha; colors remain unchanged.
+    ThresholdAlpha {
+        value: f32,
+    },
+    /// Boundary-connected grayscale hole filling on each channel or alpha only.
+    FillHoles {
+        connectivity: u8,
+        alpha_only: bool,
+    },
+
     // ---- Video ----
     /// Removes the even (or odd) lines and rebuilds them by interpolation (or duplication).
     DeInterlace {
@@ -610,7 +665,25 @@ impl FilterParams {
     /// that can hold transparency, so callers turn the Background into a normal layer first and
     /// refuse a layer whose transparency is locked instead of putting the old alpha back.
     pub fn makes_transparency(&self) -> bool {
-        matches!(self, FilterParams::ColorToAlpha { .. })
+        if let Self::ChannelNoise(params) = self {
+            return params.amounts.last().is_some_and(|amount| *amount > 0.);
+        }
+        if let Self::Convolution(params) = self {
+            return params.channels.last().copied().unwrap_or(false);
+        }
+        if let Self::Percentile(params) = self {
+            return params.channels.as_ref().is_none_or(|channels| channels.last().copied().unwrap_or(false));
+        }
+        matches!(
+            self,
+            FilterParams::ColorToAlpha { .. }
+                | FilterParams::SetAlpha { .. }
+                | FilterParams::AlphaCurve { .. }
+                | FilterParams::AlphaToColor
+                | FilterParams::ClampAlpha { .. }
+                | FilterParams::ThresholdAlpha { .. }
+                | FilterParams::FillHoles { .. }
+        )
     }
 
     /// Whether the filter moves pixels around the reference bounds (its
@@ -682,6 +755,8 @@ impl FilterParams {
             FilterParams::LensFlare { .. } => "Lens Flare",
             FilterParams::LightingEffects { .. } => "Lighting Effects",
             FilterParams::Relight { .. } => "Relight",
+            FilterParams::Bloom { .. } => "Bloom",
+            FilterParams::RetroPrint { .. } => "Retro Print",
             FilterParams::ReduceNoise { .. } => "Reduce Noise",
             FilterParams::SmartBlur { .. } => "Smart Blur",
             FilterParams::LensBlur { .. } => "Lens Blur",
@@ -694,6 +769,16 @@ impl FilterParams {
             FilterParams::Custom { .. } => "Custom",
             FilterParams::HsbHsl { .. } => "HSB/HSL",
             FilterParams::ColorToAlpha { .. } => "Color to Alpha",
+            FilterParams::Average => "Average",
+            FilterParams::Percentile(_) => "Percentile",
+            FilterParams::ChannelNoise(_) => "Channel Noise",
+            FilterParams::Convolution(_) => "Convolution",
+            FilterParams::AlphaToColor => "Alpha to Color",
+            FilterParams::AlphaCurve { .. } => "Alpha Curve",
+            FilterParams::SetAlpha { .. } => "Set Alpha",
+            FilterParams::ClampAlpha { .. } => "Clamp Alpha",
+            FilterParams::ThresholdAlpha { .. } => "Threshold Alpha",
+            FilterParams::FillHoles { .. } => "Fill Holes",
             FilterParams::DeInterlace { .. } => "De-Interlace",
             FilterParams::NtscColors => "NTSC Colors",
             FilterParams::FilterGallery { effects } => match effects.as_slice() {
@@ -714,6 +799,16 @@ fn halo_ext(p: &FilterParams) -> Halo {
         FilterParams::Facet => r(3.0),
         FilterParams::Fragment => r(4.0),
         FilterParams::Mezzotint { .. } | FilterParams::HsbHsl { .. } | FilterParams::ColorToAlpha { .. } | FilterParams::NtscColors => Halo::Radius(0),
+        FilterParams::Average
+        | FilterParams::SetAlpha { .. }
+        | FilterParams::AlphaCurve { .. }
+        | FilterParams::AlphaToColor
+        | FilterParams::ClampAlpha { .. }
+        | FilterParams::ThresholdAlpha { .. }
+        | FilterParams::FillHoles { .. }
+        | FilterParams::Percentile(_)
+        | FilterParams::ChannelNoise(_)
+        | FilterParams::Convolution(_) => Halo::Bounds,
         FilterParams::Diffuse { .. } => r(1.0),
         FilterParams::Extrude { size, depth, .. } => r(stylize2::extrude_reach(*depth) + size.clamp(2.0, 255.0) * 3.0 + 1.0),
         FilterParams::OilPaint { stylization, scale, .. } => r(oil::reach(*stylization, *scale)),
@@ -726,6 +821,14 @@ fn halo_ext(p: &FilterParams) -> Halo {
         FilterParams::LightingEffects { .. } => r(1.0),
         FilterParams::Relight { intensity, .. } if *intensity == 0.0 => Halo::Radius(0),
         FilterParams::Relight { .. } => Halo::Radius(relight::halo_radius_max()),
+        FilterParams::Bloom { radius, .. } => r(radius.clamp(0.1, 100.0) * 3.0),
+        FilterParams::RetroPrint { dot_size, glow, .. } => {
+            if *glow <= 0.0 {
+                Halo::Radius(0)
+            } else {
+                r((dot_size.clamp(2.0, 80.0) * 0.75 + 1.0).clamp(0.5, 60.0) * 3.0)
+            }
+        }
         FilterParams::ReduceNoise { .. } => r(denoise::reach()),
         // The kernels clamp the radius to 100 px: size the source window by what they use.
         FilterParams::SmartBlur { radius, .. } => r(radius.min(100.0)),
@@ -759,6 +862,18 @@ pub struct Ctx {
 /// the halo, or the bounds for global filters). Returns interleaved samples.
 pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f32> {
     match params {
+        FilterParams::Average => average::kernel(src, out, ctx),
+        FilterParams::Percentile(options) => rank::run_image(src, out, ctx, options),
+        FilterParams::ChannelNoise(options) => channel_noise::run_image(src, out, ctx, options),
+        FilterParams::Convolution(options) => convolution::run_image(src, out, ctx, options),
+        FilterParams::AlphaToColor => coverage::run_image(src, out, ctx, coverage::Operation::AlphaToColor),
+        FilterParams::AlphaCurve { values } => coverage::run_image(src, out, ctx, coverage::Operation::AlphaCurve(values.as_slice())),
+        FilterParams::SetAlpha { value } => coverage::run_image(src, out, ctx, coverage::Operation::SetAlpha(*value)),
+        FilterParams::ClampAlpha { low, high } => coverage::run_image(src, out, ctx, coverage::Operation::ClampAlpha { low: *low, high: *high }),
+        FilterParams::ThresholdAlpha { value } => coverage::run_image(src, out, ctx, coverage::Operation::ThresholdAlpha(*value)),
+        FilterParams::FillHoles { connectivity, alpha_only } => {
+            coverage::run_image(src, out, ctx, coverage::Operation::FillHoles { connectivity: *connectivity, alpha_only: *alpha_only })
+        }
         FilterParams::GaussianBlur { radius } => blur::gaussian(src, out, ctx, *radius),
         FilterParams::BoxBlur { radius } => blur::boxed(src, out, ctx, *radius),
         FilterParams::MotionBlur { angle, distance } => blur::motion(src, out, ctx, *angle, *distance),
@@ -870,6 +985,10 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
             ctx,
             relight::Params { angle: *angle, elevation: *elevation, intensity: *intensity, ambient: *ambient, warmth: *warmth, softness: *softness },
         ),
+        FilterParams::Bloom { threshold, radius, intensity } => bloom::bloom(src, out, ctx, *threshold, *radius, *intensity),
+        FilterParams::RetroPrint { dot_size, grain, ink_wear, glow, seed } => {
+            retro_print::retro_print(src, out, ctx, *dot_size, *grain, *ink_wear, *glow, *seed)
+        }
         FilterParams::ReduceNoise { strength, preserve_details, reduce_color_noise, sharpen_details, remove_jpeg_artifact } => denoise::reduce_noise(
             src,
             out,
@@ -1083,6 +1202,21 @@ pub fn apply_tiled_with(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Map coverage filters once so the tiled dispatcher only handles their execution.
+fn coverage_operation(params: &FilterParams) -> Option<coverage::Operation<'_>> {
+    match params {
+        FilterParams::AlphaToColor => Some(coverage::Operation::AlphaToColor),
+        FilterParams::AlphaCurve { values } => Some(coverage::Operation::AlphaCurve(values.as_slice())),
+        FilterParams::SetAlpha { value } => Some(coverage::Operation::SetAlpha(*value)),
+        FilterParams::ClampAlpha { low, high } => Some(coverage::Operation::ClampAlpha { low: *low, high: *high }),
+        FilterParams::ThresholdAlpha { value } => Some(coverage::Operation::ThresholdAlpha(*value)),
+        FilterParams::FillHoles { connectivity, alpha_only } => {
+            Some(coverage::Operation::FillHoles { connectivity: *connectivity, alpha_only: *alpha_only })
+        }
+        _ => None,
+    }
+}
+
 fn apply_tiled_with_impl(
     surface: &Surface,
     params: &FilterParams,
@@ -1120,6 +1254,22 @@ fn apply_tiled_with_impl(
     }
     if let Some(result) = blur::motion_apply::apply(surface, params, area, bounds, selection, extent, tile, ctl) {
         return result;
+    }
+    // Coverage / order-statistics / convolution filters carry their own checked, whole-area
+    // implementations (ported from upstream storytold/photocraft v0.24): they never tile.
+    let domain = extent.unwrap_or(bounds);
+    if let Some(operation) = coverage_operation(params) {
+        return coverage::apply_with(surface, operation, area, domain, selection, ctl).ok();
+    }
+    match params {
+        FilterParams::Percentile(options) => return rank::apply_with(surface, options, area, domain, selection, ctl).ok(),
+        FilterParams::ChannelNoise(options) => return channel_noise::apply_with(surface, options, area, domain, selection, ctl).ok(),
+        FilterParams::Convolution(options) => return convolution::apply_with(surface, options, area, domain, selection, ctl).ok(),
+        FilterParams::Average => {
+            // Without an owner extent, Average's whole-operation domain is the requested area.
+            return average::apply_preserving_alpha_with(surface, area, extent.unwrap_or(area), selection, ctl).ok();
+        }
+        _ => {}
     }
     // The public tile override must not create a zero-step loop or an
     // unbounded scratch buffer for these checked filters. Automatic tiles are unchanged.

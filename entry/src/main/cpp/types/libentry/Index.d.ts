@@ -150,6 +150,8 @@ declare const native: {
   layerBlendIfSet(documentId: number, layerId: number, paramsJson: string): void;
   /** 新建空白像素图层；aboveLayerId=0 表示插到最顶层之上。name 为空则自动命名。返回 JSON 字符串。 */
   createLayer(documentId: number, aboveLayerId: number, name: string): string;
+  /** 把外部照片解码后填入指定像素图层。fit 取 contain / cover / stretch；返回 JSON 字符串的 Promise。 */
+  fillLayerFromPhoto(documentId: number, layerId: number, name: string, fit: string, data: ArrayBuffer): Promise<string>;
   renameLayer(documentId: number, layerId: number, name: string): void;
   moveLayer(documentId: number, layerId: number, delta: number): string;
   duplicateLayer(documentId: number, layerId: number): string;
@@ -192,6 +194,16 @@ declare const native: {
   layerClipped(documentId: number, layerId: number, clipped: boolean): string;
   /** 裁剪到文档坐标矩形 x0,y0,x1,y1（x1/y1 独占）。返回 {"ok":..,"data"|"error"} 的 JSON 字符串。 */
   documentCrop(documentId: number, x0: number, y0: number, x1: number, y1: number): string;
+  /** 透视裁剪：paramsJson = {"corners":[[x,y]x4],"width"?,"height"?,"interpolation"?}；返回 Promise<DocumentInfo JSON>。 */
+  documentPerspectiveCrop(documentId: number, paramsJson: string): Promise<string>;
+  /** 内容识别填充：用选区外像素填充当前像素图层，返回 Promise<{"layerId","bounds","filled","info"}>。 */
+  contentAwareFill(documentId: number, layerId: number): Promise<string>;
+  /** 带采样笔刷的内容识别填充；paramsJson = {"samplingStrokes":[{mode:"add|subtract",size,points:[[x,y]]}]}。 */
+  contentAwareFillWith(documentId: number, layerId: number, paramsJson: string): Promise<string>;
+  /** 网格变形：paramsJson = {"cols":3,"rows":3,"points":[[x,y]×16]}；返回 Promise<{"layerId","bounds","info"}>。 */
+  layerWarp(documentId: number, layerId: number, paramsJson: string): Promise<string>;
+  /** 多图钉变形：paramsJson = {"pins":[{"src":[x,y],"dst":[x,y]}],"mode":"normal","density":"normal","expansion":2}。 */
+  layerPuppetWarp(documentId: number, layerId: number, paramsJson: string): Promise<string>;
   /** 画布尺寸调整；anchor ∈ 0..8（row*3+col，行=上/中/下，列=左/中/右），默认 4=中心。 */
   documentResizeCanvas(documentId: number, width: number, height: number, anchor: number): string;
   /** 读取参考线与标尺原点：`{horizontal:number[], vertical:number[], origin:[x,y]}`（只读）。 */
@@ -212,6 +224,16 @@ declare const native: {
   cutoutRemoveBackground(documentId: number, paramsJson: string): Promise<string>;
   /** 种子点容差抠图：生成非破坏性图层蒙版。paramsJson: {layer_id, seed_x, seed_y, tolerance?, feather?}。 */
   cutout(documentId: number, paramsJson: string): Promise<string>;
+  previewCutout(documentId: number, layerId: number, seedX: number, seedY: number, tolerance: number, feather: number): Promise<ArrayBuffer>;
+  /** P1-3 局部对比度（同步，OpCache）：返回 {hit,width,height,cache}。 */
+  clarity(documentId: number, layerId: number, strength: number, radius: number): string;
+  /** P1-3 去雾（同步，OpCache）：返回 {hit,width,height,cache}。 */
+  dehaze(documentId: number, layerId: number, strength: number, radius: number): string;
+  /** P1-3 分区调色（同步，OpCache）：三组 RGB 增益，返回 {hit,width,height,cache}。 */
+  colorZones(documentId: number, layerId: number,
+    shadowR: number, shadowG: number, shadowB: number,
+    midR: number, midG: number, midB: number,
+    highlightR: number, highlightG: number, highlightB: number): string;
 };
 
 export default native;

@@ -20,7 +20,7 @@ use photocraft_color::{Color, ColorMode, PixelFormat, SampleType};
 use photocraft_cms::{Builtin, ColorSpace, Profile, Transform, TransformOptions};
 use photocraft_compose::masks::{combined_mask, feather_sigma};
 use photocraft_compose::{render_layer_in};
-use photocraft_raster::{from_rgba_into, to_rgba, Rgba8Image, Surface};
+use photocraft_raster::{from_rgba, from_rgba_into, to_rgba, Rgba8Image, Surface};
 use photocraft_doc::adjust::{CurvePoint, HueRange, LevelsChannel, ToneSpace};
 use photocraft_doc::text::{AntiAlias, TextShape};
 use photocraft_doc::vector::{LiveShape, ShapeLayer, ShapeStroke, Subpath};
@@ -29,13 +29,24 @@ use photocraft_doc::{
     Knot, Layer, LayerContent, LayerMask, Path, PathOp, StrokeFx, StrokePosition, TextLayer,
 };
 use photocraft_geom::{Affine, Point, Rect};
+use photocraft_geom::warp::{BezierMesh, Warp, WarpStyle};
 
+use photocraft_algo::content_aware::{self, FillOptions};
 use photocraft_algo::selection::{self, SelectionMode};
+use photocraft_algo::transform::{Homography, Interp, convex_quad, quad_size, quad_to_rect, warp_surface_clipped};
+use photocraft_algo::warp::{warp_mesh_gray, warp_mesh_surface};
+use photocraft_algo::puppet::{PuppetWarp, puppet_warp_with_mask};
 use photocraft_algo::{FilterParams, apply_in_with, output_area};
 use photocraft_codecs::{ChannelLayout, Format as CodecFormat, Image as CodecImage};
 use photocraft_paint::{apply_stroke, BrushSettings, Stroke, StrokePoint};
 use photocraft_text::TextEngine;
 use photocraft_vector::{flatten::validate_shape, render_shape, shapes::live_path};
+mod algo;
+
+use crate::algo::{clarity, dehaze, color_zones};
+pub use crate::algo::op_cache::{OpCache, OpKey, hash_params};
+// COMPUTE-BRIDGE@2：半成品 compute_bridge.rs 已剔除。SIMD/NPU 原语保留在
+// photocraft_compute，并已接入 compose/adjust 热路径；不再暴露无 UI 调用的重复 ABI。
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -165,9 +176,22 @@ impl DocEntry {
 pub struct Session {
     docs: RwLock<HashMap<u64, Arc<RwLock<DocEntry>>>>,
     next_id: AtomicU64,
+    pub op_cache: OpCache,
+    pub next_op_id: u64,
+    op_ids: HashMap<String, u64>,
 }
 
 impl Session {
+    pub fn new() -> Self {
+        Self {
+            docs: RwLock::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+            op_cache: OpCache::new(200),
+            next_op_id: 0,
+            op_ids: HashMap::new(),
+        }
+    }
+
     /// 取文档句柄（克隆 Arc 后即释放 map 锁）；读/写锁由调用方按操作性质选择。
     /// 锁中毒统一 `into_inner` 恢复：panic 已被 [`guard`] 在边界捕获，与旧版语义一致。
     fn entry(&self, id: u64) -> Result<Arc<RwLock<DocEntry>>, String> {
@@ -208,11 +232,93 @@ fn fail(message: impl Into<String>) -> Vec<u8> {
     json!({ "ok": false, "error": message.into() }).to_string().into_bytes()
 }
 
+/// 算子缓存统计（随 clarity/dehaze/colorZones 响应返回，便于 UI 显示命中率）。
+fn cache_json(cache: &OpCache) -> Value {
+    let (entries, max_entries, hit_rate) = cache.stats();
+    json!({
+        "entries": entries,
+        "maxEntries": max_entries,
+        "hits": cache.hits(),
+        "misses": cache.misses(),
+        "hitRate": hit_rate,
+    })
+}
+
 fn guard(f: impl FnOnce() -> Vec<u8>) -> *mut PcBuffer {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(bytes) => PcBuffer::from_vec(bytes),
         Err(_) => PcBuffer::from_vec(fail("internal error: the engine panicked")),
     }
+}
+
+/// 注册算子并获取 ID：同一算子名复用同一 ID，保证 OpCache 键稳定。
+pub fn register_op(session: &mut Session, op_name: &str) -> u64 {
+    if let Some(id) = session.op_ids.get(op_name) {
+        return *id;
+    }
+    let id = session.next_op_id;
+    session.next_op_id = session.next_op_id.saturating_add(1);
+    session.op_ids.insert(op_name.to_string(), id);
+    id
+}
+
+/// 带缓存的算子执行模板
+pub fn exec_op_cached(
+    session: &mut Session,
+    op_id: u64,
+    param_hash: u64,
+    input_version: u64,
+    compute: impl FnOnce() -> Result<Vec<u8>, String>,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let key = OpKey {
+        op_id,
+        param_hash,
+        input_version,
+    };
+
+    // 1. 尝试缓存命中
+    if let Some(cached) = session.op_cache.get(&key) {
+        return Ok(cached.to_vec());
+    }
+
+    // 2. 缓存未命中，执行计算
+    let result = compute()?;
+
+    // 3. 存入缓存
+    session.op_cache.insert(key, result.clone(), width, height);
+
+    Ok(result)
+}
+
+/// 输入图层修改时，失效相关缓存
+pub fn invalidate_cache_for_input(session: &mut Session, input_version: u64) {
+    session.op_cache.invalidate_by_input(input_version);
+}
+
+/// 带命中标志的算子执行模板：命中时调用方应跳过写回与 checkpoint，
+/// 使滑块连续触发相同参数时不会重复叠加，也不会推进 revision。
+pub fn exec_op_cached_with_hit(
+    session: &mut Session,
+    op_id: u64,
+    param_hash: u64,
+    input_version: u64,
+    compute: impl FnOnce() -> Result<Vec<u8>, String>,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, bool), String> {
+    let key = OpKey {
+        op_id,
+        param_hash,
+        input_version,
+    };
+    if let Some(cached) = session.op_cache.get(&key) {
+        return Ok((cached.to_vec(), true));
+    }
+    let result = compute()?;
+    session.op_cache.insert(key, result.clone(), width, height);
+    Ok((result, false))
 }
 
 unsafe fn slice<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], String> {
@@ -514,6 +620,9 @@ fn adjustment_json(adj: &Adjustment) -> Value {
         }
         Adjustment::ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
             json!({ "type": "colorBalance", "shadows": shadows, "midtones": midtones, "highlights": highlights, "preserveLuminosity": preserve_luminosity })
+        }
+        Adjustment::Vignette { amount, midpoint, roundness, feather } => {
+            json!({ "type": "vignette", "amount": amount, "midpoint": midpoint, "roundness": roundness, "feather": feather })
         }
         Adjustment::ChannelMixer { matrix, monochrome } => {
             json!({ "type": "channelMixer", "matrix": matrix, "monochrome": monochrome })
@@ -933,6 +1042,12 @@ fn build_adjustment_from(kind: &str, p: &Value, base: Option<&Adjustment>) -> Re
             temperature: number(p, "temperature", 0.0).clamp(-100.0, 100.0),
             tint: number(p, "tint", 0.0).clamp(-100.0, 100.0),
         }),
+        "vignette" => Ok(Adjustment::Vignette {
+            amount: number(p, "amount", 0.0).clamp(-100.0, 100.0),
+            midpoint: number(p, "midpoint", 50.0).clamp(0.0, 100.0),
+            roundness: number(p, "roundness", 0.0).clamp(-100.0, 100.0),
+            feather: number(p, "feather", 50.0).clamp(0.0, 100.0),
+        }),
         "colorBalance" => Ok(Adjustment::ColorBalance {
             shadows: rgb_axis(p, "shadows")?,
             midtones: rgb_axis(p, "midtones")?,
@@ -1000,6 +1115,7 @@ fn layer_name(kind: &str) -> &'static str {
         "posterize" => "Posterize",
         "whiteBalance" => "White Balance",
         "colorBalance" => "Color Balance",
+        "vignette" => "Vignette",
         "channelMixer" => "Channel Mixer",
         "photoFilter" => "Photo Filter",
         "threshold" => "Threshold",
@@ -1299,7 +1415,7 @@ fn icc_details(doc: &Document) -> (String, String, bool) {
 /// Creates a session. Every session owns its documents and history.
 #[unsafe(no_mangle)]
 pub extern "C" fn pc_session_new() -> *mut Session {
-    Box::into_raw(Box::new(Session { docs: RwLock::new(HashMap::new()), next_id: AtomicU64::new(0) }))
+    Box::into_raw(Box::new(Session::new()))
 }
 
 /// Frees a session and every document it holds.
@@ -2490,6 +2606,9 @@ struct SelectParams {
     y1: f64,
     mode: String,
     feather: f32,
+    /// CMP-SELECT@1：Expand/Contract/Border 的半径（px）；旧调用缺省 0，不破坏兼容。
+    #[serde(default)]
+    radius: f32,
     points: Vec<[f64; 2]>,
     x: i32,
     y: i32,
@@ -2507,6 +2626,7 @@ impl Default for SelectParams {
             y1: 0.0,
             mode: "replace".into(),
             feather: 0.0,
+            radius: 0.0,
             points: Vec::new(),
             x: 0,
             y: 0,
@@ -2577,6 +2697,31 @@ pub extern "C" fn pc_select(session: *mut Session, id: u64, params_ptr: *const u
         let n = w.checked_mul(h).unwrap_or(0);
         if n == 0 {
             return fail("document is empty");
+        }
+        // CMP-SELECT@1：Expand/Contract/Border 基于当前选区做形态学变换，不新建选区。
+        // 对标 Compositor 1.6.4「Expand, Contract and Feather share one amount」——
+        // radius 为该共享 amount，feather 仍可在变换后再叠加。
+        if matches!(kind, "expand" | "contract" | "border") {
+            let old = selection::mask_from_surface(entry.doc.selection.as_ref(), area);
+            let r = p.radius.max(0.0).min(500.0);
+            if r == 0.0 && kind != "border" {
+                return fail("radius must be greater than 0");
+            }
+            let mut mask = match kind {
+                "expand" => selection::expand(&old, w, h, r),
+                "contract" => selection::contract(&old, w, h, r),
+                _ => selection::border(&old, w, h, r),
+            };
+            if mask.len() != n {
+                return fail("selection mask has the wrong size");
+            }
+            let f = p.feather.clamp(0.0, 250.0);
+            if f > 0.0 {
+                mask = selection::feather(&mask, w, h, f);
+            }
+            entry.checkpoint();
+            entry.doc.selection = selection::combine(None, &mask, area, SelectionMode::Replace);
+            return ok(selection_json(&entry.doc));
         }
         let mut mask: Vec<f32> = match kind {
             "rect" => {
@@ -3240,7 +3385,24 @@ pub extern "C" fn pc_vector_path_create(session: *mut Session, id: u64, params_p
             ShapeStroke { width: stroke_width.clamp(0.0, 10000.0) as f32, paint: Fill::Solid(shape_color([b as f32, g as f32, r as f32, a.clamp(0.0, 1.0) as f32])), opacity: a.clamp(0.0, 1.0) as f32, ..Default::default() }
         });
         let name = p.get("name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or("Vector Path").to_string();
-        let mut shape = ShapeLayer { path: Path::new(Vec::new()), fill, stroke, live: None, cache: None, ..Default::default() };
+        // 贴纸/图标用：一次提交闭合多边形，避免逐点 addAnchor 产生 N 次 undo。
+        let subpaths = p
+            .get("points")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                let knots: Vec<Knot> = items
+                    .iter()
+                    .filter_map(|pt| {
+                        let xy = pt.as_array()?;
+                        let x = xy.first()?.as_f64()?;
+                        let y = xy.get(1)?.as_f64()?;
+                        Some(Knot::corner(x, y))
+                    })
+                    .collect();
+                vec![Subpath { closed: p.get("closed").and_then(|v| v.as_bool()).unwrap_or(true), knots, op: PathOp::Combine }]
+            })
+            .unwrap_or_default();
+        let mut shape = ShapeLayer { path: Path::new(subpaths), fill, stroke, live: None, cache: None, ..Default::default() };
         shape.cache = Some(render_shape(&shape, entry.doc.pixel_format(), bounds));
         entry.checkpoint();
         let layer = Layer::new(name, LayerContent::Shape(shape));
@@ -5794,6 +5956,162 @@ pub extern "C" fn pc_layer_create(session: *mut Session, id: u64, above: u64, na
     })
 }
 
+/// 把一张外部照片解码、缩放成目标图层的像素内容。
+/// `fit`: contain（完整显示，居中留透明）/ cover（铺满画布，居中裁切）/ stretch（拉伸铺满）。
+/// 所有可能失败的步骤都在 checkpoint 之前完成，失败时对文档零副作用。
+fn build_photo_fill_surface(name: &str, data: &[u8], format: PixelFormat, canvas: Rect, fit: &str) -> Result<(Surface, u32, u32), String> {
+    let imported = photocraft_io::import(name, data).map_err(|e| format!("photo decode failed: {e}"))?;
+    if imported.preview_only {
+        return Err("photo is a preview-only document".into());
+    }
+    let photo_bounds = imported.document.bounds();
+    let photo_w = photo_bounds.width();
+    let photo_h = photo_bounds.height();
+    if photo_w == 0 || photo_h == 0 {
+        return Err("photo has no pixels".into());
+    }
+    let source = photocraft_compose::flatten_to_surface(&imported.document, format, None);
+    let source_bounds = source.content_bounds();
+    if source_bounds.is_empty() {
+        return Err("photo has no pixels".into());
+    }
+    // 缩放到原点，避免 PSD/带偏移导入图把内容留在画布外。
+    let source = source.translated(-source_bounds.x0, -source_bounds.y0, source_bounds);
+    let sw = source_bounds.width() as f64;
+    let sh = source_bounds.height() as f64;
+    let cw = canvas.width() as f64;
+    let ch = canvas.height() as f64;
+    if sw <= 0.0 || sh <= 0.0 || cw <= 0.0 || ch <= 0.0 {
+        return Err("photo or canvas has no pixels".into());
+    }
+    let scale = match fit {
+        "contain" => (cw / sw).min(ch / sh),
+        "cover" => (cw / sw).max(ch / sh),
+        "stretch" => 1.0,
+        other => return Err(format!("invalid fit mode: {other}")),
+    };
+    let (sx, sy) = if fit == "stretch" { (cw / sw, ch / sh) } else { (scale, scale) };
+    let resized = photocraft_algo::resample::resize_surface(&source, sx, sy, photocraft_algo::resample::Resample::BicubicAutomatic);
+    let resized_bounds = resized.content_bounds();
+    if resized_bounds.is_empty() {
+        return Err("photo resize produced no pixels".into());
+    }
+    let (read_rect, write_rect) = match fit {
+        "contain" => {
+            let w = resized_bounds.width().min(canvas.width());
+            let h = resized_bounds.height().min(canvas.height());
+            let x = canvas.x0 + ((canvas.width() - w) / 2) as i32;
+            let y = canvas.y0 + ((canvas.height() - h) / 2) as i32;
+            (Rect::from_xywh(resized_bounds.x0, resized_bounds.y0, w, h), Rect::from_xywh(x, y, w, h))
+        }
+        "cover" => {
+            let w = canvas.width().min(resized_bounds.width());
+            let h = canvas.height().min(resized_bounds.height());
+            let x = resized_bounds.x0 + ((resized_bounds.width() - w) / 2) as i32;
+            let y = resized_bounds.y0 + ((resized_bounds.height() - h) / 2) as i32;
+            (Rect::from_xywh(x, y, w, h), Rect::from_xywh(canvas.x0, canvas.y0, w, h))
+        }
+        _ => {
+            let w = resized_bounds.width().min(canvas.width());
+            let h = resized_bounds.height().min(canvas.height());
+            (Rect::from_xywh(resized_bounds.x0, resized_bounds.y0, w, h), Rect::from_xywh(canvas.x0, canvas.y0, w, h))
+        }
+    };
+    let bytes = resized.try_to_interleaved(read_rect).map_err(|e| format!("photo read failed: {e:?}"))?;
+    let mut out = Surface::new(format);
+    out.try_write_interleaved(write_rect, &bytes).map_err(|e| format!("photo write failed: {e:?}"))?;
+    out.prune();
+    Ok((out, photo_w, photo_h))
+}
+
+/// 把外部照片填入当前文档的指定像素图层（对标桌面版 Place Embedded 的鸿蒙子集）。
+/// 一次 checkpoint、可撤销；只接受 Raster 层，解码/缩放失败时零副作用。
+/// 返回 `{"layerId":id,"fit":..,"photoWidth":..,"photoHeight":..,"info":{..}}`。
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_layer_fill_from_photo(
+    session: *mut Session,
+    id: u64,
+    layer: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+    fit_ptr: *const u8,
+    fit_len: usize,
+) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let name_bytes = match unsafe { slice(name_ptr, name_len) } {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let name = String::from_utf8_lossy(name_bytes).trim().to_string();
+        if name.chars().count() > 200 {
+            return fail("photo name is too long");
+        }
+        let data = match unsafe { slice(data_ptr, data_len) } {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let fit_bytes = match unsafe { slice(fit_ptr, fit_len) } {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let fit = String::from_utf8_lossy(fit_bytes).trim().to_string();
+        let fit = if fit.is_empty() { "contain".to_string() } else { fit };
+        if !matches!(fit.as_str(), "contain" | "cover" | "stretch") {
+            return fail(format!("invalid fit mode: {fit}"));
+        }
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(format!("{e}")),
+        };
+        let entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &*entry_guard;
+        let Some(target) = find_layer(&entry.doc.layers, layer) else {
+            return fail(format!("layer not found: {layer}"));
+        };
+        let format = match &target.content {
+            LayerContent::Raster(surface) => surface.format(),
+            _ => return fail("layer is not a raster layer"),
+        };
+        let canvas = entry.doc.bounds();
+        let photo_name = if name.is_empty() { "照片".to_string() } else { name.clone() };
+        let (surface, photo_w, photo_h) = match build_photo_fill_surface(&photo_name, data, format, canvas, &fit) {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
+        drop(entry_guard);
+
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(format!("{e}")),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        // checkpoint 需要 &mut entry，先记快照再取图层的可变借用。
+        entry.checkpoint_named("填入照片");
+        let Some(target) = find_layer_mut(&mut entry.doc.layers, layer) else {
+            return fail(format!("layer not found: {layer}"));
+        };
+        target.content = LayerContent::Raster(surface);
+        if !name.is_empty() {
+            target.name = name;
+        }
+        ok(json!({
+            "layerId": layer,
+            "fit": fit,
+            "photoWidth": photo_w,
+            "photoHeight": photo_h,
+            "info": doc_info(entry),
+        }))
+    })
+}
+
 fn filter_layer_json(layer: &Layer) -> Result<Value, String> {
     match &layer.content {
         LayerContent::Filter(filters) => Ok(json!({
@@ -6482,7 +6800,7 @@ pub extern "C" fn pc_undo(session: *mut Session, id: u64) -> *mut PcBuffer {
             return fail("null session");
         }
         // SAFETY: live session pointer.
-        let s = unsafe { &*session };
+        let s = unsafe { &mut *session };
         let entry = match s.entry_mut(id) {
             Ok(e) => e,
             Err(e) => return fail(e),
@@ -6496,6 +6814,7 @@ pub extern "C" fn pc_undo(session: *mut Session, id: u64) -> *mut PcBuffer {
                 entry.redo.push(current);
                 entry.redo_labels.push(label);
                 entry.bump_revision();
+                s.op_cache.clear();
                 ok(doc_info(entry))
             }
             None => fail("nothing to undo"),
@@ -6511,7 +6830,7 @@ pub extern "C" fn pc_redo(session: *mut Session, id: u64) -> *mut PcBuffer {
             return fail("null session");
         }
         // SAFETY: live session pointer.
-        let s = unsafe { &*session };
+        let s = unsafe { &mut *session };
         let entry = match s.entry_mut(id) {
             Ok(e) => e,
             Err(e) => return fail(e),
@@ -6525,6 +6844,7 @@ pub extern "C" fn pc_redo(session: *mut Session, id: u64) -> *mut PcBuffer {
                 entry.undo.push(current);
                 entry.undo_labels.push(label);
                 entry.bump_revision();
+                s.op_cache.clear();
                 ok(doc_info(entry))
             }
             None => fail("nothing to redo"),
@@ -7161,6 +7481,605 @@ pub extern "C" fn pc_layer_delete_many(session: *mut Session, id: u64, ids_ptr: 
         // 已确认存在且深层先删，这里的 `delete_layer` 不会失败。
         let deleted = ordered.iter().filter(|layer| delete_layer(&mut entry.doc.layers, **layer)).count();
         ok(json!({ "deleted": deleted }))
+    })
+}
+
+/// 多图钉变形（对标 Compositor Puppet Warp）：参数直接反序列化为 `PuppetWarp`
+/// （`pins`、`mode`、`density`、`expansion`），一次 checkpoint 可撤销。
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_layer_puppet_warp(session: *mut Session, id: u64, layer: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let raw = match unsafe { slice(params_ptr, params_len) } {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let warp: PuppetWarp = match serde_json::from_slice(raw) {
+            Ok(v) => v,
+            Err(_) => return fail("invalid puppet warp parameters"),
+        };
+        if warp.pins.len() > 100 {
+            return fail("puppet warp supports at most 100 pins");
+        }
+        if !warp.expansion.is_finite() || !(-100.0..=100.0).contains(&warp.expansion) {
+            return fail("puppet warp expansion must be from -100 to 100");
+        }
+        for pin in &warp.pins {
+            if pin.src.iter().chain(pin.dst.iter()).any(|v| !v.is_finite() || v.abs() > 1e7) {
+                return fail("puppet warp pin points must be finite");
+            }
+            if pin.rotate.is_some_and(|r| !r.is_finite() || r.abs() > 3600.0) {
+                return fail("puppet warp pin rotation must be finite");
+            }
+        }
+        if warp.is_identity() {
+            return fail("puppet warp needs at least one moved pin");
+        }
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(format!("{e}")),
+        };
+        let (warped, bounds) = {
+            let entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+            let doc = &(*entry_guard).doc;
+            let target = match find_layer(&doc.layers, layer) {
+                Some(l) => l,
+                None => return fail(format!("layer not found: {layer}")),
+            };
+            let surface = match render_layer_for_persp(doc, target) {
+                Some(s) => s,
+                None => return fail("layer cannot be puppet warped"),
+            };
+            let b = surface.content_bounds();
+            if b.is_empty() {
+                return fail("layer has no pixels to warp");
+            }
+            let (out, _) = match puppet_warp_with_mask(&surface, b, &warp, Interp::Bicubic, None) {
+                Some(v) => v,
+                None => return fail("puppet warp stretches the content too far"),
+            };
+            (out, b)
+        };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(format!("{e}")),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        entry.checkpoint_named("图钉变形");
+        match find_layer_mut(&mut entry.doc.layers, layer) {
+            Some(l) => {
+                l.content = LayerContent::Raster(warped);
+                l.fill_cache = None;
+                ok(json!({
+                    "layerId": layer,
+                    "bounds": [bounds.x0, bounds.y0, bounds.x1, bounds.y1],
+                    "info": doc_info(entry),
+                }))
+            }
+            None => fail(format!("layer not found: {layer}")),
+        }
+    })
+}
+
+/// 网格变形（对标 Compositor Warp 的鸿蒙子集）：4×4 控制点（默认 3×3 网格）拖动后生成 Bezier 网格，
+/// 用 `warp_mesh_surface` 重采样目标图层与蒙版，一次 checkpoint 可撤销。
+/// 参数：`{"cols":3,"rows":3,"points":[[x,y],…]}`（行主序，文档 px）。
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_layer_warp(session: *mut Session, id: u64, layer: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
+    #[derive(Deserialize)]
+    struct Params {
+        #[serde(default)]
+        cols: Option<usize>,
+        #[serde(default)]
+        rows: Option<usize>,
+        #[serde(default)]
+        points: Vec<[f64; 2]>,
+        #[serde(default)]
+        style: Option<String>,
+        #[serde(default)]
+        bend: Option<f64>,
+    }
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let raw = match unsafe { slice(params_ptr, params_len) } {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let params = match serde_json::from_slice::<Params>(raw) {
+            Ok(p) => p,
+            Err(_) => return fail("invalid warp parameters"),
+        };
+        let cols = params.cols.unwrap_or(3).clamp(1, 8);
+        let rows = params.rows.unwrap_or(3).clamp(1, 8);
+        let preset = params.style.as_deref().filter(|s| !s.is_empty() && *s != "custom" && *s != "none");
+        let style = match preset {
+            Some(id) => match WarpStyle::parse(id) {
+                Some(v) if v.is_preset() => Some(v),
+                _ => return fail(format!("invalid warp style: {id}")),
+            },
+            None => None,
+        };
+        let bend = params.bend.unwrap_or(50.0);
+        if !bend.is_finite() || !(-100.0..=100.0).contains(&bend) {
+            return fail("warp bend must be a number from -100 to 100");
+        }
+        if style.is_none() {
+            let expected = (cols + 1) * (rows + 1);
+            if params.points.len() != expected {
+                return fail(format!("warp expects {} control points, got {}", expected, params.points.len()));
+            }
+            if params.points.iter().flatten().any(|v| !v.is_finite() || v.abs() > 1e7) {
+                return fail("warp control points must be finite");
+            }
+        }
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(format!("{e}")),
+        };
+        let (warped, warped_mask) = {
+            let entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+            let entry = &*entry_guard;
+            let doc = &entry.doc;
+            let target = match find_layer(&doc.layers, layer) {
+                Some(l) => l,
+                None => return fail(format!("layer not found: {layer}")),
+            };
+            let surface = match render_layer_for_persp(doc, target) {
+                Some(s) => s,
+                None => return fail("layer cannot be warped"),
+            };
+            let b = doc.bounds();
+            let bounds = [b.x0 as f64, b.y0 as f64, b.x1 as f64, b.y1 as f64];
+            let warp = if let Some(style) = style {
+                Warp::preset(style, bend, bounds)
+            } else {
+                let mut mesh = BezierMesh::identity(bounds, cols, rows);
+                let mut base = mesh.points.clone();
+                let nx = mesh.nx();
+                for (k, want) in params.points.iter().enumerate() {
+                    let i = (k % (cols + 1)) * 3;
+                    let j = (k / (cols + 1)) * 3;
+                    let index = j * nx + i;
+                    let from = base.get(index).copied().unwrap_or([0.0, 0.0]);
+                    let delta = [want[0] - from[0], want[1] - from[1]];
+                    if delta[0].abs() < 1e-9 && delta[1].abs() < 1e-9 {
+                        continue;
+                    }
+                    mesh.drag_point(&base, index, delta);
+                    base = mesh.points.clone();
+                }
+                Warp::custom(mesh, bounds)
+            };
+            let map = |x: f64, y: f64| warp.map(x, y);
+            let warped = warp_mesh_surface(&surface, b, &map, Interp::Bicubic);
+            let warped_mask = target.mask.as_ref().map(|m| warp_mesh_gray(&m.surface, &map, Interp::Bicubic));
+            (warped, warped_mask)
+        };
+        let wb = warped.content_bounds();
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(format!("{e}")),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        entry.checkpoint_named("网格变形");
+        let target = find_layer_mut(&mut entry.doc.layers, layer);
+        match target {
+            Some(l) => {
+                l.content = LayerContent::Raster(warped);
+                if let (Some(mask), Some(wm)) = (l.mask.as_mut(), warped_mask) {
+                    mask.surface = wm;
+                }
+                l.fill_cache = None;
+                ok(json!({
+                    "layerId": layer,
+                    "bounds": [wb.x0, wb.y0, wb.x1, wb.y1],
+                    "info": doc_info(entry),
+                }))
+            }
+            None => fail(format!("layer not found: {layer}")),
+        }
+    })
+}
+
+/// 内容识别填充（对标桌面 Edit › Content-Aware Fill 的鸿蒙子集）：用选区外的像素填充当前像素图层。
+/// 选区为空、目标不是像素层、没有可采样像素或区域过大时零副作用失败；成功一次 checkpoint 可撤销。
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_content_aware_fill_with(session: *mut Session, id: u64, layer: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
+    #[derive(Deserialize)]
+    struct Stroke {
+        #[serde(default)]
+        mode: Option<String>,
+        size: f64,
+        points: Vec<[f64; 2]>,
+    }
+    #[derive(Deserialize)]
+    struct Params {
+        #[serde(default, rename = "samplingStrokes")]
+        sampling_strokes: Vec<Stroke>,
+    }
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let params = if params_ptr.is_null() || params_len == 0 {
+            Params { sampling_strokes: Vec::new() }
+        } else {
+            let raw = match unsafe { slice(params_ptr, params_len) } {
+                Ok(b) => b,
+                Err(e) => return fail(e),
+            };
+            match serde_json::from_slice::<Params>(raw) {
+                Ok(p) => p,
+                Err(_) => return fail("invalid content-aware fill parameters"),
+            }
+        };
+        let mut strokes: Vec<content_aware::SamplingStroke> = Vec::new();
+        for stroke in params.sampling_strokes {
+            let mode = stroke.mode.as_deref().unwrap_or("add");
+            if mode != "add" && mode != "subtract" {
+                return fail(format!("invalid sampling stroke mode: {mode}"));
+            }
+            if !stroke.size.is_finite() || !(1.0..=5000.0).contains(&stroke.size) || stroke.points.len() > 2000 {
+                return fail("invalid sampling stroke size or point count");
+            }
+            if stroke.points.iter().flatten().any(|v| !v.is_finite() || v.abs() > 1e7) {
+                return fail("sampling stroke points must be finite");
+            }
+            strokes.push(content_aware::SamplingStroke { add: mode == "add", size: stroke.size, points: stroke.points });
+        }
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(format!("{e}")),
+        };
+        let entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &*entry_guard;
+        let doc = &entry.doc;
+        let target = match find_layer(&doc.layers, layer) {
+            Some(l) => l,
+            None => return fail(format!("layer not found: {layer}")),
+        };
+        let surface = match &target.content {
+            LayerContent::Raster(s) => s,
+            _ => return fail("content-aware fill needs a pixel layer"),
+        };
+        let selection = match doc.selection.as_ref() {
+            Some(s) => s,
+            None => return fail("no active selection"),
+        };
+        let canvas = doc.bounds();
+        let hole_bounds = selection.content_bounds().intersect(&canvas);
+        if hole_bounds.is_empty() {
+            return fail("no active selection");
+        }
+        let window = content_aware::sampling_window(hole_bounds, canvas);
+        let (w, h) = (window.width() as usize, window.height() as usize);
+        if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 400_000_000 {
+            return fail("the selection is too large for Content-Aware fill");
+        }
+        let n = surface.format().channels();
+        let img = match surface.try_read_region(window) {
+            Ok(v) => v,
+            Err(e) => return fail(format!("could not read layer pixels: {e:?}")),
+        };
+        let sel_ch = selection.channels().max(1);
+        let sel_px = match selection.try_read_region(window) {
+            Ok(v) => v,
+            Err(e) => return fail(format!("could not read selection: {e:?}")),
+        };
+        if img.len() < w * h * n || sel_px.len() < w * h * sel_ch {
+            return fail("could not read the fill area");
+        }
+        let mut hole = vec![false; w * h];
+        let mut source = vec![false; w * h];
+        for i in 0..w * h {
+            let covered: bool = sel_px[i * sel_ch] > 0.5;
+            hole[i] = covered;
+            let alpha: f32 = if n >= 4 { img[i * n + n - 1] } else { 1.0 };
+            source[i] = !covered && alpha > 0.01;
+        }
+        if !strokes.is_empty() {
+            content_aware::paint_strokes(&mut source, window, &strokes);
+        }
+        if !source.iter().any(|v| *v) {
+            return fail("Content-Aware fill needs pixels outside the area to fill to sample from");
+        }
+        let filled = content_aware::fill(w, h, n, &img, &hole, &source, &FillOptions::default());
+        let count = hole.iter().filter(|v| **v).count();
+        drop(entry_guard);
+
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(format!("{e}")),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        entry.checkpoint_named("内容识别填充");
+        let target = find_layer_mut(&mut entry.doc.layers, layer);
+        let result = match target {
+            Some(l) => match &mut l.content {
+                LayerContent::Raster(surface) => {
+                    let mut data = Vec::with_capacity(img.len());
+                    for i in 0..w * h {
+                        let src = if hole[i] { &filled[i * n..i * n + n] } else { &img[i * n..i * n + n] };
+                        data.extend_from_slice(src);
+                    }
+                    surface.try_write_region(window, &data).map_err(|e| format!("could not write filled pixels: {e:?}"))
+                }
+                _ => Err("content-aware fill needs a pixel layer".into()),
+            },
+            None => Err(format!("layer not found: {layer}")),
+        };
+        match result {
+            Ok(()) => ok(json!({
+                "layerId": layer,
+                "bounds": [window.x0, window.y0, window.x1, window.y1],
+                "filled": count,
+                "info": doc_info(entry),
+            })),
+            Err(e) => fail(e),
+        }
+    })
+}
+
+/// 无采样笔刷的兼容入口（测试与旧调用方）。
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_content_aware_fill(session: *mut Session, id: u64, layer: u64) -> *mut PcBuffer {
+    pc_content_aware_fill_with(session, id, layer, std::ptr::null(), 0)
+}
+
+/// 把图层（文字/形状/智能对象/填充）转成栅格缓存，供透视裁剪这类无法保留可编辑几何的操作使用。
+fn render_layer_for_persp(doc: &Document, layer: &Layer) -> Option<Surface> {
+    let cache = match &layer.content {
+        LayerContent::Text(t) => t.cache.clone(),
+        LayerContent::Shape(sh) => sh.cache.clone(),
+        LayerContent::Smart(sm) => sm.cache.clone(),
+        _ => None,
+    };
+    if cache.is_some() {
+        return cache;
+    }
+    let buf = render_layer_in(doc, layer, doc.bounds());
+    if buf.px.is_empty() {
+        return None;
+    }
+    let fmt = doc.pixel_format();
+    let n = fmt.channels();
+    let mut data = vec![0.0f32; buf.px.len().checked_mul(n)?];
+    for (i, rgba) in buf.px.iter().enumerate() {
+        let mut tmp = [0.0f32; 8];
+        let k = from_rgba_into(&fmt, *rgba, &mut tmp);
+        data[i * n..i * n + k].copy_from_slice(&tmp[..k]);
+    }
+    let mut s = Surface::new(fmt);
+    s.try_write_region(buf.rect, &data).ok()?;
+    s.prune();
+    Some(s)
+}
+
+fn rasterize_layers_for_persp(doc: &mut Document) -> Result<(), String> {
+    let mut replacements: Vec<(u64, Surface)> = Vec::new();
+    for (_, _, layer) in doc.walk() {
+        if matches!(
+            layer.content,
+            LayerContent::Text(_) | LayerContent::Shape(_) | LayerContent::Smart(_) | LayerContent::Fill(_)
+        ) {
+            let surface = render_layer_for_persp(doc, layer)
+                .ok_or_else(|| format!("layer '{}' cannot be rasterized for perspective crop", layer.name))?;
+            replacements.push((layer.id.0, surface));
+        }
+    }
+    fn apply(layers: &mut [Layer], replacements: &[(u64, Surface)]) {
+        for layer in layers {
+            if let Some((_, surface)) = replacements.iter().find(|(id, _)| *id == layer.id.0) {
+                layer.content = LayerContent::Raster(surface.clone());
+                layer.fill_cache = None;
+                continue;
+            }
+            if let LayerContent::Group(g) = &mut layer.content {
+                apply(&mut g.children, replacements);
+            }
+        }
+    }
+    apply(&mut doc.layers, &replacements);
+    Ok(())
+}
+
+fn warp_persp_gray(s: &Surface, h: &Homography, interp: Interp, clip: Rect) -> Result<Surface, String> {
+    let default = s.default_pixel().first().copied().unwrap_or(0.0);
+    let fmt = s.format();
+    let mut out = Surface::with_default(fmt, &[default]);
+    let src = s.content_bounds();
+    if src.is_empty() {
+        return Ok(out);
+    }
+    let ch = s.channels();
+    let v = s.try_read_region(src).map_err(|e| format!("perspective mask read failed: {e:?}"))?;
+    let mut lifted = vec![0.0f32; v.len().checked_mul(2).ok_or("perspective mask too large")?];
+    for i in 0..(v.len() / ch.max(1)) {
+        lifted[i * 2] = v[i * ch];
+        lifted[i * 2 + 1] = 1.0;
+    }
+    let mut tmp = Surface::new(PixelFormat::new(fmt.mode, fmt.sample, true));
+    tmp.try_write_region(src, &lifted).map_err(|e| format!("perspective mask write failed: {e:?}"))?;
+    let warped = warp_surface_clipped(&tmp, src, h, interp, clip).map_err(|e| format!("perspective mask warp failed: {e:?}"))?;
+    let b = warped.content_bounds().intersect(&clip);
+    if !b.is_empty() {
+        let px = warped.try_read_region(b).map_err(|e| format!("perspective mask read failed: {e:?}"))?;
+        let flat: Vec<f32> = px.as_chunks::<2>().0.iter().map(|[g, a]| g * a + default * (1.0 - a)).collect();
+        out.try_write_region(b, &flat).map_err(|e| format!("perspective mask write failed: {e:?}"))?;
+    }
+    out.prune();
+    Ok(out)
+}
+
+fn composite_warped_over_white(warped: &Surface, clip: Rect, orig_format: PixelFormat) -> Surface {
+    let fmt = warped.format();
+    let mut base = Surface::new(fmt);
+    let white = from_rgba(&fmt, [1.0, 1.0, 1.0, 1.0]);
+    base.fill_rect(clip, &white);
+    let b = warped.content_bounds().intersect(&clip);
+    if !b.is_empty()
+        && let (Ok(top), Ok(mut bottom)) = (warped.try_read_region(b), base.try_read_region(b))
+    {
+        let n = fmt.channels();
+        for (i, t) in top.chunks_exact(n).enumerate() {
+            let a = if n >= 4 { t[n - 1].clamp(0.0, 1.0) } else { 1.0 };
+            for c in 0..n {
+                let bc = bottom[i * n + c];
+                bottom[i * n + c] = if n >= 4 && c == n - 1 {
+                    (a + bc * (1.0 - a)).clamp(0.0, 1.0)
+                } else {
+                    (t[c] * a + bc * (1.0 - a)).clamp(0.0, 1.0)
+                };
+            }
+        }
+        let _ = base.try_write_region(b, &bottom);
+    }
+    base.prune();
+    if fmt == orig_format { base } else { base.convert(orig_format) }
+}
+
+fn warp_persp_layers(
+    layers: &mut [Layer],
+    h: &Homography,
+    interp: Interp,
+    clip: Rect,
+    background_id: Option<u64>,
+) -> Result<(), String> {
+    for layer in layers {
+        if let LayerContent::Group(g) = &mut layer.content {
+            warp_persp_layers(&mut g.children, h, interp, clip, None)?;
+        } else if let LayerContent::Raster(s) = &mut layer.content {
+            let orig_format = s.format();
+            let warped = warp_surface_clipped(s, s.content_bounds(), h, interp, clip)
+                .map_err(|e| format!("perspective crop warp failed: {e:?}"))?;
+            *s = if background_id == Some(layer.id.0) {
+                composite_warped_over_white(&warped, clip, orig_format)
+            } else {
+                warped
+            };
+        }
+        if let Some(mask) = layer.mask.as_mut() {
+            mask.surface = warp_persp_gray(&mask.surface, h, interp, clip)?;
+        }
+        layer.fill_cache = None;
+    }
+    Ok(())
+}
+
+/// 透视裁剪（对标引擎 `image.perspectiveCrop` 的鸿蒙子集）：把四边形 TL,TR,BR,BL 映射成正立矩形，
+/// 所有像素层/蒙版一起重采样，文字/形状/智能对象/填充先栅格化，一次 checkpoint 可撤销。
+/// 失败（非法四边形/超限/无法栅格化）在写入前完成，零副作用。
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_document_perspective_crop(session: *mut Session, id: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
+    #[derive(Deserialize)]
+    struct Params {
+        corners: [[f64; 2]; 4],
+        #[serde(default)]
+        width: Option<f64>,
+        #[serde(default)]
+        height: Option<f64>,
+        #[serde(default)]
+        interpolation: Option<String>,
+    }
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let raw = match unsafe { slice(params_ptr, params_len) } {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let params = match serde_json::from_slice::<Params>(raw) {
+            Ok(p) => p,
+            Err(_) => return fail("invalid perspective crop parameters"),
+        };
+        let q = params.corners;
+        if q.iter().flatten().any(|v| !v.is_finite() || v.abs() > 1e7) {
+            return fail("corners must be finite and within ±10000000 px");
+        }
+        if !convex_quad(&q) {
+            return fail("the corners must form a convex quadrilateral at least 1 px in area, in order top-left, top-right, bottom-right, bottom-left");
+        }
+        let side = |v: Option<f64>, key: &str| -> Result<Option<f64>, String> {
+            match v {
+                None => Ok(None),
+                Some(n) if n.is_finite() && (1.0..=f64::from(photocraft_doc::canvas::MAX_CANVAS_SIDE)).contains(&n.round()) => Ok(Some(n.round())),
+                Some(_) => Err(format!("{key} must be a number of pixels from 1 to {}", photocraft_doc::canvas::MAX_CANVAS_SIDE)),
+            }
+        };
+        let (qw, qh) = quad_size(&q);
+        let (w, h) = match (side(params.width, "width"), side(params.height, "height")) {
+            (Ok(Some(w)), Ok(Some(h))) => (w, h),
+            (Ok(Some(w)), Ok(None)) => (w, w * qh / qw),
+            (Ok(None), Ok(Some(h))) => (h * qw / qh, h),
+            (Ok(None), Ok(None)) => (qw, qh),
+            (Err(e), _) | (_, Err(e)) => return fail(e),
+        };
+        let (w, h) = (w.round().max(1.0), h.round().max(1.0));
+        if !w.is_finite() || !h.is_finite() || w > f64::from(photocraft_doc::canvas::MAX_CANVAS_SIDE) || h > f64::from(photocraft_doc::canvas::MAX_CANVAS_SIDE) {
+            return fail("perspective crop output exceeds canvas side limit");
+        }
+        let (w, h) = (w as u32, h as u32);
+        if u64::from(w) * u64::from(h) > photocraft_doc::canvas::MAX_CANVAS_PIXELS {
+            return fail("perspective crop output exceeds pixel limit");
+        }
+        let interp = match params.interpolation.as_deref() {
+            None | Some("bicubic") => Interp::Bicubic,
+            Some("bilinear") => Interp::Bilinear,
+            Some("nearest") | Some("nearestNeighbor") => Interp::Nearest,
+            Some(_) => return fail("interpolation must be bicubic, bilinear or nearest"),
+        };
+        let Some(map) = quad_to_rect(&q, f64::from(w), f64::from(h)) else {
+            return fail("the corners don't define a perspective");
+        };
+        // SAFETY: live session pointer.
+        let s = unsafe { &*session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(format!("{e}")),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        let before = entry.doc.clone();
+        let mut work = before.clone();
+        if let Err(e) = rasterize_layers_for_persp(&mut work) {
+            return fail(e);
+        }
+        let clip = Rect::from_xywh(0, 0, w, h);
+        let background_id = work.background().map(|l| l.id.0);
+        if let Err(e) = warp_persp_layers(&mut work.layers, &map, interp, clip, background_id) {
+            return fail(e);
+        }
+        for ch in work.channels.iter_mut() {
+            match warp_persp_gray(&ch.surface, &map, interp, clip) {
+                Ok(surface) => ch.surface = surface,
+                Err(e) => return fail(e),
+            }
+        }
+        if let Some(qm) = work.quick_mask.as_mut() {
+            match warp_persp_gray(&qm.surface, &map, interp, clip) {
+                Ok(surface) => qm.surface = surface,
+                Err(e) => return fail(e),
+            }
+        }
+        work.selection = None;
+        work.size = photocraft_doc::Size::new(w, h);
+        entry.checkpoint_snapshot_named(before, "透视裁剪");
+        entry.doc = work;
+        ok(doc_info(entry))
     })
 }
 
@@ -10817,6 +11736,291 @@ mod edit_api_tests {
         assert_eq!(layer_count(&ctx), base + 2, "undo 一次应回到两层");
     }
 
+    /// 外部照片填入：空白像素层被照片覆盖、图层改名、单次 undo 逐像素恢复。
+    #[test]
+    fn layer_fill_from_photo_paints_blank_layer_and_undoes() {
+        let ctx = open_sample();
+        let base = sample_base_layer(&ctx);
+        let region = (0, 0, 64, 64);
+        let before = ctx.render(region, "photo-fill 基线");
+        let rev0 = ctx.revision();
+
+        let created = read_json(pc_layer_create(ctx.session, ctx.doc, base, b"".as_ptr(), 0), "photo-fill 建空层");
+        assert_ok(&created, "photo-fill 建空层");
+        let layer = created["data"]["layerId"].as_u64().unwrap_or(0);
+        assert_ne!(layer, 0, "应返回新层 id");
+        assert_eq!(ctx.render(region, "photo-fill 空层"), before, "空层不应改变画面");
+
+        // 用一张纯青色小图，避免与样图自身同色导致“填了但看起来没变”。
+        let mut pixels: Vec<u8> = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..16 * 16 {
+            pixels.extend_from_slice(&[0, 200, 255, 255]);
+        }
+        let image = CodecImage::from_u8(16, 16, ChannelLayout::Rgba, pixels).unwrap_or_else(|e| panic!("构造测试图失败: {e}"));
+        let raw = photocraft_codecs::encode(&image, CodecFormat::Png, &photocraft_codecs::EncodeOptions::default())
+            .unwrap_or_else(|e| panic!("编码测试图失败: {e}"));
+        let fit = b"cover";
+        let filled = read_json(
+            pc_layer_fill_from_photo(
+                ctx.session,
+                ctx.doc,
+                layer,
+                b"shot.jpg".as_ptr(),
+                8,
+                raw.as_ptr(),
+                raw.len(),
+                fit.as_ptr(),
+                fit.len(),
+            ),
+            "pc_layer_fill_from_photo",
+        );
+        assert_ok(&filled, "pc_layer_fill_from_photo");
+        assert_eq!(filled["data"]["layerId"].as_u64(), Some(layer), "返回层 id");
+        assert_eq!(filled["data"]["fit"].as_str(), Some("cover"), "返回 fit");
+        assert_eq!(filled["data"]["photoWidth"].as_u64(), Some(16), "返回照片宽度");
+        assert_eq!(filled["data"]["photoHeight"].as_u64(), Some(16), "返回照片高度");
+        assert_eq!(ctx.revision(), rev0 + 2, "建层 + 填照片共两次 checkpoint");
+
+        let info = ctx.info();
+        let rows = info["data"]["layers"].as_array().cloned().unwrap_or_default();
+        let name = rows
+            .iter()
+            .find(|r| r["id"].as_u64() == Some(layer))
+            .and_then(|r| r["name"].as_str())
+            .unwrap_or("");
+        assert_eq!(name, "shot.jpg", "图层应改用照片文件名");
+
+        let after = ctx.render(region, "photo-fill 填图后");
+        assert_pixels_changed("photo-fill", region.2, &before, &after);
+        ctx.undo();
+        assert_pixels_identical("photo-fill undo", region.2, &before, &ctx.render(region, "photo-fill 撤销后"));
+    }
+
+    /// 非法 fit / 非法图片 / 非 Raster 层都必须失败，且不产生 checkpoint 或像素变化。
+    #[test]
+    fn layer_fill_from_photo_rejects_bad_input_without_side_effects() {
+        let ctx = open_sample();
+        let base = sample_base_layer(&ctx);
+        let region = (0, 0, 32, 32);
+        let before = ctx.render(region, "photo-fill 拒绝 基线");
+        let rev0 = ctx.revision();
+
+        let bad_fit = b"oops";
+        let state = read_json(
+            pc_layer_fill_from_photo(ctx.session, ctx.doc, base, b"x.jpg".as_ptr(), 5, b"x".as_ptr(), 1, bad_fit.as_ptr(), bad_fit.len()),
+            "photo-fill 非法 fit",
+        );
+        assert_err(&state, "photo-fill 非法 fit", "invalid fit mode");
+
+        let bad_data = b"not an image";
+        let state = read_json(
+            pc_layer_fill_from_photo(ctx.session, ctx.doc, base, b"x.jpg".as_ptr(), 5, bad_data.as_ptr(), bad_data.len(), b"cover".as_ptr(), 5),
+            "photo-fill 非法图片",
+        );
+        assert_err(&state, "photo-fill 非法图片", "photo decode failed");
+
+        let missing = read_json(
+            pc_layer_fill_from_photo(ctx.session, ctx.doc, 999_999, b"x.jpg".as_ptr(), 5, bad_data.as_ptr(), bad_data.len(), b"cover".as_ptr(), 5),
+            "photo-fill 缺层",
+        );
+        assert_err(&missing, "photo-fill 缺层", "layer not found: 999999");
+
+        let text = ctx.create_text(r#"{"text":"T","size":32,"x":4,"y":4,"color":[1,1,1,1]}"#);
+        let rev_text = ctx.revision();
+        let pixels_text = ctx.render(region, "photo-fill 文字层基线");
+        let state = read_json(
+            pc_layer_fill_from_photo(ctx.session, ctx.doc, text, b"x.jpg".as_ptr(), 5, bad_data.as_ptr(), bad_data.len(), b"cover".as_ptr(), 5),
+            "photo-fill 非 Raster",
+        );
+        assert_err(&state, "photo-fill 非 Raster", "layer is not a raster layer");
+        assert_eq!(ctx.revision(), rev_text, "失败不得递增 revision");
+        assert_eq!(ctx.render(region, "photo-fill 失败后"), pixels_text, "失败不得改变像素");
+        assert_eq!(rev_text, rev0 + 1, "仅建文字层应递增一次");
+    }
+
+    /// 多图钉变形：单图钉移动后像素变化、一次 undo 逐像素恢复；全零位移零副作用。
+    #[test]
+    fn puppet_warp_moves_pixels_and_undoes() {
+        let ctx = open_sample();
+        let layer = sample_base_layer(&ctx);
+        let region = (800, 500, 32, 32);
+        let before = ctx.render(region, "puppet 基线");
+        let rev0 = ctx.revision();
+        let params = json!({"pins": [{"src": [800.0, 500.0], "dst": [900.0, 560.0]}], "mode": "normal", "density": "normal", "expansion": 2.0});
+        let body = params.to_string();
+        let state = read_json(pc_layer_puppet_warp(ctx.session, ctx.doc, layer, body.as_ptr(), body.len()), "pc_layer_puppet_warp");
+        assert_ok(&state, "pc_layer_puppet_warp");
+        assert_eq!(state["data"]["layerId"].as_u64(), Some(layer), "返回层 id");
+        assert_eq!(ctx.revision(), rev0 + 1, "图钉变形只递增一次 revision");
+        let after = ctx.render(region, "puppet 变形后");
+        assert_pixels_changed("puppet", region.2, &before, &after);
+        ctx.undo();
+        assert_pixels_identical("puppet undo", region.2, &before, &ctx.render(region, "puppet 撤销后"));
+
+        let rev1 = ctx.revision();
+        let identity = json!({"pins": [{"src": [100.0, 100.0], "dst": [100.0, 100.0]}], "mode": "normal"});
+        let body = identity.to_string();
+        let failed = read_json(pc_layer_puppet_warp(ctx.session, ctx.doc, layer, body.as_ptr(), body.len()), "puppet 无位移");
+        assert_eq!(failed["ok"].as_bool(), Some(false), "无位移应失败");
+        assert_eq!(ctx.revision(), rev1, "失败不得递增 revision");
+    }
+
+    /// 网格变形：拖动控制点后像素变化、一次 undo 逐像素恢复；控制点数量错误零副作用。
+    #[test]
+    fn layer_warp_moves_pixels_and_undoes() {
+        let ctx = open_sample();
+        let layer = sample_base_layer(&ctx);
+        let info = ctx.info();
+        let width = info["data"]["width"].as_u64().unwrap_or(0) as f64;
+        let height = info["data"]["height"].as_u64().unwrap_or(0) as f64;
+        let region = (780, 480, 32, 32);
+        let before = ctx.render(region, "warp 基线");
+        let rev0 = ctx.revision();
+        let mut points: Vec<[f64; 2]> = Vec::new();
+        for j in 0..=3 {
+            for i in 0..=3 {
+                points.push([width * i as f64 / 3.0, height * j as f64 / 3.0]);
+            }
+        }
+        points[5][0] += 90.0;
+        points[5][1] += 60.0;
+        let params = json!({"cols": 3, "rows": 3, "points": points});
+        let body = params.to_string();
+        let state = read_json(pc_layer_warp(ctx.session, ctx.doc, layer, body.as_ptr(), body.len()), "pc_layer_warp");
+        assert_ok(&state, "pc_layer_warp");
+        assert_eq!(state["data"]["layerId"].as_u64(), Some(layer), "返回层 id");
+        assert_eq!(state["data"]["bounds"].as_array().map(|a| a.len()), Some(4), "返回变形后包围盒");
+        assert_eq!(ctx.revision(), rev0 + 1, "网格变形只递增一次 revision");
+        let after = ctx.render(region, "warp 变形后");
+        assert_pixels_changed("warp", region.2, &before, &after);
+        ctx.undo();
+        assert_pixels_identical("warp undo", region.2, &before, &ctx.render(region, "warp 撤销后"));
+
+        // 预设样式：bulge + 60% 弯曲，无需传控制点。
+        let region2 = (300, 200, 32, 32);
+        let preset_before = ctx.render(region2, "warp preset 基线");
+        let rev_preset = ctx.revision();
+        let preset = json!({"style": "bulge", "bend": 60.0});
+        let body = preset.to_string();
+        let preset_state = read_json(pc_layer_warp(ctx.session, ctx.doc, layer, body.as_ptr(), body.len()), "pc_layer_warp preset");
+        assert_ok(&preset_state, "pc_layer_warp preset");
+        assert_eq!(ctx.revision(), rev_preset + 1, "预设变形只递增一次 revision");
+        let preset_after = ctx.render(region2, "warp preset 后");
+        assert_pixels_changed("warp preset", region2.2, &preset_before, &preset_after);
+
+        let rev1 = ctx.revision();
+        let bad = json!({"cols": 3, "rows": 3, "points": [[0.0, 0.0]]});
+        let body = bad.to_string();
+        let failed = read_json(pc_layer_warp(ctx.session, ctx.doc, layer, body.as_ptr(), body.len()), "warp 控制点错误");
+        assert_eq!(failed["ok"].as_bool(), Some(false), "控制点数量错误应失败");
+        assert_eq!(ctx.revision(), rev1, "失败不得递增 revision");
+    }
+
+    /// 内容识别填充：选区内像素被替换、一次 undo 逐像素恢复；无选区零副作用。
+    /// 用合成的红/蓝图保证被填充区域与采样源差异明显，避免自然照片的平滑区掩盖问题。
+    #[test]
+    fn content_aware_fill_replaces_selection_and_undoes() {
+        let mut pixels: Vec<u8> = Vec::with_capacity(32 * 32 * 4);
+        for _y in 0..32 {
+            for x in 0..32 {
+                if x < 16 {
+                    pixels.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    pixels.extend_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let image = CodecImage::from_u8(32, 32, ChannelLayout::Rgba, pixels).unwrap_or_else(|e| panic!("构造测试图失败: {e}"));
+        let raw = photocraft_codecs::encode(&image, CodecFormat::Png, &photocraft_codecs::EncodeOptions::default())
+            .unwrap_or_else(|e| panic!("编码测试图失败: {e}"));
+        let session = pc_session_new();
+        assert!(!session.is_null(), "pc_session_new");
+        let name = b"caf.png";
+        let opened = read_json(pc_open(session, name.as_ptr(), name.len(), raw.as_ptr(), raw.len()), "caf pc_open");
+        assert_ok(&opened, "caf pc_open");
+        let doc = opened["data"]["id"].as_u64().unwrap_or(0);
+        let layer = opened["data"]["info"]["layers"][0]["id"].as_u64().unwrap_or(0);
+        let region = (0, 0, 8, 8);
+        let before = render_region(session, doc, region.0, region.1, region.2, region.3, "caf 基线");
+        let select = r#"{"kind":"rect","x0":0,"y0":0,"x1":16,"y1":32}"#;
+        let selected = read_json(pc_select(session, doc, select.as_ptr(), select.len()), "caf select");
+        assert_ok(&selected, "caf select");
+        let rev0 = revision(session, doc);
+        let state = read_json(pc_content_aware_fill(session, doc, layer), "pc_content_aware_fill");
+        assert_ok(&state, "pc_content_aware_fill");
+        assert_eq!(state["data"]["layerId"].as_u64(), Some(layer), "返回层 id");
+        assert!(state["data"]["filled"].as_u64().unwrap_or(0) > 0, "填充像素数应为正");
+        assert_eq!(state["data"]["bounds"].as_array().map(|a| a.len()), Some(4), "返回采样窗口");
+        assert_eq!(revision(session, doc), rev0 + 1, "内容识别填充只递增一次 revision");
+        let after = render_region(session, doc, region.0, region.1, region.2, region.3, "caf 填充后");
+        assert_pixels_changed("caf", region.2, &before, &after);
+        let undone = read_json(pc_undo(session, doc), "caf undo");
+        assert_ok(&undone, "caf undo");
+        assert_pixels_identical(
+            "caf undo",
+            region.2,
+            &before,
+            &render_region(session, doc, region.0, region.1, region.2, region.3, "caf 撤销后"),
+        );
+
+        let clear = r#"{"kind":"none"}"#;
+        let cleared = read_json(pc_select(session, doc, clear.as_ptr(), clear.len()), "caf clear selection");
+        assert_ok(&cleared, "caf clear selection");
+        let rev1 = revision(session, doc);
+        let failed = read_json(pc_content_aware_fill(session, doc, layer), "caf 无选区");
+        assert_eq!(failed["ok"].as_bool(), Some(false), "无选区应失败");
+        assert_eq!(revision(session, doc), rev1, "失败不得递增 revision");
+        pc_session_free(session);
+    }
+
+    /// 透视裁剪：四边形映射为正立矩形、层数不变、单次 undo 恢复尺寸与像素；非法四边形零副作用。
+    #[test]
+    fn perspective_crop_rectifies_and_undoes() {
+        let ctx = open_sample();
+        let info0 = ctx.info();
+        let w0 = info0["data"]["width"].as_u64().unwrap_or(0);
+        let h0 = info0["data"]["height"].as_u64().unwrap_or(0);
+        let layers0 = info0["data"]["layers"].as_array().map(|a| a.len()).unwrap_or(0);
+        let region = (0, 0, 16, 16);
+        let before = ctx.render(region, "persp 基线");
+        let rev0 = ctx.revision();
+        let params = json!({"corners": [[120.0, 120.0], [900.0, 80.0], [860.0, 720.0], [80.0, 680.0]]});
+        let body = params.to_string();
+        let state = read_json(
+            pc_document_perspective_crop(ctx.session, ctx.doc, body.as_ptr(), body.len()),
+            "pc_document_perspective_crop",
+        );
+        assert_ok(&state, "pc_document_perspective_crop");
+        let info1 = ctx.info();
+        let w1 = info1["data"]["width"].as_u64().unwrap_or(0);
+        let h1 = info1["data"]["height"].as_u64().unwrap_or(0);
+        assert!(w1 > 0 && h1 > 0, "输出尺寸应为正: {w1}x{h1}");
+        assert!(w1 < w0 && h1 < h0, "透视裁剪后应缩小画布: {w0}x{h0} -> {w1}x{h1}");
+        assert_eq!(
+            info1["data"]["layers"].as_array().map(|a| a.len()).unwrap_or(0),
+            layers0,
+            "透视裁剪应保留图层数"
+        );
+        assert_eq!(ctx.revision(), rev0 + 1, "透视裁剪应只递增一次 revision");
+        let after = ctx.render(region, "persp 裁剪后");
+        assert_pixels_changed("persp", region.2, &before, &after);
+        ctx.undo();
+        let info2 = ctx.info();
+        assert_eq!(info2["data"]["width"].as_u64(), Some(w0), "undo 恢复宽度");
+        assert_eq!(info2["data"]["height"].as_u64(), Some(h0), "undo 恢复高度");
+        assert_pixels_identical("persp undo", region.2, &before, &ctx.render(region, "persp 撤销后"));
+
+        let rev = ctx.revision();
+        let bad = json!({"corners": [[0.0, 0.0], [100.0, 100.0], [0.0, 100.0], [100.0, 0.0]]});
+        let body = bad.to_string();
+        let failed = read_json(
+            pc_document_perspective_crop(ctx.session, ctx.doc, body.as_ptr(), body.len()),
+            "persp 非法四边形",
+        );
+        assert_err(&failed, "persp 非法四边形", "convex quadrilateral");
+        assert_eq!(ctx.revision(), rev, "非法四边形不得递增 revision");
+    }
+
     /// E23：新建文档 ABI —— 尺寸、白色 Background、默认名与尺寸校验。
     #[test]
     fn e23_document_new_creates_white_background() {
@@ -14213,10 +15417,11 @@ mod cutout_api_tests {
             pc_cutout_remove_background(session, doc, pb.as_ptr(), pb.len()),
             "missing layer",
         );
-        assert_eq!(out["ok"].as_bool(), Some(false), "涓嶅瓨鍦ㄥ浘灞傚簲澶辫触");
+        assert_eq!(out["ok"].as_bool(), Some(false), "不存在的图层应失败");
         pc_session_free(session);
     }
 }
+
 
 #[cfg(test)]
 mod vector_selection_api_tests {
@@ -15102,48 +16307,36 @@ mod heic_open_tests {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pc_cutout(session: *mut Session, id: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
-    guard(move || {
-        if session.is_null() {
-            return fail("null session");
-        }
-        let params = match unsafe { slice(params_ptr, params_len) } {
-            Ok(bytes) => bytes,
-            Err(error) => return fail(error),
-        };
-        let params: Value = match serde_json::from_slice(params) {
-            Ok(value) => value,
-            Err(error) => return fail(format!("invalid cutout parameters: {error}")),
-        };
-        let layer_id = params.get("layer_id").and_then(Value::as_u64).unwrap_or(0);
-        let seed_x = params.get("seed_x").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let seed_y = params.get("seed_y").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let tolerance = params.get("tolerance").and_then(Value::as_i64).unwrap_or(32).clamp(0, 255) as i32;
-        let feather = params.get("feather").and_then(Value::as_i64).unwrap_or(0).clamp(0, 64) as usize;
-        let session = unsafe { &*session };
-        let doc = match session.entry_mut(id) {
-            Ok(doc) => doc,
-            Err(error) => return fail(error),
-        };
-        let mut entry = doc.write().unwrap_or_else(|error| error.into_inner());
-        let area = match find_layer(&entry.doc.layers, layer_id).map(|layer| &layer.content) {
-            Some(LayerContent::Raster(surface)) => surface.content_bounds().intersect(&entry.doc.bounds()),
-            Some(_) => return fail("layer is not a pixel image"),
-            None => return fail(format!("layer {layer_id} not found")),
+/// 种子 flood-fill + 边缘细化 + 羽化，返回 (x0, y0, width, height, mask)。
+/// 不改动文档，抠图提交与实时预览共用同一份算法。
+fn cutout_seed_mask(
+    layers: &[Layer],
+    doc_bounds: Rect,
+    layer_id: u64,
+    seed_x: i32,
+    seed_y: i32,
+    tolerance: i32,
+    feather: usize,
+) -> Result<(i32, i32, usize, usize, Vec<u8>), String> {
+    macro_rules! fail { ($e:expr) => { return Err($e.to_string()) }; }
+        let area = match find_layer(&layers, layer_id).map(|layer| &layer.content) {
+            Some(LayerContent::Raster(surface)) => surface.content_bounds().intersect(&doc_bounds),
+            Some(_) => return fail!("layer is not a pixel image"),
+            None => return fail!(format!("layer {layer_id} not found")),
         };
         if area.is_empty() {
-            return fail("layer is empty");
+            return fail!("layer is empty");
         }
         let local_x = seed_x.saturating_sub(area.x0);
         let local_y = seed_y.saturating_sub(area.y0);
         let width = area.width() as i32;
         let height = area.height() as i32;
         if local_x < 0 || local_x >= width || local_y < 0 || local_y >= height {
-            return fail("seed point out of bounds");
+            return fail!("seed point out of bounds");
         }
         let (width, height, pixels) = {
-            let Some(LayerContent::Raster(surface)) = find_layer(&entry.doc.layers, layer_id).map(|layer| &layer.content) else {
-                return fail("layer is not a pixel image");
+            let Some(LayerContent::Raster(surface)) = find_layer(&layers, layer_id).map(|layer| &layer.content) else {
+                return fail!("layer is not a pixel image");
             };
             let mut pixels = vec![[0u8; 4]; area.width() as usize * area.height() as usize];
             surface.read_rgba8_into(area, &mut pixels);
@@ -15235,10 +16428,44 @@ pub extern "C" fn pc_cutout(session: *mut Session, id: u64, params_ptr: *const u
             }
             for i in 0..refined.len() { refined[i] = blurred[i]; }
         }
+    Ok((area.x0, area.y0, width, height, refined))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_cutout(session: *mut Session, id: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let params = match unsafe { slice(params_ptr, params_len) } {
+            Ok(bytes) => bytes,
+            Err(error) => return fail(error),
+        };
+        let params: Value = match serde_json::from_slice(params) {
+            Ok(value) => value,
+            Err(error) => return fail(format!("invalid cutout parameters: {error}")),
+        };
+        let layer_id = params.get("layer_id").and_then(Value::as_u64).unwrap_or(0);
+        let seed_x = params.get("seed_x").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let seed_y = params.get("seed_y").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let tolerance = params.get("tolerance").and_then(Value::as_i64).unwrap_or(32).clamp(0, 255) as i32;
+        let feather = params.get("feather").and_then(Value::as_i64).unwrap_or(0).clamp(0, 64) as usize;
+        let session = unsafe { &*session };
+        let doc = match session.entry_mut(id) {
+            Ok(doc) => doc,
+            Err(error) => return fail(error),
+        };
+        let mut entry = doc.write().unwrap_or_else(|error| error.into_inner());
+        let (area_x0, area_y0, width, height, refined) = match cutout_seed_mask(
+            &entry.doc.layers, entry.doc.bounds(), layer_id, seed_x, seed_y, tolerance, feather
+        ) {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
         let mut mask_surface = Surface::with_default(PixelFormat::GRAY8, &[0.0]);
         for (index, value) in refined.into_iter().enumerate() {
-            let x = area.x0 + (index % width) as i32;
-            let y = area.y0 + (index / width) as i32;
+            let x = area_x0 + (index % width) as i32;
+            let y = area_y0 + (index / width) as i32;
             mask_surface.write_pixel(x, y, &[value as f32 / 255.0]);
         }
         entry.checkpoint_named("抠图");
@@ -15249,6 +16476,73 @@ pub extern "C" fn pc_cutout(session: *mut Session, id: u64, params_ptr: *const u
         ok(doc_info(&entry))
     })
 }
+/// 实时抠图预览：按种子参数在文档副本上生成蒙版并导出小尺寸 PNG，
+/// 不改动原文档、不占用撤销栈。供滑块拖动时实时刷新。
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_cutout_preview(
+    session: *mut Session,
+    id: u64,
+    params_ptr: *const u8,
+    params_len: usize,
+    out: *mut *mut PcBuffer,
+) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let params = match unsafe { slice(params_ptr, params_len) } {
+            Ok(bytes) => bytes,
+            Err(error) => return fail(error),
+        };
+        let p: Value = match serde_json::from_slice(params) {
+            Ok(value) => value,
+            Err(error) => return fail(format!("invalid cutout preview parameters: {error}")),
+        };
+        let layer_id = p.get("layer_id").and_then(Value::as_u64).unwrap_or(0);
+        let seed_x = p.get("seed_x").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let seed_y = p.get("seed_y").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let tolerance = p.get("tolerance").and_then(Value::as_i64).unwrap_or(32).clamp(0, 255) as i32;
+        let feather = p.get("feather").and_then(Value::as_i64).unwrap_or(0).clamp(0, 64) as usize;
+        let s = unsafe { &*session };
+        let entry = match s.entry(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let guard = entry.read().unwrap_or_else(|e| e.into_inner());
+        let (x0, y0, w, h, refined) = match cutout_seed_mask(
+            &guard.doc.layers, guard.doc.bounds(), layer_id, seed_x, seed_y, tolerance, feather,
+        ) {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
+        let mut preview_doc = guard.doc.clone();
+        let Some(layer) = find_layer_mut(&mut preview_doc.layers, layer_id) else {
+            return fail(format!("layer {layer_id} not found"));
+        };
+        let mut mask = Surface::with_default(PixelFormat::GRAY8, &[0.0]);
+        for (index, value) in refined.into_iter().enumerate() {
+            let px = x0 + (index % w) as i32;
+            let py = y0 + (index / w) as i32;
+            mask.write_pixel(px, py, &[value as f32 / 255.0]);
+        }
+        layer.mask = Some(LayerMask { surface: mask, ..LayerMask::hide_all() });
+        let img = display_rgba8(&preview_doc, photocraft_compose::thumbnail(&preview_doc, 768));
+        let codec_image = match CodecImage::from_u8(img.width, img.height, ChannelLayout::Rgba, img.pixels) {
+            Ok(v) => v,
+            Err(e) => return fail(format!("{e}")),
+        };
+        let opts = photocraft_codecs::EncodeOptions::default();
+        let bytes = match photocraft_codecs::encode(&codec_image, CodecFormat::Png, &opts) {
+            Ok(v) => v,
+            Err(e) => return fail(format!("{e}")),
+        };
+        if !out.is_null() {
+            unsafe { *out = PcBuffer::from_vec(bytes) };
+        }
+        ok(json!({}))
+    })
+}
+
 #[cfg(test)]
 mod cutout_tests {
     #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
@@ -15303,6 +16597,23 @@ mod cutout_tests {
     }
 
     #[test]
+    fn preview_cutout_returns_png_without_mutating() {
+        let (session, doc, layer) = fixture();
+        let before = json(pc_revision(session, doc));
+        let params = json!({"layer_id":layer,"seed_x":0,"seed_y":0,"tolerance":0,"feather":0});
+        let mut out = std::ptr::null_mut();
+        let state = json(pc_cutout_preview(
+            session, doc, params.to_string().as_ptr(), params.to_string().len(), &mut out,
+        ));
+        assert_eq!(state["ok"].as_bool(), Some(true), "{state}");
+        let bytes = PcBuffer::into_vec(out).expect("preview png");
+        assert_eq!(&bytes[..4], &[0x89, b'P', b'N', b'G']);
+        assert_eq!(json(pc_revision(session, doc)), before, "preview must not enter history");
+        pc_close(session, doc);
+        pc_session_free(session);
+    }
+
+    #[test]
     fn invalid_seed_leaves_the_document_unchanged() {
         let (session, doc, layer) = fixture();
         let before = json(pc_revision(session, doc));
@@ -15310,6 +16621,480 @@ mod cutout_tests {
         assert_eq!(result["ok"].as_bool(), Some(false), "{result}");
         assert_eq!(json(pc_revision(session, doc)), before);
         pc_close(session, doc);
+        pc_session_free(session);
+    }
+}
+
+/// 局部对比度（Clarity / Local Contrast）
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_clarity(
+    session: *mut Session,
+    id: u64,
+    layer_id: u64,
+    strength: i32,
+    radius: i32,
+) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let s = unsafe { &mut *session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        let doc_bounds = entry.doc.bounds();
+        let target = match find_layer_mut(&mut entry.doc.layers, layer_id) {
+            Some(l) => l,
+            None => return fail(format!("layer {layer_id} not found")),
+        };
+        let surface = match &mut target.content {
+            LayerContent::Raster(s) => s,
+            _ => return fail("clarity 仅支持像素图层"),
+        };
+        let bounds = surface.content_bounds().intersect(&doc_bounds);
+        if bounds.is_empty() {
+            return fail("layer is empty");
+        }
+        let width = bounds.width() as usize;
+        let height = bounds.height() as usize;
+        let mut rgba = vec![[0u8; 4]; width * height];
+        surface.read_rgba8_into(bounds, &mut rgba);
+        let pixels = rgba.into_flattened();
+        let op_id = register_op(s, "pc_clarity");
+        let param_hash = hash_params(&[strength as i64 as u64, radius as i64 as u64, layer_id]);
+        let input_version = entry.revision;
+        let (result, hit) = match exec_op_cached_with_hit(s, op_id, param_hash, input_version, move || {
+            let mut work = pixels;
+            let params = clarity::ClarityParams {
+                strength: strength.clamp(-100, 100),
+                radius: radius.clamp(1, 100) as u32,
+            };
+            clarity::apply_clarity(&mut work, width as u32, height as u32, &params);
+            Ok(work)
+        }, width as u32, height as u32) {
+            Ok(value) => value,
+            Err(error) => return fail(error),
+        };
+        if hit {
+            return ok(json!({
+                "hit": true,
+                "cache": cache_json(&s.op_cache),
+                "width": bounds.width(),
+                "height": bounds.height(),
+            }));
+        }
+        let format = surface.format();
+        for (index, pixel) in result.chunks_exact(4).enumerate() {
+            let rgba = [
+                pixel[0] as f32 / 255.0,
+                pixel[1] as f32 / 255.0,
+                pixel[2] as f32 / 255.0,
+                pixel[3] as f32 / 255.0,
+            ];
+            let mut sample = [0.0f32; 5];
+            let len = from_rgba_into(&format, rgba, &mut sample);
+            let x = bounds.x0 + (index % width) as i32;
+            let y = bounds.y0 + (index / width) as i32;
+            surface.write_pixel(x, y, &sample[..len]);
+        }
+        entry.checkpoint_named("局部对比度");
+        let output_version = entry.revision;
+        invalidate_cache_for_input(s, input_version);
+        s.op_cache.insert(OpKey {
+            op_id,
+            param_hash,
+            input_version: output_version,
+        }, result.clone(), width as u32, height as u32);
+        ok(json!({
+            "hit": false,
+            "cache": cache_json(&s.op_cache),
+            "width": bounds.width(),
+            "height": bounds.height(),
+        }))
+    })
+}
+
+/// 去雾（Dehaze）
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_dehaze(
+    session: *mut Session,
+    id: u64,
+    layer_id: u64,
+    strength: i32,
+    radius: i32,
+) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let s = unsafe { &mut *session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        let doc_bounds = entry.doc.bounds();
+        let target = match find_layer_mut(&mut entry.doc.layers, layer_id) {
+            Some(l) => l,
+            None => return fail(format!("layer {layer_id} not found")),
+        };
+        let surface = match &mut target.content {
+            LayerContent::Raster(s) => s,
+            _ => return fail("dehaze 仅支持像素图层"),
+        };
+        let bounds = surface.content_bounds().intersect(&doc_bounds);
+        if bounds.is_empty() {
+            return fail("layer is empty");
+        }
+        let width = bounds.width() as usize;
+        let height = bounds.height() as usize;
+        let mut rgba = vec![[0u8; 4]; width * height];
+        surface.read_rgba8_into(bounds, &mut rgba);
+        let pixels = rgba.into_flattened();
+        let op_id = register_op(s, "pc_dehaze");
+        let param_hash = hash_params(&[strength as i64 as u64, radius as i64 as u64, layer_id]);
+        let input_version = entry.revision;
+        let (result, hit) = match exec_op_cached_with_hit(s, op_id, param_hash, input_version, move || {
+            let mut work = pixels;
+            let params = dehaze::DehazeParams {
+                strength: strength.clamp(0, 100),
+                radius: radius.clamp(1, 100) as u32,
+            };
+            dehaze::apply_dehaze(&mut work, width as u32, height as u32, &params);
+            Ok(work)
+        }, width as u32, height as u32) {
+            Ok(value) => value,
+            Err(error) => return fail(error),
+        };
+        if hit {
+            return ok(json!({
+                "hit": true,
+                "cache": cache_json(&s.op_cache),
+                "width": bounds.width(),
+                "height": bounds.height(),
+            }));
+        }
+        let format = surface.format();
+        for (index, pixel) in result.chunks_exact(4).enumerate() {
+            let rgba = [
+                pixel[0] as f32 / 255.0,
+                pixel[1] as f32 / 255.0,
+                pixel[2] as f32 / 255.0,
+                pixel[3] as f32 / 255.0,
+            ];
+            let mut sample = [0.0f32; 5];
+            let len = from_rgba_into(&format, rgba, &mut sample);
+            let x = bounds.x0 + (index % width) as i32;
+            let y = bounds.y0 + (index / width) as i32;
+            surface.write_pixel(x, y, &sample[..len]);
+        }
+        entry.checkpoint_named("去雾");
+        let output_version = entry.revision;
+        invalidate_cache_for_input(s, input_version);
+        s.op_cache.insert(OpKey {
+            op_id,
+            param_hash,
+            input_version: output_version,
+        }, result.clone(), width as u32, height as u32);
+        ok(json!({
+            "hit": false,
+            "cache": cache_json(&s.op_cache),
+            "width": bounds.width(),
+            "height": bounds.height(),
+        }))
+    })
+}
+
+/// 分区调色（Color Zones / Color Balance RGB）
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_color_zones(
+    session: *mut Session,
+    id: u64,
+    layer_id: u64,
+    shadow_r: f32, shadow_g: f32, shadow_b: f32,
+    mid_r: f32, mid_g: f32, mid_b: f32,
+    highlight_r: f32, highlight_g: f32, highlight_b: f32,
+) -> *mut PcBuffer {
+    guard(move || {
+        if session.is_null() {
+            return fail("null session");
+        }
+        let s = unsafe { &mut *session };
+        let entry = match s.entry_mut(id) {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let mut entry_guard = entry.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut *entry_guard;
+        let doc_bounds = entry.doc.bounds();
+        let target = match find_layer_mut(&mut entry.doc.layers, layer_id) {
+            Some(l) => l,
+            None => return fail(format!("layer {layer_id} not found")),
+        };
+        let surface = match &mut target.content {
+            LayerContent::Raster(s) => s,
+            _ => return fail("color_zones 仅支持像素图层"),
+        };
+        let bounds = surface.content_bounds().intersect(&doc_bounds);
+        if bounds.is_empty() {
+            return fail("layer is empty");
+        }
+        let width = bounds.width() as usize;
+        let height = bounds.height() as usize;
+        let mut rgba = vec![[0u8; 4]; width * height];
+        surface.read_rgba8_into(bounds, &mut rgba);
+        let pixels = rgba.into_flattened();
+        let op_id = register_op(s, "pc_color_zones");
+        let param_hash = hash_params(&[
+            shadow_r.to_bits() as u64, shadow_g.to_bits() as u64, shadow_b.to_bits() as u64,
+            mid_r.to_bits() as u64, mid_g.to_bits() as u64, mid_b.to_bits() as u64,
+            highlight_r.to_bits() as u64, highlight_g.to_bits() as u64, highlight_b.to_bits() as u64,
+            layer_id,
+        ]);
+        let input_version = entry.revision;
+        let (result, hit) = match exec_op_cached_with_hit(s, op_id, param_hash, input_version, move || {
+            let mut work = pixels;
+            let params = color_zones::ColorZoneParams {
+                shadow_rgb: [shadow_r, shadow_g, shadow_b],
+                mid_rgb: [mid_r, mid_g, mid_b],
+                highlight_rgb: [highlight_r, highlight_g, highlight_b],
+            };
+            color_zones::apply_color_zones(&mut work, width as u32, height as u32, &params);
+            Ok(work)
+        }, width as u32, height as u32) {
+            Ok(value) => value,
+            Err(error) => return fail(error),
+        };
+        if hit {
+            return ok(json!({
+                "hit": true,
+                "cache": cache_json(&s.op_cache),
+                "width": bounds.width(),
+                "height": bounds.height(),
+            }));
+        }
+        let format = surface.format();
+        for (index, pixel) in result.chunks_exact(4).enumerate() {
+            let rgba = [
+                pixel[0] as f32 / 255.0,
+                pixel[1] as f32 / 255.0,
+                pixel[2] as f32 / 255.0,
+                pixel[3] as f32 / 255.0,
+            ];
+            let mut sample = [0.0f32; 5];
+            let len = from_rgba_into(&format, rgba, &mut sample);
+            let x = bounds.x0 + (index % width) as i32;
+            let y = bounds.y0 + (index / width) as i32;
+            surface.write_pixel(x, y, &sample[..len]);
+        }
+        entry.checkpoint_named("分区调色");
+        let output_version = entry.revision;
+        invalidate_cache_for_input(s, input_version);
+        s.op_cache.insert(OpKey {
+            op_id,
+            param_hash,
+            input_version: output_version,
+        }, result.clone(), width as u32, height as u32);
+        ok(json!({
+            "hit": false,
+            "cache": cache_json(&s.op_cache),
+            "width": bounds.width(),
+            "height": bounds.height(),
+        }))
+    })
+}
+#[cfg(test)]
+mod op_template_tests {
+    #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+    use super::*;
+
+    #[test]
+    fn exec_op_cached_miss_then_hit() {
+        let mut session = Session::new();
+        let mut calls = 0;
+        let first = exec_op_cached(&mut session, 7, 42, 1, || {
+            calls += 1;
+            Ok(vec![1, 2, 3, 4])
+        }, 2, 2);
+        assert_eq!(first.unwrap(), vec![1, 2, 3, 4]);
+        let second = exec_op_cached(&mut session, 7, 42, 1, || {
+            calls += 1;
+            Ok(vec![9, 9, 9, 9])
+        }, 2, 2);
+        assert_eq!(second.unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(calls, 1);
+        assert_eq!(session.op_cache.hits(), 1);
+        assert_eq!(session.op_cache.misses(), 1);
+        assert_eq!(session.op_cache.len(), 1);
+    }
+
+    #[test]
+    fn exec_op_cached_distinguishes_params_and_versions() {
+        let mut session = Session::new();
+        let mut calls = 0;
+        exec_op_cached(&mut session, 1, 1, 1, || { calls += 1; Ok(vec![1]) }, 1, 1).unwrap();
+        exec_op_cached(&mut session, 1, 2, 1, || { calls += 1; Ok(vec![2]) }, 1, 1).unwrap();
+        exec_op_cached(&mut session, 1, 1, 2, || { calls += 1; Ok(vec![3]) }, 1, 1).unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(session.op_cache.misses(), 3);
+    }
+
+    #[test]
+    fn invalidate_cache_for_input_drops_matching_entries() {
+        let mut session = Session::new();
+        exec_op_cached(&mut session, 1, 1, 1, || Ok(vec![1]), 1, 1).unwrap();
+        exec_op_cached(&mut session, 2, 2, 1, || Ok(vec![2]), 1, 1).unwrap();
+        exec_op_cached(&mut session, 3, 3, 2, || Ok(vec![3]), 1, 1).unwrap();
+        assert_eq!(session.op_cache.len(), 3);
+        invalidate_cache_for_input(&mut session, 1);
+        assert_eq!(session.op_cache.len(), 1);
+        assert!(session.op_cache.get(&OpKey { op_id: 3, param_hash: 3, input_version: 2 }).is_some());
+        assert!(session.op_cache.get(&OpKey { op_id: 1, param_hash: 1, input_version: 1 }).is_none());
+    }
+
+    #[test]
+    fn register_op_returns_unique_sequential_ids() {
+        let mut session = Session::new();
+        let a = register_op(&mut session, "a");
+        let b = register_op(&mut session, "b");
+        assert_eq!(a, 0);
+        assert_eq!(b, 1);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn session_initializes_op_cache_with_200_entries() {
+        let session = Session::new();
+        let (len, max, hit_rate) = session.op_cache.stats();
+        assert_eq!(len, 0);
+        assert_eq!(max, 200);
+        assert!(hit_rate.abs() < f32::EPSILON);
+    }
+
+    fn take_json(buf: *mut PcBuffer, ctx: &str) -> Value {
+        let bytes = PcBuffer::into_vec(buf).unwrap_or_else(|| panic!("{ctx}: null buffer"));
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{ctx}: invalid JSON: {e}"))
+    }
+
+    fn revision_of(session: *mut Session, doc: u64) -> u64 {
+        let entry = unsafe { &*session }.entry(doc).unwrap();
+        let guard = entry.read().unwrap();
+        guard.revision
+    }
+
+    #[test]
+    fn pc_clarity_second_identical_call_hits_and_keeps_revision() {
+        let session = pc_session_new();
+        let created = take_json(pc_document_new(session, 8, 8, b"opcache".as_ptr(), 7), "new");
+        let doc = created["data"]["id"].as_u64().unwrap();
+        let info = take_json(pc_info(session, doc), "info");
+        let layer = info["data"]["layers"][0]["id"].as_u64().unwrap();
+
+        let first = take_json(pc_clarity(session, doc, layer, 50, 5), "first clarity");
+        assert_eq!(first["ok"].as_bool(), Some(true), "{first}");
+        assert_eq!(first["data"]["hit"].as_bool(), Some(false), "{first}");
+        let rev1 = revision_of(session, doc);
+
+        let second = take_json(pc_clarity(session, doc, layer, 50, 5), "second clarity");
+        assert_eq!(second["ok"].as_bool(), Some(true), "{second}");
+        assert_eq!(second["data"]["hit"].as_bool(), Some(true), "{second}");
+        assert_eq!(revision_of(session, doc), rev1, "cache hit must not checkpoint");
+
+        let session_ref = unsafe { &*session };
+        assert_eq!(session_ref.op_cache.hits(), 1);
+        assert_eq!(session_ref.op_cache.misses(), 1);
+        assert_eq!(session_ref.op_cache.len(), 1);
+        pc_session_free(session);
+    }
+}
+
+
+// CMP-SELECT@1：选区形态学 ABI 回归（对标 Compositor 1.6.4 Expand/Contract/Feather 共享 amount）。
+#[cfg(test)]
+mod selection_morphology_tests {
+    use super::*;
+
+    fn take_json(buf: *mut PcBuffer, ctx: &str) -> Value {
+        assert!(!buf.is_null(), "{ctx}: PcBuffer 为空");
+        let bytes = unsafe {
+            let b = &*buf;
+            std::slice::from_raw_parts(b.ptr, b.len).to_vec()
+        };
+        pc_buffer_free(buf);
+        serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|e| panic!("{ctx}: 非法 JSON ({e})"))
+    }
+
+    fn setup() -> (*mut Session, u64) {
+        let session = pc_session_new();
+        let created = take_json(pc_document_new(session, 100, 80, b"morph".as_ptr(), 5), "new doc");
+        let doc = created["data"]["id"].as_u64().expect("doc id");
+        (session, doc)
+    }
+
+    fn select(session: *mut Session, doc: u64, params: &Value, ctx: &str) -> Value {
+        let s = params.to_string();
+        take_json(pc_select(session, doc, s.as_ptr(), s.len()), ctx)
+    }
+
+    fn bbox(state: &Value) -> (i32, i32, i32, i32) {
+        let a = state["data"].as_object().expect("data object");
+        let get = |k: &str| a.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        (get("x0"), get("y0"), get("x1"), get("y1"))
+    }
+
+    #[test]
+    fn expand_grows_selection_bbox() {
+        let (session, doc) = setup();
+        let r = select(session, doc, &json!({ "kind": "rect", "x0": 40, "y0": 30, "x1": 60, "y1": 50 }), "rect");
+        assert_eq!(r["ok"].as_bool(), Some(true), "{r}");
+        let before = bbox(&r);
+        assert_eq!(before, (40, 30, 60, 50));
+
+        let grown = select(session, doc, &json!({ "kind": "expand", "radius": 10 }), "expand");
+        assert_eq!(grown["ok"].as_bool(), Some(true), "{grown}");
+        let after = bbox(&grown);
+        assert!(after.0 <= before.0 && after.1 <= before.1, "expand 应向外扩: {before:?} -> {after:?}");
+        assert!(after.2 >= before.2 && after.3 >= before.3, "expand 应向外扩: {before:?} -> {after:?}");
+        pc_session_free(session);
+    }
+
+    #[test]
+    fn contract_shrinks_selection_bbox() {
+        let (session, doc) = setup();
+        let r = select(session, doc, &json!({ "kind": "rect", "x0": 30, "y0": 20, "x1": 70, "y1": 60 }), "rect");
+        assert_eq!(r["ok"].as_bool(), Some(true), "{r}");
+
+        let shrunk = select(session, doc, &json!({ "kind": "contract", "radius": 8 }), "contract");
+        assert_eq!(shrunk["ok"].as_bool(), Some(true), "{shrunk}");
+        let after = bbox(&shrunk);
+        assert!(after.0 >= 30 && after.1 >= 20, "contract 应向内收: {after:?}");
+        assert!(after.2 <= 70 && after.3 <= 60, "contract 应向内收: {after:?}");
+        pc_session_free(session);
+    }
+
+    #[test]
+    fn morph_zero_radius_rejected_and_undo_restores() {
+        let (session, doc) = setup();
+        let r = select(session, doc, &json!({ "kind": "rect", "x0": 20, "y0": 20, "x1": 80, "y1": 60 }), "rect");
+        assert_eq!(r["ok"].as_bool(), Some(true), "{r}");
+        let before = bbox(&r);
+
+        let bad = select(session, doc, &json!({ "kind": "expand", "radius": 0 }), "zero radius");
+        assert_eq!(bad["ok"].as_bool(), Some(false), "radius=0 应被拒绝: {bad}");
+        assert_eq!(bbox(&take_json(pc_selection_info(session, doc), "info after bad")), before,
+                   "失败操作不得改变选区");
+
+        let grown = select(session, doc, &json!({ "kind": "expand", "radius": 6 }), "expand");
+        assert_eq!(grown["ok"].as_bool(), Some(true), "{grown}");
+        let undo = take_json(pc_undo(session, doc), "undo");
+        assert_eq!(undo["ok"].as_bool(), Some(true), "{undo}");
+        let restored = bbox(&take_json(pc_selection_info(session, doc), "info after undo"));
+        assert_eq!(restored, before, "undo 应恢复扩展前的选区: {restored:?} vs {before:?}");
         pc_session_free(session);
     }
 }
