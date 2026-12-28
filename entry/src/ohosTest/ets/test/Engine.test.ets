@@ -905,6 +905,28 @@ export default function engineTest() {
       }
     });
 
+    it('selectionBrushPaintsSubtractsAndUndoes', 0, async () => {
+      // 选区笔（上游 Selection Brush）：单笔添加/减去、封闭填充与撤销。
+      const docId: number = Engine.newDocument(64, 64, 'sel-brush').id;
+      try {
+        const stroke: number[][] = [[20, 32], [44, 32]];
+        const added = Engine.selectBrush(docId, stroke, 20, 100, 100, 'add');
+        expect(added.active).assertTrue();
+        expect(added.x0 <= 10 && added.x1 >= 54 && added.y0 <= 22 && added.y1 >= 42).assertTrue();
+        const rev1: number = Engine.revision(docId);
+        const removed = Engine.selectBrush(docId, stroke, 20, 100, 100, 'subtract');
+        expect(removed.active).assertFalse();
+        expect(Engine.revision(docId) > rev1).assertTrue();
+        Engine.undo(docId);
+        expect(Engine.selectionInfo(docId).active).assertTrue();
+        const closed = Engine.selectBrush(docId, [[16, 16], [48, 16], [48, 48], [16, 48], [17, 16]], 6, 100, 100, 'add');
+        expect(closed.active).assertTrue();
+        expect(closed.x0 <= 13 && closed.x1 >= 51 && closed.y0 <= 13 && closed.y1 >= 51).assertTrue();
+      } finally {
+        Engine.close(docId);
+      }
+    });
+
     it('fillLayerFromPhotoPaintsBlankLayer', 0, async () => {
       // PHOTO-FILL@1：外部照片填入空白像素层须返回解码尺寸、改层名；非法 fit 走 reject 且无副作用。
       const source: number = Engine.newDocument(8, 8, 'photo-source').id;

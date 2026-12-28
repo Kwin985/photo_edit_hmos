@@ -42,6 +42,7 @@ use photocraft_paint::{apply_stroke, BrushSettings, Stroke, StrokePoint};
 use photocraft_text::TextEngine;
 use photocraft_vector::{flatten::validate_shape, render_shape, shapes::live_path};
 mod algo;
+mod selection_brush;
 
 use crate::algo::{clarity, dehaze, color_zones};
 pub use crate::algo::op_cache::{OpCache, OpKey, hash_params};
@@ -2635,6 +2636,13 @@ struct SelectParams {
     y: i32,
     tolerance: f32,
     contiguous: bool,
+    /// Selection Brush (upstream #20485): diameter, hardness and stroke opacity in percent.
+    #[serde(default)]
+    size: f32,
+    #[serde(default)]
+    hardness: f32,
+    #[serde(default)]
+    opacity: f32,
 }
 
 impl Default for SelectParams {
@@ -2653,6 +2661,9 @@ impl Default for SelectParams {
             y: 0,
             tolerance: 32.0,
             contiguous: true,
+            size: 200.0,
+            hardness: 100.0,
+            opacity: 100.0,
         }
     }
 }
@@ -2681,7 +2692,8 @@ fn select_rect(p: &SelectParams, area: Rect) -> Rect {
 }
 
 /// Creates, combines or clears the document selection. `params` is a JSON object with
-/// `kind` = `rect|ellipse|lasso|wand|all|invert|none`. Returns the selection bounds.
+/// `kind` = `rect|ellipse|lasso|wand|brush|all|invert|expand|contract|border|none`.
+/// Returns the selection bounds.
 #[unsafe(no_mangle)]
 pub extern "C" fn pc_select(session: *mut Session, id: u64, params_ptr: *const u8, params_len: usize) -> *mut PcBuffer {
     guard(move || {
@@ -2712,6 +2724,25 @@ pub extern "C" fn pc_select(session: *mut Session, id: u64, params_ptr: *const u
         if kind == "none" {
             entry.checkpoint();
             entry.doc.selection = None;
+            return ok(selection_json(&entry.doc));
+        }
+        // Selection Brush (upstream #20485): paint a round stroke into the selection; one call
+        // is one history step, and a no-op stroke adds none.
+        if kind == "brush" {
+            if p.points.is_empty() {
+                return fail("brush stroke has no points");
+            }
+            let size = p.size.clamp(1.0, 5000.0);
+            let old = selection::mask_from_surface(entry.doc.selection.as_ref(), area);
+            let mask = selection_brush::apply(&old, area, &p.points, size, p.hardness, p.opacity, p.mode == "subtract");
+            if mask.len() != entry.doc.bounds().width() as usize * entry.doc.bounds().height() as usize {
+                return fail("selection mask has the wrong size");
+            }
+            if mask == old {
+                return ok(selection_json(&entry.doc));
+            }
+            entry.checkpoint_named("选区笔");
+            entry.doc.selection = selection::combine(None, &mask, area, SelectionMode::Replace);
             return ok(selection_json(&entry.doc));
         }
         let (w, h) = (area.width() as usize, area.height() as usize);
@@ -17547,6 +17578,34 @@ mod selection_morphology_tests {
         let a = state["data"].as_object().expect("data object");
         let get = |k: &str| a.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         (get("x0"), get("y0"), get("x1"), get("y1"))
+    }
+
+    #[test]
+    fn selection_brush_paints_subtracts_and_undoes() {
+        let (session, doc) = setup();
+        let stroke = |mode: &str, points: &Value| {
+            let mut p = json!({ "kind": "brush", "mode": mode, "size": 20, "hardness": 100, "opacity": 100 });
+            p["points"] = points.clone();
+            select(session, doc, &p, "brush")
+        };
+        let line = json!([[20, 40], [60, 40]]);
+        let r = stroke("add", &line);
+        assert_eq!(r["ok"].as_bool(), Some(true), "{r}");
+        let b = bbox(&r);
+        assert!(b.0 <= 10 && b.2 >= 70 && b.1 <= 30 && b.3 >= 50, "brush bbox: {b:?}");
+        let before = take_json(pc_selection_info(session, doc), "selection info");
+        let bad = stroke("add", &json!([]));
+        assert_eq!(bad["ok"].as_bool(), Some(false), "empty stroke rejected");
+        assert_eq!(take_json(pc_selection_info(session, doc), "selection after bad"), before,
+                   "failed stroke leaves selection unchanged");
+
+        let _ = stroke("subtract", &line);
+        let after_sub = bbox(&take_json(pc_selection_info(session, doc), "after subtract"));
+        assert_eq!(after_sub, (0, 0, 0, 0), "subtract clears the selection");
+        let undo = take_json(pc_undo(session, doc), "undo");
+        assert_eq!(undo["ok"].as_bool(), Some(true), "{undo}");
+        assert_eq!(bbox(&take_json(pc_selection_info(session, doc), "after undo")), b, "undo restores the stroke");
+        pc_session_free(session);
     }
 
     #[test]

@@ -251,6 +251,9 @@ interface SelectParams {
   y: number;
   tolerance: number;
   contiguous: boolean;
+  size?: number;
+  hardness?: number;
+  opacity?: number;
 }
 
 interface ShapeParams {
@@ -765,6 +768,9 @@ struct Index {
   private selectCurrentScreenX: number = 0;
   private selectCurrentScreenY: number = 0;
   private lassoPoints: number[][] = [];
+  @State selectionBrushSize: number = 200;
+  @State selectionBrushHardness: number = 100;
+  @State selectionBrushOpacity: number = 100;
   private selectionPathDoc: number[][] = [];
   private selectionKey: string = '';
   private shaping: boolean = false;
@@ -5224,7 +5230,8 @@ struct Index {
   }
 
   private drawSelectPreview(): void {
-    if (this.displayScale() <= 0) {
+    const scale = this.displayScale();
+    if (scale <= 0) {
       return;
     }
     const ctx = this.brushCtx;
@@ -5237,7 +5244,41 @@ struct Index {
     ctx.strokeStyle = COLOR_SELECT_ACCENT;
     ctx.lineWidth = 1.5;
     ctx.setLineDash([6, 4]);
-    if (this.selectionKind === 'lasso') {
+    if (this.selectionKind === 'brush') {
+      const pts = this.lassoPoints;
+      if (pts.length > 0) {
+        const r = Math.max(2, this.selectionBrushSize * scale / 2);
+        ctx.lineWidth = r * 2;
+        ctx.globalAlpha = 0.45;
+        ctx.setLineDash([]);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i][0], pts[i][1]);
+        }
+        if (pts.length === 1) {
+          ctx.lineTo(pts[0][0] + 0.1, pts[0][1] + 0.1);
+        }
+        ctx.stroke();
+        let minX = pts[0][0];
+        let maxX = pts[0][0];
+        let minY = pts[0][1];
+        let maxY = pts[0][1];
+        for (const p of pts) {
+          minX = Math.min(minX, p[0]);
+          maxX = Math.max(maxX, p[0]);
+          minY = Math.min(minY, p[1]);
+          maxY = Math.max(maxY, p[1]);
+        }
+        bx = minX - r;
+        by = minY - r;
+        bw = maxX - minX + r * 2;
+        bh = maxY - minY + r * 2;
+        hasBox = true;
+      }
+    } else if (this.selectionKind === 'lasso') {
       const pts = this.lassoPoints;
       if (pts.length > 1) {
         let minX = pts[0][0];
@@ -5302,7 +5343,7 @@ struct Index {
     this.selectCurrentScreenX = x;
     this.selectCurrentScreenY = y;
     this.lassoPoints = [];
-    if (this.selectionKind === 'lasso') {
+    if (this.selectionKind === 'lasso' || this.selectionKind === 'brush') {
       this.lassoPoints.push([x, y]);
     }
     this.clearBrushPreview();
@@ -5314,7 +5355,7 @@ struct Index {
     }
     this.selectCurrentScreenX = x;
     this.selectCurrentScreenY = y;
-    if (this.selectionKind === 'lasso') {
+    if (this.selectionKind === 'lasso' || this.selectionKind === 'brush') {
       const pts = this.lassoPoints;
       const last = pts.length > 0 ? pts[pts.length - 1] : undefined;
       if (last === undefined || Math.abs(last[0] - x) + Math.abs(last[1] - y) > 2) {
@@ -5544,6 +5585,28 @@ struct Index {
     }
     let params: SelectParams;
     let shapePath: number[][] = [];
+    if (kind === 'brush') {
+      const pts = this.lassoPoints;
+      if (pts.length < 1) {
+        this.clearBrushPreview();
+        return;
+      }
+      const docPts: number[][] = [];
+      for (const p of pts) {
+        docPts.push([this.screenToDocX(p[0]), this.screenToDocY(p[1])]);
+      }
+      const brushMode = this.selectionMode === 'subtract' ? 'subtract' : 'add';
+      try {
+        const info = Engine.selectBrush(docId, docPts, this.selectionBrushSize, this.selectionBrushHardness, this.selectionBrushOpacity, brushMode);
+        this.applySelection(info, 'bounds', []);
+        this.refreshInfoOnly();
+        this.status = brushMode === 'subtract' ? '选区笔：已减去选区' : '选区笔：已添加选区';
+      } catch (err) {
+        this.clearBrushPreview();
+        this.status = '选区笔失败：' + this.messageOf(err as Object);
+      }
+      return;
+    }
     if (kind === 'wand') {
       params = {
         kind: kind,
@@ -14915,6 +14978,7 @@ struct Index {
         this.SelectChip('椭圆', 'ellipse')
         this.SelectChip('套索', 'lasso')
         this.SelectChip('魔棒', 'wand')
+        this.SelectChip('选区笔', 'brush')
       }
       .width('100%')
 
@@ -14945,6 +15009,63 @@ struct Index {
       }
       .width('100%')
       .margin({ top: 6 })
+
+      // 选区笔（对标上游 Selection Brush）：直径 / 硬度 / 不透明度；配合「相加/减去」使用。
+      if (this.selectionKind === 'brush') {
+        Row({ space: 8 }) {
+          Text('笔径')
+            .fontSize(11)
+            .fontColor('#8ee9df')
+            .width(40)
+          Slider({ value: this.selectionBrushSize, min: 1, max: 500, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, _mode: SliderChangeMode) => {
+              this.selectionBrushSize = value;
+            })
+          Text(Math.round(this.selectionBrushSize) + 'px')
+            .fontSize(11)
+            .fontColor('#8ee9df')
+            .width(38)
+        }
+        .width('100%')
+        .margin({ top: 6 })
+
+        Row({ space: 8 }) {
+          Text('硬度')
+            .fontSize(11)
+            .fontColor('#8ee9df')
+            .width(40)
+          Slider({ value: this.selectionBrushHardness, min: 0, max: 100, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, _mode: SliderChangeMode) => {
+              this.selectionBrushHardness = value;
+            })
+          Text(Math.round(this.selectionBrushHardness) + '%')
+            .fontSize(11)
+            .fontColor('#8ee9df')
+            .width(38)
+        }
+        .width('100%')
+        .margin({ top: 6 })
+
+        Row({ space: 8 }) {
+          Text('不透明')
+            .fontSize(11)
+            .fontColor('#8ee9df')
+            .width(52)
+          Slider({ value: this.selectionBrushOpacity, min: 1, max: 100, step: 1 })
+            .layoutWeight(1)
+            .onChange((value: number, _mode: SliderChangeMode) => {
+              this.selectionBrushOpacity = value;
+            })
+          Text(Math.round(this.selectionBrushOpacity) + '%')
+            .fontSize(11)
+            .fontColor('#8ee9df')
+            .width(38)
+        }
+        .width('100%')
+        .margin({ top: 6 })
+      }
 
       // CMP-SELECT@1：Expand/Contract/Border 共享 amount（对标 Compositor 1.6.4）。
       Row({ space: 8 }) {

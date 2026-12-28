@@ -1203,6 +1203,12 @@ export class Engine {
     return Engine.select(documentId, params);
   }
 
+  /** 选区笔（对标上游 Selection Brush）：单笔提交，支持添加/减去与封闭区域填充。 */
+  static selectBrush(documentId: number, points: number[][], size: number, hardness: number, opacity: number, mode: string): SelectionInfo {
+    const params = JSON.stringify({ kind: 'brush', points: points, size: size, hardness: hardness, opacity: opacity, mode: mode });
+    return Engine.select(documentId, params);
+  }
+
   static select(documentId: number, paramsJson: string): SelectionInfo {
     const parsed = JSON.parse(native.select(documentId, paramsJson)) as SelectionResponse;
     if (!parsed.ok) {
