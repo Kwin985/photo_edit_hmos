@@ -1,3 +1,5 @@
+use photocraft_doc::Effect;
+
 use super::composite::texture_ctx;
 use super::ctx::{Ctx, PREPARE_DEPTH};
 use super::extents::{effect_shape, effect_source_bounds};
@@ -88,7 +90,24 @@ type FxSlot = std::sync::Arc<std::sync::OnceLock<FxEntry>>;
 struct FxCache {
     map: std::collections::HashMap<u64, FxSlot>,
     order: std::collections::VecDeque<u64>,
+    /// Position-free effect-map identity → latest exact key (#13549). A whole-pixel move of a
+    /// local-effect layer can rebase those maps instead of rebuilding blurs and distance fields.
+    move_index: std::collections::HashMap<u64, u64>,
     bytes: usize,
+}
+
+/// Move-reuse hits for tests (exact count, not a production metric).
+#[cfg(test)]
+static MOVE_REUSE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn move_reuse_hits() -> usize {
+    MOVE_REUSE_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_move_reuse_hits() {
+    MOVE_REUSE_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Default effect-cache budget (Preferences › Performance can change it).
@@ -118,6 +137,7 @@ pub fn purge_effect_cache() -> usize {
     let freed = c.bytes;
     c.map.clear();
     c.order.clear();
+    c.move_index.clear();
     c.bytes = 0;
     freed
 }
@@ -139,7 +159,9 @@ pub fn discard_unreadable_pixel_caches() {
 
 fn fx_cache() -> &'static std::sync::Mutex<FxCache> {
     static C: std::sync::OnceLock<std::sync::Mutex<FxCache>> = std::sync::OnceLock::new();
-    C.get_or_init(|| std::sync::Mutex::new(FxCache { map: Default::default(), order: Default::default(), bytes: 0 }))
+    C.get_or_init(|| {
+        std::sync::Mutex::new(FxCache { map: Default::default(), order: Default::default(), move_index: Default::default(), bytes: 0 })
+    })
 }
 
 /// Where `layer`'s effect maps are built (see [`effect_maps`]) and whether that is clipped to the
@@ -232,10 +254,55 @@ pub(crate) fn effect_maps(layer: &Layer, rect: Rect, cx: &Ctx) -> std::sync::Arc
     cx.fx_maps.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert((maps, clipped)).0.clone()
 }
 
-fn build_fx_slot_maps(layer: &Layer, region: Rect, key: u64, cx: &Ctx, slot: &FxSlot) -> std::sync::Arc<effects::FxMaps> {
-    let generation = photocraft_raster::spill::read_error_generation();
-    let shape: Vec<f32> = if region.is_empty() { Vec::new() } else { effect_shape(layer, region, cx) };
-    let maps = effects::build_maps_prepared(layer, shape, region, &cx.light, &texture_ctx(layer, region, cx), cx.patterns);
+/// Position-free identity of `layer`'s effect maps, for whole-pixel move reuse (#13549). Tile
+/// addresses and absolute coordinates are deliberately excluded; reuse is gated on an exact
+/// bit-for-bit shape comparison with the stored maps.
+fn move_key(layer: &Layer, region: Rect, cx: &Ctx) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    layer.id.0.hash(&mut h);
+    layer.fill_opacity.to_bits().hash(&mut h);
+    layer.advanced.hash(&mut h);
+    layer.blend_if.hash(&mut h);
+    format!("{:?}", layer.effects).hash(&mut h);
+    (region.width(), region.height()).hash(&mut h);
+    (cx.light.angle.to_bits(), cx.light.altitude.to_bits()).hash(&mut h);
+    if let Some(m) = &layer.mask {
+        (m.enabled, m.density.to_bits(), m.feather.to_bits()).hash(&mut h);
+    }
+    if let Some(vm) = &layer.vector_mask {
+        format!("{vm:?}").hash(&mut h);
+    }
+    let tag = match &layer.content {
+        LayerContent::Raster(_) => 0u8,
+        LayerContent::Group(_) => 1,
+        LayerContent::Text(_) => 2,
+        LayerContent::Shape(_) => 3,
+        LayerContent::Smart(_) => 4,
+        LayerContent::Adjustment(_) => 5,
+        LayerContent::Fill(_) => 6,
+        LayerContent::Filter(_) => 7,
+    };
+    tag.hash(&mut h);
+    if let LayerContent::Group(g) = &layer.content {
+        for c in &g.children {
+            (c.visible, c.opacity.to_bits(), c.clipped).hash(&mut h);
+            format!("{:?}", c.blend).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Effects whose maps are provably translation-invariant. `maps_are_local` already excludes
+/// noise, gradient strokes, Precise glows and chiselled bevels; additionally skip textured bevels
+/// (their pattern anchor may stay fixed in document space).
+fn can_reuse_move(layer: &Layer) -> bool {
+    effects::maps_are_local(layer)
+        && !layer.effects.items.iter().any(|e| matches!(e, Effect::BevelEmboss(b) if b.enabled && b.texture.is_some()))
+}
+
+/// Publishes freshly built or rebased maps into `slot` and the cache's byte and move indexes.
+fn store_fx_entry(layer: &Layer, key: u64, mk: u64, generation: u64, maps: effects::FxMaps, slot: &FxSlot) -> std::sync::Arc<effects::FxMaps> {
     let mut pin = Vec::new();
     let mut readable = true;
     layer_identity(layer, &mut std::collections::hash_map::DefaultHasher::new(), &mut |t| {
@@ -255,10 +322,46 @@ fn build_fx_slot_maps(layer: &Layer, region: Rect, key: u64, cx: &Ctx, slot: &Fx
         let mut c = fx_cache().lock().unwrap_or_else(|e| e.into_inner());
         if c.map.get(&key).is_some_and(|s| std::sync::Arc::ptr_eq(s, slot)) {
             c.bytes += bytes;
+            c.move_index.insert(mk, key);
         }
     }
     // A concurrent build that finished first wins, so every tile shares one map.
     slot.get().map_or(maps, |e| e.maps.clone())
+}
+
+fn build_fx_slot_maps(layer: &Layer, region: Rect, key: u64, mk: u64, cx: &Ctx, slot: &FxSlot) -> std::sync::Arc<effects::FxMaps> {
+    let generation = photocraft_raster::spill::read_error_generation();
+    let shape: Vec<f32> = if region.is_empty() { Vec::new() } else { effect_shape(layer, region, cx) };
+    let maps = effects::build_maps_prepared(layer, shape, region, &cx.light, &texture_ctx(layer, region, cx), cx.patterns);
+    store_fx_entry(layer, key, mk, generation, maps, slot)
+}
+
+/// Rebases the maps of the same layer at another origin when the shape over `region` is bit for
+/// bit equal to the stored maps' shape (#13549). Correctness rests only on that content equality,
+/// never on trusting that a move happened.
+fn reuse_moved_maps(layer: &Layer, region: Rect, key: u64, mk: u64, cx: &Ctx, slot: &FxSlot) -> Option<std::sync::Arc<effects::FxMaps>> {
+    if !can_reuse_move(layer) {
+        return None;
+    }
+    let generation = photocraft_raster::spill::read_error_generation();
+    if photocraft_raster::spill::any_failed() {
+        return None;
+    }
+    let candidate = fx_cache().lock().unwrap_or_else(|e| e.into_inner()).move_index.get(&mk).copied();
+    let source = candidate.and_then(|old| fx_cache().lock().unwrap_or_else(|e| e.into_inner()).map.get(&old).cloned());
+    let entry = source.as_ref().and_then(|s| s.get());
+    let entry = entry?;
+    if entry.maps.rect().size() != region.size() || photocraft_raster::spill::read_error_generation() != generation {
+        return None;
+    }
+    let shape = if region.is_empty() { Vec::new() } else { effect_shape(layer, region, cx) };
+    if shape != entry.maps.shape() {
+        return None;
+    }
+    let rebased = entry.maps.rebased(region);
+    #[cfg(test)]
+    MOVE_REUSE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(store_fx_entry(layer, key, mk, generation, rebased, slot))
 }
 
 fn evict_fx_cache_over_budget(key: u64) {
@@ -272,6 +375,7 @@ fn evict_fx_cache_over_budget(key: u64) {
         }
         if let Some(s) = c.map.remove(&old) {
             c.bytes = c.bytes.saturating_sub(s.get().map_or(0, |e| e.bytes));
+            c.move_index.retain(|_, v| *v != old);
         }
     }
 }
@@ -297,9 +401,123 @@ fn cached_effect_maps(layer: &Layer, region: Rect, key: u64, cx: &Ctx) -> std::s
     };
     let maps = match slot.get() {
         Some(e) => e.maps.clone(),
-        None => build_fx_slot_maps(layer, region, key, cx, &slot),
+        None => {
+            let mk = move_key(layer, region, cx);
+            reuse_moved_maps(layer, region, key, mk, cx, &slot).unwrap_or_else(|| build_fx_slot_maps(layer, region, key, mk, cx, &slot))
+        }
     };
     // Evict the oldest entries over budget (never the one just used).
     evict_fx_cache_over_budget(key);
     maps
+}
+
+/// #13549: whole-pixel moves of local-effect layers rebase their cached maps instead of
+/// rebuilding blurs and distance fields, and never reuse maps whose shape differs.
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+    use crate::pattern;
+    use crate::BlendMode;
+    use photocraft_color::{Color, ColorMode, SampleType};
+    use photocraft_doc::{Document, Shadow};
+    use photocraft_geom::Size;
+
+    /// Global cache and hit counter are shared by all tests; serialize these cases.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn shadowed() -> Document {
+        let mut d = Document::with_background("move", Size::new(128, 128), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+        let mut l = Layer::raster("shadowed", d.pixel_format());
+        if let Some(s) = l.surface_mut() {
+            s.fill_rect(Rect::new(10, 10, 50, 50), &[0.2, 0.4, 0.8, 0.8]);
+        }
+        l.effects.items = vec![Effect::DropShadow(Shadow {
+            common: photocraft_doc::FxCommon::new(BlendMode::Normal, 0.8),
+            color: Color::BLACK,
+            angle: 120.0,
+            use_global_light: false,
+            distance: 6.0,
+            spread: 0.1,
+            size: 4.0,
+            contour: photocraft_doc::Contour::Linear,
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: false,
+        })];
+        d.layers.push(l);
+        d
+    }
+
+    fn maps_for(d: &Document) -> std::sync::Arc<effects::FxMaps> {
+        let patterns = pattern::PreparedPatterns::new(&d.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(d.pixel_format().mode);
+        let cx = Ctx::for_doc(d, &patterns);
+        let (region, _) = effect_region(&d.layers[1], d.bounds(), &cx);
+        assert!(!region.is_empty() && !cx.fx_over_budget);
+        effect_maps(&d.layers[1], d.bounds(), &cx)
+    }
+
+    fn translate(d: &mut Document, dx: i32, dy: i32) {
+        if let Some(s) = d.layers[1].surface_mut() {
+            let content = s.content_bounds();
+            *s = s.translated(dx, dy, content);
+        }
+    }
+
+    #[test]
+    fn a_moved_layer_reuses_its_effect_maps() {
+        let _g = serial();
+        purge_effect_cache();
+        reset_move_reuse_hits();
+        let mut d = shadowed();
+        let before = maps_for(&d);
+        assert_eq!(move_reuse_hits(), 0, "first build");
+        translate(&mut d, 24, 16);
+        let after = maps_for(&d);
+        assert_eq!(move_reuse_hits(), 1, "the whole-pixel move should rebase the maps");
+        assert_eq!(after.rect(), before.rect().translate(24, 16), "rebased region");
+        let patterns = pattern::PreparedPatterns::new(&d.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(d.pixel_format().mode);
+        let cx = Ctx::for_doc(&d, &patterns);
+        assert_eq!(after.shape(), effect_shape(&d.layers[1], after.rect(), &cx), "shape matches the new position");
+        assert!(effect_cache_bytes() > 0, "the rebased entry is accounted for");
+        // A second render at the new position hits the exact key directly (no extra move reuse).
+        let _ = maps_for(&d);
+        assert_eq!(move_reuse_hits(), 1, "exact key hit");
+    }
+
+    #[test]
+    fn a_move_that_changes_the_shape_rebuilds_the_maps() {
+        let _g = serial();
+        purge_effect_cache();
+        reset_move_reuse_hits();
+        let mut d = shadowed();
+        let _ = maps_for(&d);
+        translate(&mut d, 24, 16);
+        // Punch a hole after the move: same position-free key, different shape.
+        if let Some(s) = d.layers[1].surface_mut() {
+            s.fill_rect(Rect::new(40, 36, 50, 46), &[0.0; 4]);
+        }
+        let after = maps_for(&d);
+        assert_eq!(move_reuse_hits(), 0, "a changed shape must not reuse the maps");
+        let patterns = pattern::PreparedPatterns::new(&d.patterns, pattern::PREPARED_PATTERN_BYTES).in_mode(d.pixel_format().mode);
+        let cx = Ctx::for_doc(&d, &patterns);
+        assert_eq!(after.shape(), effect_shape(&d.layers[1], after.rect(), &cx));
+    }
+
+    #[test]
+    fn non_local_effects_rebuild_after_a_move() {
+        let _g = serial();
+        purge_effect_cache();
+        reset_move_reuse_hits();
+        let mut d = shadowed();
+        if let Effect::DropShadow(s) = &mut d.layers[1].effects.items[0] {
+            s.noise = 0.2;
+        }
+        let _ = maps_for(&d);
+        translate(&mut d, 24, 16);
+        let _ = maps_for(&d);
+        assert_eq!(move_reuse_hits(), 0, "noise makes the maps position-dependent");
+    }
 }

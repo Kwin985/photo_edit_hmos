@@ -205,6 +205,36 @@ impl FxMaps {
     pub fn stroke_frame(&self, st: &photocraft_doc::StrokeFx) -> Option<Rect> {
         self.frames.iter().find(|f| f.0 == stroke_widths(st).1.to_bits()).map(|f| f.1)
     }
+
+    /// The region these maps were built over.
+    pub(crate) fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// The shape map these maps were built from, for bit-exact move-reuse checks (#13549).
+    pub(crate) fn shape(&self) -> &[f32] {
+        &self.shape.v
+    }
+
+    /// These maps rebased to a region of the same size at a new origin (#13549). Only valid
+    /// when the shape over `to` is bit-for-bit equal to the shape these maps were built from,
+    /// and every enabled effect is local.
+    pub(crate) fn rebased(&self, to: Rect) -> Self {
+        let (dx, dy) = (to.x0 - self.rect.x0, to.y0 - self.rect.y0);
+        Self {
+            rect: to,
+            shape: self.shape.clone(),
+            per: self.per.clone(),
+            bevel_paint: self.bevel_paint.clone(),
+            din: self.din.clone(),
+            dout: self.dout.clone(),
+            dout_exact: self.dout_exact.clone(),
+            vdout: self.vdout.clone(),
+            vdout_exact: self.vdout_exact.clone(),
+            outline: self.outline,
+            frames: self.frames.iter().map(|(k, r)| (*k, r.translate(dx, dy))).collect(),
+        }
+    }
 }
 
 impl FxMaps {
