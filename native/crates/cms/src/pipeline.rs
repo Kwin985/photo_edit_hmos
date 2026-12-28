@@ -183,6 +183,19 @@ impl Pipeline {
         out[..self.outputs].copy_from_slice(&v[..self.outputs]);
     }
 
+    /// Evaluates one pixel when stage 0 (`Stage::Curves`) has already been applied into `first`
+    /// (of length `self.inputs`). Used by [`crate::Transform`]'s 8-bit exact-curve tables (#9747).
+    #[inline]
+    pub fn eval_after_first(&self, first: &[f32], out: &mut [f32]) {
+        let mut v = [0.0f32; MAX];
+        v[..self.inputs].copy_from_slice(&first[..self.inputs]);
+        let mut n = self.inputs;
+        for s in self.stages.iter().skip(1) {
+            n = s.run(&mut v, n);
+        }
+        out[..self.outputs].copy_from_slice(&v[..self.outputs]);
+    }
+
     /// Removes no-op stages and cancels adjacent inverse pairs (Lab↔XYZ, encode/decode).
     pub fn optimize(&mut self) {
         let mut out: Vec<Stage> = Vec::with_capacity(self.stages.len());

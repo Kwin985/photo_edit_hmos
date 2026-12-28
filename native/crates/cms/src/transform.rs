@@ -42,6 +42,9 @@ pub const GRID_4D: usize = 17;
 const TABLE_1D: usize = GpuMatrixShaper::INPUT_INTERVALS;
 /// Resolution of output shaper tables (indexed by `x^(1/4)`).
 const OUT_TABLE: usize = GpuMatrixShaper::OUTPUT_ENTRIES;
+const _: () = assert!(OUT_TABLE.is_power_of_two());
+/// Block size of the integer matrix/TRC fast path (#9746).
+const SHAPER_BLOCK: usize = 64;
 
 /// ICC v4 perceptual reference medium black (ICC.1:2010 §6.3.4.4), XYZ.
 const PERCEPTUAL_BLACK: [f64; 3] = [0.00336, 0.0034731, 0.00287];
@@ -91,6 +94,9 @@ pub struct Transform {
     post: Option<Post>,
     /// Pre-located grid coordinates per 8-bit code: (offset contribution, fraction) per input.
     grid8: Vec<[(u32, f32); 256]>,
+    /// First-stage values of an exact `Core::Exact` pipeline starting with `Stage::Curves`,
+    /// tabulated over the 256 8-bit codes so `run_u8` avoids per-pixel `powf` (#9747).
+    exact8: Option<Vec<[f32; 256]>>,
 }
 
 impl Transform {
@@ -178,7 +184,16 @@ impl Transform {
                 .collect(),
             _ => Vec::new(),
         };
-        Transform { inputs, outputs, opts, pipeline, core, post, grid8 }
+        let exact8 = if matches!(core, Core::Exact)
+            && inputs <= 4
+            && let Some(Stage::Curves(cs)) = pipeline.stages.first()
+            && cs.len() == inputs
+        {
+            Some(cs.iter().map(|c| std::array::from_fn(|i| c.eval(i as f32 / 255.0))).collect())
+        } else {
+            None
+        };
+        Transform { inputs, outputs, opts, pipeline, core, post, grid8, exact8 }
     }
 
     /// White preservation: the device-link node at the source's device white gets exactly the
@@ -386,6 +401,19 @@ impl Transform {
                     }
                 }
             }
+            Core::Shaper { curves8, matrix, .. } if shaper_eligible(self.inputs, self.outputs, matrix, &self.post) => {
+                shaper_block(
+                    s,
+                    ss,
+                    d,
+                    ds,
+                    extra,
+                    &|k, x| if curves8.is_empty() { x as f32 / 255.0 } else { curves8[k][x as usize] },
+                    matrix,
+                    self.post.as_ref(),
+                    &q,
+                );
+            }
             Core::Shaper { curves8, matrix, .. } => {
                 let mut v = [0.0f32; 16];
                 for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
@@ -404,16 +432,33 @@ impl Transform {
             }
             _ => {
                 let mut inp = [0.0f32; 16];
-                for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
-                    for k in 0..self.inputs {
-                        inp[k] = sp[k] as f32 / 255.0;
+                if let Some(exact8) = &self.exact8 {
+                    // 8-bit exact pipelines start with Stage::Curves: tabulate the first stage
+                    // once per transform instead of evaluating `powf` for every pixel (#9747).
+                    for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
+                        for k in 0..self.inputs {
+                            inp[k] = exact8[k][sp[k] as usize];
+                        }
+                        self.pipeline.eval_after_first(&inp, &mut out);
+                        for k in 0..self.outputs {
+                            dp[k] = q(out[k]);
+                        }
+                        for e in 0..extra {
+                            dp[self.outputs + e] = sp[self.inputs + e];
+                        }
                     }
-                    self.eval_fast(&inp, &mut out);
-                    for k in 0..self.outputs {
-                        dp[k] = q(out[k]);
-                    }
-                    for e in 0..extra {
-                        dp[self.outputs + e] = sp[self.inputs + e];
+                } else {
+                    for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
+                        for k in 0..self.inputs {
+                            inp[k] = sp[k] as f32 / 255.0;
+                        }
+                        self.eval_fast(&inp, &mut out);
+                        for k in 0..self.outputs {
+                            dp[k] = q(out[k]);
+                        }
+                        for e in 0..extra {
+                            dp[self.outputs + e] = sp[self.inputs + e];
+                        }
                     }
                 }
             }
@@ -428,6 +473,27 @@ impl Transform {
     }
 
     fn run_u16(&self, s: &[u16], ss: usize, d: &mut [u16], ds: usize, extra: usize) {
+        match &self.core {
+            Core::Shaper { curves, matrix, .. } if shaper_eligible(self.inputs, self.outputs, matrix, &self.post) => {
+                let q = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                shaper_block(
+                    s,
+                    ss,
+                    d,
+                    ds,
+                    extra,
+                    &|k, x| {
+                        let v = x as f32 / 65535.0;
+                        if curves.is_empty() { v } else { table(&curves[k], v) }
+                    },
+                    matrix,
+                    self.post.as_ref(),
+                    &q,
+                );
+                return;
+            }
+            _ => {}
+        }
         let mut inp = [0.0f32; 16];
         let mut out = [0.0f32; 16];
         for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
@@ -514,6 +580,95 @@ fn table(t: &[f32], x: f32) -> f32 {
     let i = (p.floor().max(0.0) as usize).min(n - 1);
     let f = p - i as f32;
     t[i] + (t[i + 1] - t[i]) * f
+}
+
+/// Whether a core/post combination can take the 64-pixel blocked matrix/TRC path (#9746).
+#[inline]
+fn shaper_eligible(inputs: usize, outputs: usize, matrix: &Option<(usize, usize, Vec<f32>, Vec<f32>)>, post: &Option<Post>) -> bool {
+    inputs == 3
+        && outputs == 3
+        && matrix.as_ref().is_none_or(|(r, c, m, o)| *r == 3 && *c == 3 && m.len() == 9 && o.len() == 3)
+        && post.as_ref().is_none_or(|p| p.tables.len() == 3 && p.tables.iter().all(|t| t.len() == OUT_TABLE))
+}
+
+/// Three-channel matrix/TRC transform in fixed 64-pixel blocks (#9746): replaces per-pixel
+/// `Vec`/`Option` indirection with fixed-size arrays while keeping the exact f32 operation order
+/// of `apply_matrix` + `Post::eval`. `lookup` turns one source sample into its shaper value,
+/// `quant` turns an output colour into a stored sample; extra channels are copied verbatim.
+#[inline]
+fn shaper_block<S: Copy + Into<T>, T, L: Fn(usize, S) -> f32, Q: Fn(f32) -> T>(
+    s: &[S],
+    ss: usize,
+    d: &mut [T],
+    ds: usize,
+    extra: usize,
+    lookup: &L,
+    matrix: &Option<(usize, usize, Vec<f32>, Vec<f32>)>,
+    post: Option<&Post>,
+    quant: &Q,
+) {
+    let pixels = (s.len() / ss).min(d.len() / ds);
+    let mut v = [[0.0f32; 3]; SHAPER_BLOCK];
+    let mut mid = [[0.0f32; 3]; SHAPER_BLOCK];
+    let mut out = [[0.0f32; 3]; SHAPER_BLOCK];
+    let mut y0 = 0;
+    while y0 < pixels {
+        let n = SHAPER_BLOCK.min(pixels - y0);
+        for i in 0..n {
+            let sp = &s[(y0 + i) * ss..];
+            for k in 0..3 {
+                v[i][k] = lookup(k, sp[k]);
+            }
+        }
+        match matrix {
+            Some((3, 3, m, off)) => {
+                for i in 0..n {
+                    for r in 0..3 {
+                        let mut acc = off[r];
+                        acc += m[r * 3] * v[i][0];
+                        acc += m[r * 3 + 1] * v[i][1];
+                        acc += m[r * 3 + 2] * v[i][2];
+                        mid[i][r] = acc;
+                    }
+                }
+            }
+            None => {
+                for i in 0..n {
+                    mid[i] = v[i];
+                }
+            }
+            _ => return,
+        }
+        match post {
+            Some(p) => {
+                for i in 0..n {
+                    for k in 0..3 {
+                        let u = mid[i][k].clamp(0.0, 1.0).sqrt().sqrt() * (OUT_TABLE - 1) as f32;
+                        let idx = (u as usize).min(OUT_TABLE - 2);
+                        let f = u - idx as f32;
+                        let t = &p.tables[k];
+                        out[i][k] = t[idx] + (t[idx + 1] - t[idx]) * f;
+                    }
+                }
+            }
+            None => {
+                for i in 0..n {
+                    out[i] = mid[i];
+                }
+            }
+        }
+        for i in 0..n {
+            let base = (y0 + i) * ss;
+            let dp = &mut d[(y0 + i) * ds..];
+            for k in 0..3 {
+                dp[k] = quant(out[i][k]);
+            }
+            for e in 0..extra {
+                dp[3 + e] = s[base + 3 + e].into();
+            }
+        }
+        y0 += n;
+    }
 }
 
 #[inline]
@@ -762,6 +917,104 @@ impl Clut {
             let v2 = d[base + p2 + k];
             let v3 = d[base + p3 + k];
             out[k] = v0 + (v1 - v0) * w1 + (v2 - v1) * w2 + (v3 - v2) * w3;
+        }
+    }
+}
+
+/// #9746: the 64-pixel blocked integer matrix/TRC path must match the per-pixel `eval_fast`
+/// path bit-for-bit, across block boundaries, strides, extra channels and profile pairs.
+#[cfg(test)]
+mod shaper_block_tests {
+    use super::*;
+    use crate::{Builtin, Intent};
+
+    #[test]
+    fn matrix_trc_blocks_match_per_pixel_eval() {
+        let pairs = [
+            (Builtin::Srgb, Builtin::DisplayP3),
+            (Builtin::DisplayP3, Builtin::Srgb),
+            (Builtin::Srgb, Builtin::AdobeRgbCompat),
+            (Builtin::LinearSrgb, Builtin::Rec2020),
+        ];
+        let mut checked = 0;
+        for (src, dst) in pairs {
+            let t = Transform::new(src.profile(), dst.profile(), Intent::RelativeColorimetric, false).unwrap();
+            let eligible = match &t.core {
+                Core::Shaper { matrix, .. } => shaper_eligible(t.inputs, t.outputs, matrix, &t.post),
+                _ => false,
+            };
+            if !eligible {
+                continue;
+            }
+            checked += 1;
+            for count in [0usize, 1, 2, 63, 64, 65, 127, 128, 129, 200] {
+                for stride in [3usize, 4, 5] {
+                    let extra = stride - 3;
+                    let src8: Vec<u8> = (0..count * stride).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+                    let mut got8 = src8.clone();
+                    let mut want8 = src8.clone();
+                    t.run_u8(&src8, stride, &mut got8, stride, extra);
+                    let mut inp = [0.0f32; 16];
+                    let mut out = [0.0f32; 16];
+                    for (sp, dp) in want8.chunks_exact_mut(stride).enumerate() {
+                        let s = &src8[sp * stride..];
+                        for k in 0..3 {
+                            inp[k] = s[k] as f32 / 255.0;
+                        }
+                        t.eval_fast(&inp, &mut out);
+                        for k in 0..3 {
+                            dp[k] = (out[k].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        }
+                    }
+                    assert_eq!(got8, want8, "u8 {:?}->{:?} count={count} stride={stride}", src, dst);
+
+                    let src16: Vec<u16> = (0..count * stride).map(|i| ((i * 7919 + 13) % 65521) as u16).collect();
+                    let mut got16 = src16.clone();
+                    let mut want16 = src16.clone();
+                    t.run_u16(&src16, stride, &mut got16, stride, extra);
+                    for (sp, dp) in want16.chunks_exact_mut(stride).enumerate() {
+                        let s = &src16[sp * stride..];
+                        for k in 0..3 {
+                            inp[k] = s[k] as f32 / 65535.0;
+                        }
+                        t.eval_fast(&inp, &mut out);
+                        for k in 0..3 {
+                            dp[k] = (out[k].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                        }
+                    }
+                    assert_eq!(got16, want16, "u16 {:?}->{:?} count={count} stride={stride}", src, dst);
+                }
+            }
+        }
+        assert!(checked >= 2, "expected at least two RGB matrix/TRC transforms");
+    }
+
+    /// #9747: the tabulated first-stage curves of an 8-bit exact pipeline must match the exact
+    /// per-pixel `Pipeline::eval` bit-for-bit.
+    #[test]
+    fn exact_core_u8_matches_exact_eval() {
+        let t = Transform::new(Builtin::Srgb.profile(), Builtin::LabD50.profile(), Intent::RelativeColorimetric, false).unwrap();
+        assert!(t.exact8.is_some(), "sRGB -> Lab D50 uses the exact 8-bit curve tables");
+        for stride in [3usize, 4, 5] {
+            let extra = stride - 3;
+            let count = 300;
+            let src: Vec<u8> = (0..count * stride).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            let mut got = src.clone();
+            let mut want = src.clone();
+            t.run_u8(&src, stride, &mut got, stride, extra);
+            let mut inp = [0.0f32; 16];
+            let mut out = [0.0f32; 16];
+            for (i, dp) in want.chunks_exact_mut(stride).enumerate() {
+                let s = &src[i * stride..];
+                for k in 0..3 {
+                    inp[k] = s[k] as f32 / 255.0;
+                }
+                t.pipeline.eval(&inp, &mut out);
+                for k in 0..3 {
+                    dp[k] = (out[k].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+            assert_eq!(got, want, "stride={stride}");
         }
     }
 }
