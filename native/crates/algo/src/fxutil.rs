@@ -112,21 +112,69 @@ pub(crate) fn unpremul_px(px: &mut [f32], alpha: bool) {
 /// In-place running-sum box blur of every row of a `w × h × n` interleaved
 /// buffer with radius `r` (edges clamped). `scratch` must hold `w × n`.
 fn box_rows_n(buf: &mut [f32], w: usize, n: usize, r: usize, scratch: &mut Vec<f32>) {
-    if r == 0 || w == 0 {
+    if r == 0 || w == 0 || n == 0 {
         return;
     }
+    const MAXC: usize = 8;
     let norm = 1.0 / (2 * r + 1) as f64;
+    let wi = w as isize;
+    let ri = r as isize;
     for row in buf.chunks_exact_mut(w * n) {
         scratch.clear();
         scratch.extend_from_slice(row);
         // f64 sums: rounding must not depend on where a window starts (tile independence).
-        let at = |x: isize, c: usize| scratch[(x.clamp(0, w as isize - 1) as usize) * n + c] as f64;
-        for c in 0..n {
-            let mut acc: f64 = (-(r as isize)..=r as isize).map(|x| at(x, c)).sum();
-            for x in 0..w {
-                row[x * n + c] = (acc * norm) as f32;
-                acc += at(x as isize + r as isize + 1, c) - at(x as isize - r as isize, c);
+        let at = |x: isize, c: usize| scratch[(x.clamp(0, wi - 1) as usize) * n + c] as f64;
+        if n > MAXC {
+            for c in 0..n {
+                let mut acc: f64 = (-(r as isize)..=r as isize).map(|x| at(x, c)).sum();
+                for x in 0..w {
+                    row[x * n + c] = (acc * norm) as f32;
+                    acc += at(x as isize + r as isize + 1, c) - at(x as isize - r as isize, c);
+                }
             }
+            continue;
+        }
+        // #10425: clamp only the head and tail of the row; the interior uses direct indexing,
+        // and a [f64; MAXC] accumulator walks the row once in pixel order. Tap and addition
+        // order stay identical, so the f32 output is bit-for-bit the frozen reference.
+        let mut acc = [0.0f64; MAXC];
+        for c in 0..n {
+            acc[c] = (-(r as isize)..=r as isize).map(|x| at(x, c)).sum();
+        }
+        let head = r.min(w);
+        let tail = w.saturating_sub(r + 1).max(head);
+        let mut x = 0;
+        while x < head {
+            for c in 0..n {
+                row[x * n + c] = (acc[c] * norm) as f32;
+            }
+            let enter = (x as isize + ri + 1).clamp(0, wi - 1) as usize;
+            let leave = (x as isize - ri).clamp(0, wi - 1) as usize;
+            for c in 0..n {
+                acc[c] += scratch[enter * n + c] as f64 - scratch[leave * n + c] as f64;
+            }
+            x += 1;
+        }
+        while x < tail {
+            for c in 0..n {
+                row[x * n + c] = (acc[c] * norm) as f32;
+            }
+            let (enter, leave) = (x + r + 1, x - r);
+            for c in 0..n {
+                acc[c] += scratch[enter * n + c] as f64 - scratch[leave * n + c] as f64;
+            }
+            x += 1;
+        }
+        while x < w {
+            for c in 0..n {
+                row[x * n + c] = (acc[c] * norm) as f32;
+            }
+            let enter = (x as isize + ri + 1).clamp(0, wi - 1) as usize;
+            let leave = (x as isize - ri).clamp(0, wi - 1) as usize;
+            for c in 0..n {
+                acc[c] += scratch[enter * n + c] as f64 - scratch[leave * n + c] as f64;
+            }
+            x += 1;
         }
     }
 }
@@ -244,7 +292,7 @@ pub(crate) fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::box_cols_n;
+    use super::{box_cols_n, box_rows_n};
 
     fn frozen_cols(
         buf: &mut [f32],
@@ -270,6 +318,61 @@ mod tests {
                 for y in 0..h {
                     buf[(y * w + x) * n + c] = (acc * norm) as f32;
                     acc += at(y as isize + r as isize + 1, c) - at(y as isize - r as isize, c);
+                }
+            }
+        }
+    }
+
+    /// The original clamped every tap version, kept as the oracle for the split head/middle/tail
+    /// row pass (#10425).
+    fn frozen_rows(buf: &mut [f32], w: usize, n: usize, r: usize, scratch: &mut Vec<f32>) {
+        if r == 0 || w == 0 || n == 0 {
+            return;
+        }
+        let norm = 1.0 / (2 * r + 1) as f64;
+        for row in buf.chunks_exact_mut(w * n) {
+            scratch.clear();
+            scratch.extend_from_slice(row);
+            let at = |x: isize, c: usize| scratch[(x.clamp(0, w as isize - 1) as usize) * n + c] as f64;
+            for c in 0..n {
+                let mut acc: f64 = (-(r as isize)..=r as isize).map(|x| at(x, c)).sum();
+                for x in 0..w {
+                    row[x * n + c] = (acc * norm) as f32;
+                    acc += at(x as isize + r as isize + 1, c) - at(x as isize - r as isize, c);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_rows_matches_frozen_clamped_kernel_bit_for_bit() {
+        let values = [0.0, -0.0, 1.0, -1.0, 1e30, -1e30, 1e-30, -1e-30, 0.125];
+        for w in [1, 2, 5, 7, 16, 31, 32, 33, 65] {
+            for h in [1, 2, 3] {
+                for n in [1, 3, 4, 8, 10] {
+                    let source: Vec<f32> = (0..w * h * n)
+                        .map(|i| {
+                            if i % 97 == 0 {
+                                f32::NAN
+                            } else if i % 89 == 0 {
+                                f32::INFINITY
+                            } else {
+                                values[(i * 17 + w + h + n) % values.len()]
+                            }
+                        })
+                        .collect();
+                    for r in [0, 1, 2, 5, 40] {
+                        let mut want = source.clone();
+                        let mut got = source.clone();
+                        frozen_rows(&mut want, w, n, r, &mut Vec::new());
+                        box_rows_n(&mut got, w, n, r, &mut Vec::new());
+                        for (i, (&got, &want)) in got.iter().zip(&want).enumerate() {
+                            assert!(
+                                got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                                "w={w} h={h} n={n} r={r} sample={i}: {got} != {want}"
+                            );
+                        }
+                    }
                 }
             }
         }
