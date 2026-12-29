@@ -182,6 +182,8 @@ declare const native: {
   computeProfile(): string;
   /** 进程级内存预算（MB，0 = 恢复 crate 默认；dir 空 = 关闭溢写）。返回 `{"ok":true,"data":{"warnings":[..]}}`。 */
   configureMemory(dir: string, spillMB: number, fxMB: number, scratchMB: number): string;
+  /** 共享内存探测器读数：`{"ok":true,"data":{"availableRam","swapFree","constraintUnreadable"}}`。 */
+  memoryAvailable(): string;
   layerMaskGet(documentId: number, layerId: number): string;
   layerMaskAdd(documentId: number, layerId: number, fill: string): string;
   layerMaskSet(documentId: number, layerId: number, paramsJson: string): string;

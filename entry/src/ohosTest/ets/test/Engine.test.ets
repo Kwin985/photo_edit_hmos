@@ -149,6 +149,15 @@ export default function engineTest() {
       expect(warnings.length).assertEqual(0);
     });
 
+    it('memoryAvailableReportsUsableRamOnDevice', 0, () => {
+      // 真机回归：HarmonyOS 的 memory cgroup 挂在 /dev/memcg 且应用不可读，必须回退 host
+      // MemAvailable；若报 0，PSD/PSB 与大 PNG 流式导入会被 0 字节预算全部拒绝。
+      const m = Engine.memoryAvailable();
+      expect(m.constraintUnreadable).assertFalse();
+      expect(m.availableRam !== null).assertTrue();
+      expect((m.availableRam ?? 0) > 256 * 1024 * 1024).assertTrue();
+    });
+
     it('flattenLayersEmptyStaysEmpty', 0, () => {
       expect(flattenLayers([], 0).length).assertEqual(0);
     });

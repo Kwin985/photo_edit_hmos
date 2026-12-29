@@ -699,6 +699,19 @@ interface ConfigureMemoryData {
   warnings: string[];
 }
 
+/** 共享内存探测器的当前读数（诊断与真机回归：HarmonyOS 不可读 cgroup 时须回退 host 值）。 */
+export interface MemoryAvailableInfo {
+  availableRam: number | null;
+  swapFree: number | null;
+  constraintUnreadable: boolean;
+}
+
+interface MemoryAvailableResponse {
+  ok: boolean;
+  error: string;
+  data: MemoryAvailableInfo;
+}
+
 interface ConfigureMemoryResponse {
   ok: boolean;
   error: string;
@@ -1770,6 +1783,19 @@ export class Engine {
       throw new Error(parsed.error);
     }
     return parsed.data.warnings ?? [];
+  }
+
+  /** 共享内存探测器的当前读数：availableRam 为 null 表示未知；constraintUnreadable 为真表示 fail-closed。 */
+  static memoryAvailable(): MemoryAvailableInfo {
+    const parsed = JSON.parse(native.memoryAvailable()) as MemoryAvailableResponse;
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+    return {
+      availableRam: parsed.data.availableRam ?? null,
+      swapFree: parsed.data.swapFree ?? null,
+      constraintUnreadable: parsed.data.constraintUnreadable ?? false
+    };
   }
 
   static layerMaskGet(documentId: number, layerId: number): LayerMaskInfo {

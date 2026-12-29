@@ -67,9 +67,20 @@ pub fn available_with_swap() -> Option<u64> {
     }
 }
 
+/// Result of an unreadable memory cgroup: on HarmonyOS the cgroup is a genfs mount that apps
+/// cannot read, so the host `/proc/meminfo` figure stands in (`fallback`); elsewhere the zero
+/// fail-closed reading is kept. Pure so both policies are testable on any host.
+fn unreadable_cgroup_result(host_ram: Option<u64>, host_swap: Option<u64>, fallback: bool) -> SystemMemory {
+    if fallback {
+        SystemMemory { available_ram: host_ram, swap_free: host_swap, commit_headroom: None, constraint_unreadable: false }
+    } else {
+        SystemMemory { available_ram: Some(0), swap_free: Some(0), commit_headroom: None, constraint_unreadable: true }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) mod linux {
-    use super::SystemMemory;
+    use super::{SystemMemory, unreadable_cgroup_result};
     use std::path::{Path, PathBuf};
 
     /// cgroup v1 reports `PAGE_COUNTER_MAX * page_size` for "no limit", which is always close to
@@ -145,6 +156,15 @@ pub(super) mod linux {
     /// Provider body with explicit roots, so tests exercise the real filesystem parsing without
     /// global mocks.
     pub(super) fn snapshot_at(proc_root: &Path, sys_root: &Path) -> SystemMemory {
+        snapshot_at_with(proc_root, sys_root, cfg!(target_env = "ohos"))
+    }
+
+    /// `unreadable_cgroup_falls_back`: on HarmonyOS the memory cgroup is a genfs mount (for
+    /// example `/dev/memcg`) that ordinary apps cannot read, while `/proc/meminfo` MemAvailable
+    /// is accurate and the OS enforces per-app limits itself. Treating the unreadable cgroup as
+    /// zero available RAM refused every PSD/PSB import there (the #11538/#11641 failure class),
+    /// so OHOS falls back to the host figure instead of failing closed.
+    pub(super) fn snapshot_at_with(proc_root: &Path, sys_root: &Path, unreadable_cgroup_falls_back: bool) -> SystemMemory {
         let info = std::fs::read_to_string(proc_root.join("meminfo")).ok();
         let host_ram = info.as_deref().and_then(|i| meminfo(i, "MemAvailable:"));
         let host_swap = info.as_deref().and_then(|i| meminfo(i, "SwapFree:"));
@@ -152,7 +172,7 @@ pub(super) mod linux {
         let (cgroup_ram, cgroup_swap) = match cgroup_limits(proc_root, sys_root) {
             CgroupLimits::NotConstrained => (None, None),
             CgroupLimits::Limited { ram, swap } => (ram, swap),
-            CgroupLimits::Unreadable => return SystemMemory { available_ram: Some(0), swap_free: Some(0), commit_headroom: None, constraint_unreadable: true },
+            CgroupLimits::Unreadable => return unreadable_cgroup_result(host_ram, host_swap, unreadable_cgroup_falls_back),
         };
 
         let available_ram = match (host_ram, cgroup_ram) {
@@ -778,6 +798,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unreadable_cgroup_keeps_host_ram_on_ohos_and_zero_elsewhere() {
+        let host = Some(2_981_888u64 * 1024);
+        let swap = Some(0u64);
+        let ohos = unreadable_cgroup_result(host, swap, true);
+        assert_eq!(ohos.available_ram, host, "OHOS falls back to host MemAvailable");
+        assert!(!ohos.constraint_unreadable);
+        let desktop = unreadable_cgroup_result(host, swap, false);
+        assert_eq!(desktop.available_ram, Some(0), "desktop still fails closed");
+        assert!(desktop.constraint_unreadable);
+        // An unknown host figure stays unknown on OHOS rather than becoming a fake zero.
+        let unknown = unreadable_cgroup_result(None, None, true);
+        assert_eq!(unknown.available_ram, None);
+        assert!(!unknown.constraint_unreadable);
+    }
+
+    #[test]
     fn macos_available_ram_counts_reclaimable_pages_not_free_only() {
         let gb = 1u64 << 30;
         // A failed provider query: no installed size, or no used memory on a live host.
@@ -842,6 +878,29 @@ mod tests {
         assert_eq!(linux::meminfo(info, "SwapFree:"), Some(1024 * 1024));
         assert_eq!(linux::meminfo(info, "Missing:"), None);
         assert_eq!(linux::meminfo("MemAvailable: lots kB", "MemAvailable:"), None);
+    }
+
+    /// HarmonyOS mounts cgroup v1 controllers as genfs at `/dev/memcg` (no `memory` option in
+    /// mountinfo) and denies app reads. Without the OHOS fallback every PSD/PSB import was
+    /// refused with a 0-byte hard limit (#11538/#11641 failure class).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_cgroup_falls_back_on_ohos_only() {
+        let (proc, sys) = fixture("ohos-memcg");
+        write(&proc.join("meminfo"), "MemTotal: 7813784 kB\nMemAvailable: 2981888 kB\nSwapFree: 0 kB\n");
+        write(&proc.join("self/cgroup"), "1:freezer:/\n4:memory:/\n");
+        write(
+            &proc.join("self/mountinfo"),
+            "31 4 0:13 / /dev/memcg rw,relatime - cgroup none rw,hmmac=genfs\n13 7 0:13 / /sys/fs/cgroup rw,relatime - cgroup none rw,hmmac=genfs\n",
+        );
+        let host = 2_981_888u64 * 1024;
+        let ohos = linux::snapshot_at_with(&proc, &sys, true);
+        assert_eq!(ohos.available_ram, Some(host), "OHOS uses host MemAvailable");
+        assert!(!ohos.constraint_unreadable);
+        let desktop = linux::snapshot_at_with(&proc, &sys, false);
+        assert_eq!(desktop.available_ram, Some(0), "desktop still fails closed");
+        assert!(desktop.constraint_unreadable);
+        std::fs::remove_dir_all(proc.parent().unwrap()).unwrap();
     }
 
     #[cfg(target_os = "linux")]

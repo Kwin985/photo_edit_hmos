@@ -1481,6 +1481,21 @@ pub extern "C" fn pc_configure_memory(dir_ptr: *const u8, dir_len: usize, spill_
     })
 }
 
+/// Reports the shared memory detector's view of available RAM. Diagnostics and a regression
+/// guard for HarmonyOS, where the memory cgroup is unreadable and must fall back to host
+/// `MemAvailable` instead of reporting 0 (which would refuse every PSD import).
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_memory_available() -> *mut PcBuffer {
+    guard(move || {
+        let snap = photocraft_raster::memory::system::current();
+        ok(json!({
+            "availableRam": snap.available_ram,
+            "swapFree": snap.swap_free,
+            "constraintUnreadable": snap.constraint_unreadable,
+        }))
+    })
+}
+
 /// Opens an image from memory. Returns `{"ok":true,"data":{"id":..,"info":{..}}}`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pc_open(session: *mut Session, name_ptr: *const u8, name_len: usize, data_ptr: *const u8, data_len: usize) -> *mut PcBuffer {
@@ -16798,6 +16813,17 @@ mod memory_tests {
         let out = call("", 0, 0, 0);
         assert_eq!(out["ok"].as_bool(), Some(true), "{out}");
         assert_eq!(photocraft_compose::effect_cache_budget(), photocraft_compose::DEFAULT_FX_CACHE_BUDGET);
+    }
+
+    #[test]
+    fn memory_available_reports_snapshot_shape() {
+        let buf = pc_memory_available();
+        let bytes = PcBuffer::into_vec(buf).unwrap_or_else(|| panic!("memory: no result"));
+        let out: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("memory: bad json: {e}"));
+        assert_eq!(out["ok"].as_bool(), Some(true), "{out}");
+        assert!(out["data"].get("availableRam").is_some(), "{out}");
+        assert!(out["data"].get("swapFree").is_some(), "{out}");
+        assert_eq!(out["data"]["constraintUnreadable"].as_bool(), Some(false), "{out}");
     }
 }
 

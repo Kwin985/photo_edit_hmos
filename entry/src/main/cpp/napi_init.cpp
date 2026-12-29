@@ -116,6 +116,7 @@ PcBuffer *pc_guides_set(void *session, uint64_t id, const uint8_t *params, size_
 PcBuffer *pc_layer_transform(void *session, uint64_t id, uint64_t layer, const uint8_t *params, size_t params_len);
 PcBuffer *pc_compute_profile();
 PcBuffer *pc_configure_memory(const uint8_t *dir, size_t dir_len, uint64_t spill_budget, uint64_t fx_budget, uint64_t scratch_budget);
+PcBuffer *pc_memory_available();
 PcBuffer *pc_clarity(void *session, uint64_t id, uint64_t layer, int32_t strength, int32_t radius);
 PcBuffer *pc_dehaze(void *session, uint64_t id, uint64_t layer, int32_t strength, int32_t radius);
 PcBuffer *pc_color_zones(void *session, uint64_t id, uint64_t layer,
@@ -1768,6 +1769,17 @@ napi_value ConfigureMemory(napi_env env, napi_callback_info info) {
     return out;
 }
 
+napi_value MemoryAvailable(napi_env env, napi_callback_info info) {
+    (void)info;
+    std::string result = TakeString(pc_memory_available());
+    if (!IsOk(result)) {
+        return Throw(env, ErrorOf(result));
+    }
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, result.c_str(), result.size(), &out);
+    return out;
+}
+
 napi_value LayerMaskGet(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2] = {nullptr, nullptr};
@@ -2337,6 +2349,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"revision", nullptr, Revision, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"computeProfile", nullptr, ComputeProfile, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"configureMemory", nullptr, ConfigureMemory, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"memoryAvailable", nullptr, MemoryAvailable, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerMaskGet", nullptr, LayerMaskGet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerMaskAdd", nullptr, LayerMaskAdd, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"layerMaskSet", nullptr, LayerMaskSet, nullptr, nullptr, nullptr, napi_default, nullptr},
