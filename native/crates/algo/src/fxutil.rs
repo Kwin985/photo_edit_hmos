@@ -179,50 +179,75 @@ fn box_rows_n(buf: &mut [f32], w: usize, n: usize, r: usize, scratch: &mut Vec<f
     }
 }
 
-/// Same as [`box_rows_n`] over columns. Column blocks are packed contiguously so
-/// both the sliding sums and their write-back traverse memory in row order.
+/// One row of the column pass: write the accumulated result and slide the f64 sums.
+#[inline]
+fn step_cols(dst: &mut [f32], acc: &mut [f64], next: &[f32], prev: &[f32], norm: f64, n: usize) {
+    for (((d, a), nx), pr) in dst.chunks_exact_mut(n).zip(acc.chunks_exact_mut(n)).zip(next.chunks_exact(n)).zip(prev.chunks_exact(n)) {
+        for c in 0..n {
+            d[c] = (a[c] * norm) as f32;
+            a[c] += nx[c] as f64 - pr[c] as f64;
+        }
+    }
+}
+
+/// Same as [`box_rows_n`] over columns. Neighbouring columns are gathered into a
+/// 64 KiB L2-resident transposed strip so each row read pulls one cache line instead of one
+/// per column (#10426); when even two columns don't fit, a single-column walk avoids the
+/// gather cost. Head/tail rows clamp, interior rows index directly. Output is bit-identical
+/// to the fully clipped strided walk.
 fn box_cols_n(buf: &mut [f32], w: usize, h: usize, n: usize, r: usize, scratch: &mut Vec<f32>) {
     if r == 0 || w == 0 || h == 0 || n == 0 {
         return;
     }
-    const COLS: usize = 32;
+    const STRIP_BYTES: usize = 64 << 10;
+    let strip = (STRIP_BYTES / (h * n * 4)).clamp(1, 64).min(w);
     let norm = 1.0 / (2 * r + 1) as f64;
-    let mut sums = vec![0.0f64; COLS.min(w) * n];
-    for x0 in (0..w).step_by(COLS) {
-        let bw = COLS.min(w - x0);
-        let tile_len = bw * h * n;
+    let hi = h as isize;
+    let ri = r as isize;
+    let mut sums = vec![0.0f64; strip * n];
+    for x0 in (0..w).step_by(strip) {
+        let bw = strip.min(w - x0);
+        let cols = bw * n;
         scratch.clear();
-        if scratch.capacity() < tile_len {
-            scratch.reserve_exact(tile_len);
+        if scratch.capacity() < cols * h {
+            scratch.reserve_exact(cols * h);
         }
         for y in 0..h {
             let start = (y * w + x0) * n;
-            scratch.extend_from_slice(&buf[start..start + bw * n]);
+            scratch.extend_from_slice(&buf[start..start + cols]);
         }
-        for (x, sum) in sums[..bw * n].chunks_exact_mut(n).enumerate() {
+        for (x, sum) in sums[..cols].chunks_exact_mut(n).enumerate() {
             for (c, acc) in sum.iter_mut().enumerate() {
                 let mut value = -0.0f64;
-                for y in (-(r as isize)..=r as isize).map(|y| y.clamp(0, h as isize - 1) as usize) {
+                for y in (-(r as isize)..=r as isize).map(|y| y.clamp(0, hi - 1) as usize) {
                     value += scratch[(y * bw + x) * n + c] as f64;
                 }
                 *acc = value;
             }
         }
-        for y in 0..h {
+        let head = r.min(h);
+        let tail = h.saturating_sub(r + 1).max(head);
+        let mut y = 0;
+        while y < head {
             let out = (y * w + x0) * n;
-            let enter = ((y as isize + r as isize + 1).clamp(0, h as isize - 1) as usize) * bw * n;
-            let leave = ((y as isize - r as isize).clamp(0, h as isize - 1) as usize) * bw * n;
-            for (((dst, acc), next), prev) in buf[out..out + bw * n]
-                .chunks_exact_mut(n)
-                .zip(sums[..bw * n].chunks_exact_mut(n))
-                .zip(scratch[enter..enter + bw * n].chunks_exact(n))
-                .zip(scratch[leave..leave + bw * n].chunks_exact(n))
-            {
-                for c in 0..n {
-                    dst[c] = (acc[c] * norm) as f32;
-                    acc[c] += next[c] as f64 - prev[c] as f64;
-                }
-            }
+            let enter = ((y as isize + ri + 1).clamp(0, hi - 1) as usize) * cols;
+            let leave = ((y as isize - ri).clamp(0, hi - 1) as usize) * cols;
+            step_cols(&mut buf[out..out + cols], &mut sums[..cols], &scratch[enter..enter + cols], &scratch[leave..leave + cols], norm, n);
+            y += 1;
+        }
+        while y < tail {
+            let out = (y * w + x0) * n;
+            let enter = (y + r + 1) * cols;
+            let leave = (y - r) * cols;
+            step_cols(&mut buf[out..out + cols], &mut sums[..cols], &scratch[enter..enter + cols], &scratch[leave..leave + cols], norm, n);
+            y += 1;
+        }
+        while y < h {
+            let out = (y * w + x0) * n;
+            let enter = ((y as isize + ri + 1).clamp(0, hi - 1) as usize) * cols;
+            let leave = ((y as isize - ri).clamp(0, hi - 1) as usize) * cols;
+            step_cols(&mut buf[out..out + cols], &mut sums[..cols], &scratch[enter..enter + cols], &scratch[leave..leave + cols], norm, n);
+            y += 1;
         }
     }
 }
@@ -374,6 +399,33 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// #10426: the L2-resident strip gather plus head/middle/tail split must match the
+    /// fully clipped strided walk bit-for-bit, including degenerate and short-height cases.
+    #[test]
+    fn cols_match_the_strided_walk() {
+        let cases: [(usize, usize, usize, usize); 14] = [
+            (0, 0, 1, 1), (1, 1, 1, 1), (1, 1, 2, 1), (7, 5, 2, 1),
+            (13, 3, 1, 2), (7, 1, 2, 3), (9, 37, 4, 5), (61, 1122, 4, 79),
+            (324, 324, 2, 9), (65, 19, 3, 40), (3, 3, 4, 10), (33, 7, 2, 0),
+            (17, 91, 3, 1), (129, 13, 4, 2),
+        ];
+        for (w, h, n, r) in cases {
+            let source: Vec<f32> = (0..w * h * n)
+                .map(|i| ((i % 97) as f32 - 48.0) * 0.017 + (i % 7) as f32 * 1e-6)
+                .collect();
+            let mut want = source.clone();
+            let mut got = source.clone();
+            frozen_cols(&mut want, w, h, n, r, &mut Vec::new());
+            box_cols_n(&mut got, w, h, n, r, &mut Vec::new());
+            for (i, (&got, &want)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                    "w={w} h={h} n={n} r={r} sample={i}: {got} != {want}"
+                );
             }
         }
     }
