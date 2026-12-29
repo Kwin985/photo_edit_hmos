@@ -204,3 +204,14 @@ Select-String -Path entry\build-profile.json5 -Pattern "abiFilters|obfuscation|e
 - **回归**：同源代码 debug 包真机 BRE-AL80 151/151 hypium PASS（2026-11-30）
 - **报告与证据**：`verify-artifacts/1.0.3-20261130/REPORT.md`
 - **提审**：上传前确认包名/证书未被改动；隐私政策公网 URL 仍为人工阻断项；AGC 应用名称需同步为 ArtPhoto
+
+## 六（补充 5）、1.0.4 出包记录（2026-12-29）
+
+- **产物**：`build/outputs/release/photocraft-release-signed.app`（32,361,887 B / 30.86 MB，18:13 构建）
+- **版本**：versionCode **1000010** / versionName **1.0.4**（已上架 1.0.3 包 versionCode 1000009 严格递增）；module.json debug=false、buildMode=release；pack.info bundleType=app、deviceType phone/tablet/2in1
+- **验签**：`hap-sign-tool verify-app` success，SHA-256 digest true；叶子证书 `王伟(2055154120909686977),Release`（2026-10-16 ~ 2029-10-16）；Profile 绑定 com.kwin.photocraft（artphotoRelease.p7b，type=release）
+- **自检**：无 requestPermissions；abc 含 ArtPhoto/王伟/344922772@qq.com；ArtsCompare/ArtsPhoto/NetworkKit/http/https/analytics/PrivacyGate 均零残留；HAP 内 6 个 .so 齐全（arm64-v8a + x86_64 × libc++_shared/libentry/libphotocraft_core）
+- **回归**：同源代码 debug 包真机 BRE-AL80（4GJBB25213005674）**170/170 hypium PASS**；UI 冒烟：首页 ArtPhoto → 示例图 2400×1500 → 关于页版本 1.0.4
+- **更新内容**：Camera Raw 滤镜与预设、6 色通道 HSL、HDR 色调 + 10 款新滤镜、撤销 64 步、多图钉变形与实时预览、扩展背景、选区笔、大图导入/合成/模糊性能优化、cgroup 可读修复（PSD/大 PNG 导入）
+- **报告与证据**：`verify-artifacts/1.0.4-20261229/REPORT.md`
+- **提审**：版本特性文案 `docs/launch/新版本特性.md`；上传前确认包名/证书未被改动
