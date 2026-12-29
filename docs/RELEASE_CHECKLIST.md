@@ -214,4 +214,4 @@ Select-String -Path entry\build-profile.json5 -Pattern "abiFilters|obfuscation|e
 - **回归**：同源代码 debug 包真机 BRE-AL80（4GJBB25213005674）**170/170 hypium PASS**；UI 冒烟：首页 ArtPhoto → 示例图 2400×1500 → 关于页版本 1.0.4
 - **更新内容**：Camera Raw 滤镜与预设、6 色通道 HSL、HDR 色调 + 10 款新滤镜、撤销 64 步、多图钉变形与实时预览、扩展背景、选区笔、大图导入/合成/模糊性能优化、cgroup 可读修复（PSD/大 PNG 导入）
 - **报告与证据**：`verify-artifacts/1.0.4-20261229/REPORT.md`
-- **提审**：版本特性文案 `docs/launch/新版本特性.md`；上传前确认包名/证书未被改动
+- **提审**：版本特性文案 `docs/launch/新版本特性.md`；上传前确认包名/证书未被改动；2026-12-29 已上传 1.0.4（1000010）并提交审核，状态「新版本 - 预审中」（`docs/launch/AGC上传记录-1.0.4.md`）
