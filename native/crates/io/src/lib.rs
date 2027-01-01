@@ -50,6 +50,9 @@ mod exr_native;
 pub mod exr_parts;
 mod flat;
 mod gradient_bake;
+mod wbmp;
+#[cfg(test)]
+mod wireless_bitmap_save_tests;
 pub mod guides_map;
 pub use gradient_bake::{Method as GradientMethod, bake as bake_gradient};
 mod duotone_map;
@@ -1036,6 +1039,10 @@ fn export_stages(doc: &Document, name_or_ext: &str, opts: &ExportOptions, ctl: &
         // Never write a header the reader would refuse (e.g. a zero-sized canvas).
         file.header.validate()?;
         return Ok(EncodedExport { encoded: Encoded::Psd(Box::new(file)), warnings });
+    }
+    if ext == "wbmp" {
+        let res = wbmp::export(doc, ctl)?;
+        return Ok(EncodedExport::from(res));
     }
     let format = photocraft_codecs::from_extension(&ext).ok_or_else(|| IoError::UnknownFormat(name_or_ext.to_string()))?;
     if format == photocraft_codecs::Format::Tiff && opts.tiff_layers && tiff_layers::would_write_layers(doc) {

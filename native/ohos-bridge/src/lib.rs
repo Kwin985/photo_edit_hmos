@@ -7019,7 +7019,7 @@ pub extern "C" fn pc_redo_steps(session: *mut Session, id: u64, steps: u32) -> *
 }
 
 fn export_document(doc: &Document, format: &str, quality: u8, max_side: u32) -> Result<(Vec<u8>, Vec<String>), String> {
-    if !matches!(format, "png" | "jpeg" | "jpg" | "webp" | "tiff" | "tif" | "psd" | "psb") {
+    if !matches!(format, "png" | "jpeg" | "jpg" | "webp" | "tiff" | "tif" | "psd" | "psb" | "wbmp") {
         return Err(format!("unsupported export format: {format}"));
     }
     if max_side > 0 && matches!(format, "psd" | "psb") {
@@ -7068,7 +7068,8 @@ fn export_document(doc: &Document, format: &str, quality: u8, max_side: u32) -> 
     photocraft_io::export(doc, &name, &opts).map(|result| (result.bytes, result.warnings)).map_err(|e| format!("{e}"))
 }
 
-/// Encodes the document into `out`. `format` is `png`, `jpeg`, `webp`, `tiff`, `psd` or `psb`.
+/// Encodes the document into `out`. `format` is `png`, `jpeg`, `webp`, `tiff`, `psd`, `psb` or
+/// `wbmp` (Bitmap mode documents only).
 #[unsafe(no_mangle)]
 pub extern "C" fn pc_export(session: *mut Session, id: u64, format_ptr: *const u8, format_len: usize, quality: u8, out: *mut *mut PcBuffer) -> *mut PcBuffer {
     export_with_side(session, id, format_ptr, format_len, quality, 0, out)
@@ -15145,6 +15146,25 @@ mod canvas_api_tests {
         assert!(has_chunk(&high_bytes, b"VP8 ") && !has_chunk(&high_bytes, b"VP8L"), "e12: q90 应为有损 VP8");
         assert!(low_bytes.len() < high_bytes.len(), "e12: q20({}) 应小于 q90({})", low_bytes.len(), high_bytes.len());
         eprintln!("e12 webp q20={} q90={} lossy ok", low_bytes.len(), high_bytes.len());
+    }
+
+    // E13 / Wireless Bitmap 导出：仅 Bitmap 模式文档，8x2 左半黑右半白实测字节；
+    // 其他模式给出可操作提示而不是文件或 panic；缩放导出拒绝。
+    #[test]
+    fn e13_wbmp_export_requires_bitmap_mode() {
+        let mut doc = Document::new("wbmp", photocraft_geom::Size::new(8, 2), ColorMode::Bitmap, SampleType::U8);
+        let mut surface = photocraft_raster::Surface::with_default(doc.pixel_format(), &[1.0, 1.0]);
+        surface.fill_rect(photocraft_geom::Rect::new(0, 0, 4, 2), &[0.0, 1.0]);
+        doc.layers.push(photocraft_doc::Layer::new("Background", photocraft_doc::LayerContent::Raster(surface)));
+        let (bytes, _warnings) = export_document(&doc, "wbmp", 80, 0).expect("e13 bitmap wbmp");
+        assert_eq!(bytes, [0x00, 0x00, 8, 2, 0x0f, 0x0f], "e13: wbmp 头与像素位");
+        let rgb = Document::new("rgb", photocraft_geom::Size::new(8, 2), ColorMode::Rgb, SampleType::U8);
+        let err = export_document(&rgb, "wbmp", 80, 0).expect_err("e13: RGB must be refused");
+        assert!(err.contains("Bitmap mode"), "e13: {err}");
+        let err = export_document(&doc, "wbmp", 80, 128).expect_err("e13: scaled wbmp must be refused");
+        assert!(err.contains("scaled export supports"), "e13: {err}");
+        let (bytes, _) = export_document(&rgb, "png", 80, 64).expect("e13 png still works");
+        assert_eq!(&bytes[..4], &[0x89, b'P', b'N', b'G']);
     }
 
 }
