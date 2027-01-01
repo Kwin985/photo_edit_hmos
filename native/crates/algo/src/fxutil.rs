@@ -259,6 +259,47 @@ pub(crate) fn box_blur_n(buf: &mut [f32], w: usize, h: usize, n: usize, r: usize
     box_cols_n(buf, w, h, n, r, &mut scratch);
 }
 
+/// Box blur of interleaved `f64` samples (radius `r` in both directions). Used where a
+/// running sum in `f32` would lose precision or differ across tile boundaries (Sponge moments).
+pub(crate) fn box_blur_n64(buf: &mut [f64], w: usize, h: usize, n: usize, r: usize) {
+    if r == 0 || w == 0 || h == 0 || n == 0 || buf.len() < w.saturating_mul(h).saturating_mul(n) {
+        return;
+    }
+    let norm = 1.0 / (2 * r + 1) as f64;
+    let ri = r as isize;
+    let wi = w as isize;
+    let hi = h as isize;
+    let mut line = vec![0.0f64; w * n];
+    for y in 0..h {
+        let row = &mut buf[y * w * n..(y + 1) * w * n];
+        line.copy_from_slice(row);
+        for c in 0..n {
+            let mut acc = (-ri..=ri).map(|d| line[d.clamp(0, wi - 1) as usize * n + c]).sum::<f64>();
+            for x in 0..w {
+                row[x * n + c] = acc * norm;
+                let enter = (x as isize + ri + 1).clamp(0, wi - 1) as usize;
+                let leave = (x as isize - ri).clamp(0, wi - 1) as usize;
+                acc += line[enter * n + c] - line[leave * n + c];
+            }
+        }
+    }
+    let mut col = vec![0.0f64; h];
+    for x in 0..w {
+        for c in 0..n {
+            for y in 0..h {
+                col[y] = buf[(y * w + x) * n + c];
+            }
+            let mut acc = (-ri..=ri).map(|d| col[d.clamp(0, hi - 1) as usize]).sum::<f64>();
+            for y in 0..h {
+                buf[(y * w + x) * n + c] = acc * norm;
+                let enter = (y as isize + ri + 1).clamp(0, hi - 1) as usize;
+                let leave = (y as isize - ri).clamp(0, hi - 1) as usize;
+                acc += col[enter] - col[leave];
+            }
+        }
+    }
+}
+
 /// Odd box widths whose 3-fold convolution approximates a Gaussian of `sigma`
 /// (Kovesi 2010), returned as radii.
 pub(crate) fn gauss_box_radii(sigma: f32) -> [usize; 3] {

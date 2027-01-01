@@ -553,10 +553,16 @@ fn brightness(p: &Px) -> f32 {
     p[0].max(p[1]).max(p[2])
 }
 
-/// `p` with `to` as its strongest channel and the proportions between the channels kept. Black has none and turns gray.
+/// `p` with `to` as its strongest channel, keeping channel proportions within the sample range.
+/// Colours with no positive channel turn gray.
 fn with_brightness(p: Px, to: f32) -> Px {
     let from = brightness(&p);
-    if from > 0.0 { map(p, |v| v / from * to) } else { grey(to) }
+    if from > 0.0 {
+        let limit = f64::from(f32::MAX);
+        map(p, |v| (f64::from(v) / f64::from(from) * f64::from(to)).clamp(-limit, limit) as f32)
+    } else {
+        grey(to)
+    }
 }
 
 /// Lifts the light tones of `p`. `before` is its brightness without Film Grain's grain or the darker tones of Smudge Stick.
@@ -602,7 +608,12 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         F::ColoredPencil => pencil_radius(e) as i32,
         // Traced over the whole image before tiling (see [`Prepared`]).
         F::Cutout => 0,
-        F::DryBrush | F::Fresco => kuwahara_reach(1 + g("brushSize") as usize) + gs(1.0) + 2,
+        F::DryBrush => {
+            let (r_med, r_rim) = dry_brush_radius(g("brushSize"));
+            // The one-sided ramp check stays inside the same footprint as the median and rim.
+            r_med as i32 + r_rim as i32 + 1
+        }
+        F::Fresco => kuwahara_reach(1 + g("brushSize") as usize) + gs(1.0) + 2,
         F::Grain if grain_streaks(e) => gs(STREAK_SIGMA),
         F::Grain if e.choice("grainType") == "enlarged" => 2,
         F::FilmGrain | F::DiffuseGlow | F::ChalkCharcoal | F::Grain | F::MosaicTiles | F::Texturizer => 0,
@@ -622,7 +633,8 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         F::PosterEdges => gs(0.6 + g("edgeThickness") * 0.6) + 2,
         // Twice: hidden pixels within one spread take their colour from up to one spread further.
         F::SmudgeStick => 2 * smudge_stick_spread(e),
-        F::Sponge => kuwahara_reach(1 + g("brushSize") as usize),
+        // A blur tap can take its colour from up to another radius plus one away.
+        F::Sponge => 2 * sponge_radius(g("brushSize"), g("smoothness")) as i32 + 1,
         F::Underpainting => gs(underpainting_spread(e)),
         F::Watercolor => kuwahara_reach(watercolor_radius(e)) + 2,
         F::AccentedEdges => {
@@ -674,6 +686,10 @@ fn stamp_spread(smoothing_sigma: f32) -> i32 {
     gs(STAMP_EDGE_SIGMA) + gs(smoothing_sigma)
 }
 
+/// Sponge's smoothing radius, capped at the brush size plus two.
+fn sponge_radius(brush: f32, smooth: f32) -> usize {
+    ((1.0 + brush) * (smooth / 5.0).sqrt()).round().clamp(1.0, brush + 2.0) as usize
+}
 /// How far Glowing Edges carries one pixel into another: both blurs and the gradient.
 fn glowing_edges_spread(e: &GalleryEffect) -> i32 {
     gs(0.3 + e.get("smoothness") * 0.25) + (e.get("edgeWidth") / 2.0).ceil() as i32 + 2
@@ -695,6 +711,233 @@ fn torn_edges_sigma(smoothness: f32) -> f32 {
 #[inline]
 fn channel_mean(p: &Px) -> f32 {
     (p[0] + p[1] + p[2]) / 3.0
+}
+
+fn dry_brush_radius(size: f32) -> (isize, isize) {
+    ((1.0 + size * 0.5).round().max(1.0) as isize, 1 + (size / 5.0).floor() as isize)
+}
+
+/// Dry Brush: circular median smoothing and rims use visible colours. Smooth ramps retain
+/// their precision, including where the canvas edge repeats the source samples (#28463).
+fn dry_brush(win: &mut Win, hidden: &[bool], extent: Rect, size: f32, detail: f32, tex: f32) {
+    let (w, h) = (win.w, win.h);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let (r_med, r_rim) = dry_brush_radius(size);
+    let hidden: &[bool] = if hidden.contains(&true) { hidden } else { &[] };
+    for px in &mut win.c {
+        for v in px {
+            if !v.is_finite() {
+                *v = if *v == f32::INFINITY { 1.0 } else { 0.0 };
+            }
+        }
+    }
+    let mut med = dry_brush_median(&win.c, hidden, w, h, r_med);
+    let r_rim = r_rim as usize;
+
+    // Average only visible medians. Sum the small box locally in two passes so even extreme
+    // finite HDR values cannot leave rounding errors in running sums beyond the rim radius.
+    let mut rows = Vec::with_capacity(w * h);
+    for i in 0..med.len() {
+        let (x, y) = (i % w, i / w);
+        let mut sum = [0.0f64; 3];
+        let mut count = 0;
+        for dx in 0..=2 * r_rim {
+            let j = y * w + (x + dx).saturating_sub(r_rim).min(w - 1);
+            if hidden.get(j) != Some(&true) {
+                for c in 0..3 {
+                    sum[c] += med[j][c] as f64;
+                }
+                count += 1;
+            }
+        }
+        let mean = sum.map(|v| (v / f64::from(count.max(1))) as f32);
+        rows.push((mean, count));
+    }
+
+    let bd_n = 1.0 - detail / 10.0;
+    let levels = 3.0 + detail + (3.0 - tex) * 2.0;
+    let sharp = 0.4 + 0.9 * bd_n;
+    let extent = extent.intersect(&win.r);
+    let radius = r_med as i32 + r_rim as i32;
+    let win_c = win.c.clone();
+    for (i, dst) in med.iter_mut().enumerate() {
+        let (x, y) = (i % w, i / w);
+        let p = *dst;
+        let mut sum = [0.0f64; 3];
+        let mut count = 0;
+        for dy in 0..=2 * r_rim {
+            let j = (y + dy).saturating_sub(r_rim).min(h - 1) * w + x;
+            let (mean, n) = rows[j];
+            for c in 0..3 {
+                sum[c] += mean[c] as f64 * f64::from(n);
+            }
+            count += n;
+        }
+        if count == 0 {
+            continue;
+        }
+        let m3 = sum.map(|v| (v / f64::from(count)) as f32);
+        let diff = (p[0] - m3[0]).abs().max((p[1] - m3[1]).abs()).max((p[2] - m3[2]).abs());
+        let se = ((diff - 0.025) / 0.22).clamp(0.0, 1.0);
+        if (se > 1e-4 || p != win_c[i]) && hidden.get(i) != Some(&true) {
+            let (x, y) = win.xy(i);
+            let footprint = Rect::new(x, y, x + 1, y + 1).inflate(radius);
+            let samples = footprint.intersect(&extent);
+            // Repeated endpoint samples bias the box mean and can also move an oblique ramp's
+            // median. Check the real samples against their one-sided slopes before drawing a rim.
+            if samples != footprint && !samples.is_empty() && dry_brush_linear_ramp(win, hidden, samples) {
+                *dst = win_c[i];
+                continue;
+            }
+        }
+        if se <= 1e-4 {
+            continue;
+        }
+        let is_bw = p.iter().all(|&v| !(0.02..=0.98).contains(&v)) && (m3[0] - m3[1]).abs().max((m3[1] - m3[2]).abs()) < 0.02;
+        if is_bw && detail >= 4.0 {
+            let k = 1.2 + size * 0.1;
+            *dst = [0, 1, 2].map(|c| clamp01(p[c] + (p[c] - m3[c]) * k));
+        } else {
+            let dark = clamp01(diff * 2.4) * se * (0.45 + 0.45 * bd_n);
+            let mut q = [0, 1, 2].map(|c| clamp01((p[c] + (p[c] - m3[c]) * sharp) * (1.0 - dark)));
+            if detail < 6.0 || tex > 1.0 {
+                let amt = (0.5 * bd_n + (tex - 1.0) * 0.25) * (se * 2.0).min(1.0);
+                q = q.map(|v| clamp01(posterize(v, levels) * amt + v * (1.0 - amt)));
+            }
+            *dst = q;
+        }
+    }
+    win.c = med;
+}
+
+/// The unclamped neighbourhood follows the same slope along each row and column.
+fn dry_brush_linear_ramp(win: &Win, hidden: &[bool], r: Rect) -> bool {
+    let origin = win.at(r.x0, r.y0).map(f64::from);
+    let right = win.at(r.x1 - 1, r.y0).map(f64::from);
+    let bottom = win.at(r.x0, r.y1 - 1).map(f64::from);
+    let dx = f64::from((r.width() - 1).max(1));
+    let dy = f64::from((r.height() - 1).max(1));
+    (r.y0..r.y1).all(|y| {
+        let v = f64::from(y - r.y0) / dy;
+        (r.x0..r.x1).all(|x| {
+            let i = (y - win.r.y0) as usize * win.w + (x - win.r.x0) as usize;
+            let u = f64::from(x - r.x0) / dx;
+            hidden.get(i) != Some(&true)
+                && (0..3).all(|c| {
+                    let expected = origin[c] + (right[c] - origin[c]) * u + (bottom[c] - origin[c]) * v;
+                    // Allow for rounding to 8-bit source samples.
+                    (f64::from(win.c[i][c]) - expected).abs() <= 2.0 / 255.0
+                })
+        })
+    })
+}
+
+/// Circular median of visible, finite samples. The sliding histogram keeps bounded channels
+/// in 1024 bins and groups out-of-range values at either end. Exact selection is needed only
+/// when the selected bin is out of range. A center sample in the median bin keeps its precision.
+fn dry_brush_median(src: &[Px], hidden: &[bool], w: usize, h: usize, r_med: isize) -> Vec<Px> {
+    let r2 = r_med * r_med;
+    let spans: Vec<(isize, isize)> = (-r_med..=r_med)
+        .map(|dy| {
+            let dx_max = (0..=r_med).rev().find(|&dx| dx * dx + dy * dy <= r2).unwrap_or(0);
+            (dy, dx_max)
+        })
+        .collect();
+    let count: u16 = spans.iter().map(|&(_, dx)| (2 * dx + 1) as u16).sum();
+    const ABOVE: usize = 1025;
+    const HIDDEN: usize = ABOVE + 1;
+    const BINS: usize = HIDDEN + 1;
+    const COARSE: usize = BINS.div_ceil(32);
+    let q_bins: Vec<[u16; 3]> = src
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if hidden.get(i) == Some(&true) {
+                [HIDDEN as u16; 3]
+            } else {
+                p.map(|v| {
+                    if v < 0.0 {
+                        0
+                    } else if v > 1.0 {
+                        ABOVE as u16
+                    } else {
+                        1 + (v * 1023.0 + 0.5) as u16
+                    }
+                })
+            }
+        })
+        .collect();
+    let at = |x: isize, y: isize| y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize;
+    let mut med = vec![[0.0; 3]; w * h];
+    let mut exact = Vec::new();
+    for y in 0..h as isize {
+        let mut coarse = [[0u16; COARSE]; 3];
+        let mut fine = [[0u16; BINS]; 3];
+        for &(dy, dx_max) in &spans {
+            for dx in -dx_max..=dx_max {
+                let b = q_bins[at(dx, y + dy)];
+                for c in 0..3 {
+                    let v = b[c] as usize;
+                    fine[c][v] += 1;
+                    coarse[c][v >> 5] += 1;
+                }
+            }
+        }
+        for x in 0..w as isize {
+            let i = y as usize * w + x as usize;
+            let visible = count - fine[0][HIDDEN];
+            if visible != 0 {
+                for c in 0..3 {
+                    let mut rem = visible / 2;
+                    let mut cb = 0usize;
+                    while rem >= coarse[c][cb] {
+                        rem -= coarse[c][cb];
+                        cb += 1;
+                    }
+                    let mut fb = cb << 5;
+                    while rem >= fine[c][fb] {
+                        rem -= fine[c][fb];
+                        fb += 1;
+                    }
+                    med[i][c] = if fb == 0 || fb == ABOVE {
+                        exact.clear();
+                        for &(dy, dx_max) in &spans {
+                            for dx in -dx_max..=dx_max {
+                                let j = at(x + dx, y + dy);
+                                if q_bins[j][c] as usize == fb {
+                                    exact.push(src[j][c]);
+                                }
+                            }
+                        }
+                        *exact.select_nth_unstable_by(rem as usize, f32::total_cmp).1
+                    } else if q_bins[i][c] as usize == fb {
+                        src[i][c]
+                    } else {
+                        (fb - 1) as f32 / 1023.0
+                    };
+                }
+            }
+            if x + 1 < w as isize {
+                for &(dy, dx_max) in &spans {
+                    let sub = q_bins[at(x - dx_max, y + dy)];
+                    let add = q_bins[at(x + 1 + dx_max, y + dy)];
+                    for c in 0..3 {
+                        if sub[c] != add[c] {
+                            let sv = sub[c] as usize;
+                            let av = add[c] as usize;
+                            fine[c][sv] -= 1;
+                            coarse[c][sv >> 5] -= 1;
+                            fine[c][av] += 1;
+                            coarse[c][av >> 5] += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    med
 }
 
 /// Which pixels of `r` (inside `src`) are fully transparent; empty without an alpha channel.
@@ -719,17 +962,19 @@ fn bleed_into_hidden(c: &mut [Px], hidden: &[bool], w: usize, h: usize, rings: i
         let mut ring = Vec::new();
         for (i, _) in known.iter().enumerate().filter(|(_, k)| !**k) {
             let (x, y) = (i % w, i / w);
-            let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+            let (mut sum, mut n) = ([0.0f64; 3], 0.0f64);
             for ny in y.saturating_sub(1)..(y + 2).min(h) {
                 for j in (x.saturating_sub(1)..(x + 2).min(w)).map(|nx| ny * w + nx) {
                     if known[j] {
-                        sum = [sum[0] + c[j][0], sum[1] + c[j][1], sum[2] + c[j][2]];
+                        for (total, sample) in sum.iter_mut().zip(c[j]) {
+                            *total += f64::from(sample);
+                        }
                         n += 1.0;
                     }
                 }
             }
             if n > 0.0 {
-                ring.push((i, map(sum, |v| v / n)));
+                ring.push((i, sum.map(|v| (v / n) as f32)));
             }
         }
         if ring.is_empty() {
@@ -852,6 +1097,11 @@ fn changes_nothing(e: &GalleryEffect) -> bool {
 
 /// Runs a stack of effects over `out` (the source covers `out` grown by [`reach`]).
 pub(crate) fn run(effects: &[GalleryEffect], src: &Image, out: Rect, ctx: &Ctx) -> Vec<f32> {
+    run_with_extent(effects, src, out, ctx, src.rect)
+}
+
+/// Runs a stack with the sampling extent used to repeat the image edges in `src`.
+pub(crate) fn run_with_extent(effects: &[GalleryEffect], src: &Image, out: Rect, ctx: &Ctx, extent: Rect) -> Vec<f32> {
     let n = src.ch;
     let r = src.rect;
     let (w, h) = (r.width() as usize, r.height() as usize);
@@ -865,7 +1115,7 @@ pub(crate) fn run(effects: &[GalleryEffect], src: &Image, out: Rect, ctx: &Ctx) 
     let mut win = Win { r, w, h, c: src.data.chunks_exact(n).map(|px| rgb(rgba(ctx, px))).collect() };
     let hidden = hidden_mask(src, r, ctx);
     for e in &effects {
-        apply(e, &mut win, &hidden, ctx);
+        apply(e, &mut win, &hidden, ctx, extent);
     }
     finish(&win, src, out, ctx)
 }
@@ -894,7 +1144,7 @@ impl Prepared {
         let mut win = Win { r, w, h, c: src.data.chunks_exact(src.ch).map(|px| rgb(rgba(ctx, px))).collect() };
         let hidden = hidden_mask(src, r, ctx);
         for e in effects.get(..last).unwrap_or_default() {
-            apply(e, &mut win, &hidden, ctx);
+            apply(e, &mut win, &hidden, ctx, src.rect);
         }
         let traced = cutout::trace(&win.c, r, &cutout_settings(effects.get(last)?));
         Some(Prepared { traced, rest: effects.get(last + 1..).unwrap_or_default().to_vec() })
@@ -910,7 +1160,7 @@ impl Prepared {
         let mut win = Win { r, w, h, c: self.traced.render(r) };
         let hidden = hidden_mask(src, r, ctx);
         for e in &self.rest {
-            apply(e, &mut win, &hidden, ctx);
+            apply(e, &mut win, &hidden, ctx, src.rect);
         }
         finish(&win, src, out, ctx)
     }
@@ -935,12 +1185,12 @@ fn finish(win: &Win, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f32> {
 
 /// Applies one gallery effect to the working window in place. Each category handles its own
 /// filters and reports whether the effect was one of them.
-fn apply(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) {
+fn apply(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx, extent: Rect) {
     if e.filter == F::Watercolor {
         apply_watercolor(e, win, hidden);
         return;
     }
-    let handled = apply_artistic(e, win, hidden)
+    let handled = apply_artistic(e, win, hidden, extent)
         || apply_brush_strokes(e, win, hidden)
         || apply_distort(e, win)
         || apply_sketch(e, win, hidden, ctx)
@@ -1051,7 +1301,7 @@ fn apply_neon_glow(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) {
 
 /// Artistic filters: the painterly looks of the gallery.
 /// Filter Gallery effects: each runs on the tile window whose margin covers the effects' reach.
-fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
+fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool], extent: Rect) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
     let bg = rgb(e.background);
@@ -1091,21 +1341,18 @@ fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
             }
         }
         F::Cutout => win.c = cutout::trace(&win.c, win.r, &cutout_settings(e)).render(win.r),
-        F::DryBrush | F::Fresco => {
-            let fresco = e.filter == F::Fresco;
+        F::DryBrush => dry_brush(win, hidden, extent, g("brushSize"), g("brushDetail"), g("texture")),
+        F::Fresco => {
             kuwahara(win, 1 + g("brushSize") as usize);
-            unsharp(win, 1.0, if fresco { 0.9 } else { 0.5 });
+            unsharp(win, 1.0, 0.9);
             let levels = 3.0 + g("brushDetail");
             let amp = 0.02 + (g("texture") - 1.0) * 0.05;
-            let l = if fresco { grad_mag(&win.lum(), w, h) } else { Vec::new() };
+            let l = grad_mag(&win.lum(), w, h);
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
                 let n = (hash01(x, y, 0, 21) - 0.5) * amp;
-                let mut p = map(win.c[i], |v| posterize(v, levels) * 0.6 + v * 0.4 + n);
-                if fresco {
-                    p = map(p, |v| clamp01((v - 0.5) * 1.3 + 0.45).powf(1.15) * (1.0 - clamp01(l[i] * 2.5) * 0.6));
-                }
-                win.c[i] = p;
+                let p = map(win.c[i], |v| posterize(v, levels) * 0.6 + v * 0.4 + n);
+                win.c[i] = map(p, |v| clamp01((v - 0.5) * 1.3 + 0.45).powf(1.15) * (1.0 - clamp01(l[i] * 2.5) * 0.6));
             }
         }
         F::FilmGrain => {
@@ -1314,14 +1561,56 @@ fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
             });
         }
         F::Sponge => {
-            kuwahara(win, 1 + g("brushSize") as usize);
+            let brush = g("brushSize");
+            let smooth = g("smoothness");
             let def = g("definition") / 25.0;
-            let sc = 1.5 + g("smoothness") * 0.5;
+            let scale = (1.0 + smooth * 0.8) * (0.7 + 0.15 * brush);
+            let strength = f64::from(0.06 + 0.08 * def + 0.18 * def * def);
+            let inset = f64::from(0.1 - 0.19 * def.powi(4));
+            let extra = f64::from(0.3 * def.powi(6));
+            let stroke_inset = 0.07 * (1.0 - g("definition") / 12.0).max(0.0);
+            let r = sponge_radius(brush, smooth);
+            // Keep non-finite samples out of the running sums.
+            for v in win.c.as_flattened_mut() {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
+            bleed_into_hidden(&mut win.c, hidden, w, h, r as i32 + 1);
+            // Average the colour and both luminance moments in the same footprint. Keep both
+            // moments in f64. The running sums keep rounding error from large squares after the
+            // samples leave the window, and a tile boundary would then show. Limit the
+            // luminance to +-1024 first: a spread that large already saturates the contrast, and
+            // the squares (at most 2^20) add and drop out of the sums exactly.
+            let mut moments: Vec<_> = win
+                .c
+                .iter()
+                .map(|p| {
+                    let l = (0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2])).clamp(-1024.0, 1024.0);
+                    [l, l * l]
+                })
+                .collect();
+            crate::fxutil::box_blur_n64(moments.as_flattened_mut(), w, h, 2, r);
+            box_blur_n(win.c.as_flattened_mut(), w, h, 3, r);
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let s = fbm(x as f32 / sc, y as f32 / sc, 61);
-                let hole = smoothstep(0.58, 0.75, s);
-                win.c[i] = map(win.c[i], |v| clamp01((v - 0.5) * (1.0 + def * 0.6) + 0.5) * (1.0 - hole * def * 0.4));
+                let grain = vnoise(x as f32 / scale, y as f32 / scale, 61) - 0.5;
+                let paint = win.c[i];
+                let level = brightness(&paint);
+                // Vary brightness alone on solid patches, including pure black and white.
+                // At high Definition, compensate for clipping near black and white.
+                let wide_level = f64::from(level);
+                let amplitude = strength + extra * (2.0 * wide_level - 1.0).abs();
+                let flat = inset + wide_level * (1.0 - 2.0 * inset) + f64::from(grain) * amplitude;
+                // At high-contrast boundaries, let the blotches shape the two sides
+                // of a stroke. This keeps small alternating cells from turning grey.
+                let [mean, power] = moments[i];
+                let variance = power - mean * mean;
+                let contrast = if variance.is_finite() { f64::from(smoothstep(0.02, 0.15, variance.clamp(0.0, 0.15) as f32)) } else { 0.0 };
+                let edge = smoothstep(0.26, 0.74, level + grain * 0.36);
+                let stroke = f64::from(stroke_inset + edge * (1.0 - 2.0 * stroke_inset));
+                let tone = flat * (1.0 - contrast) + stroke * contrast;
+                win.c[i] = with_brightness(paint, tone.clamp(0.0, 1.0) as f32);
             }
         }
         F::Underpainting => {
@@ -2799,7 +3088,8 @@ mod tests {
             c[4 * w + 12] = [0.0; 3];
             let mut win = Win { r: Rect::new(0, 0, w as i32, h as i32), w, h, c };
             let hidden = vec![false; win.w * win.h];
-            assert!(apply_artistic(&e, &mut win, &hidden));
+            let extent = win.r;
+            assert!(apply_artistic(&e, &mut win, &hidden, extent));
             assert!(win.c.iter().flatten().all(|v| (0.0..=1.0).contains(v)), "{coverage} {relief}");
         }
     }

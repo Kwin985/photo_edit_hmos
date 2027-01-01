@@ -1431,6 +1431,7 @@ fn apply_tiled_with_impl(
                     Some(noise::add(src, *t, &ctx, amount, distribution, monochromatic, seed, true))
                 }
                 FilterParams::Minimum { radius, preserve } => Some(min_max_ink(src, *t, &ctx, radius, false, preserve, Some(fmt.sample))),
+                FilterParams::FilterGallery { ref effects } => Some(artistic_fx::run_with_extent(effects, src, *t, &ctx, extent.unwrap_or(src.rect))),
                 _ => Some(kernel(params, src, *t, &ctx)),
             },
         }) else {
@@ -1664,6 +1665,10 @@ mod filter_gallery_chrome_tests;
 mod artistic_neon_glow_tests;
 #[cfg(test)]
 mod filter_gallery_charcoal_tests;
+#[cfg(test)]
+mod artistic_dry_brush_tests;
+#[cfg(test)]
+mod artistic_sponge_tests;
 #[cfg(test)]
 mod filter_gallery_reticulation_tests;
 #[cfg(test)]
