@@ -906,7 +906,7 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
         FilterParams::Maximum { radius, preserve } => min_max_ink(src, out, ctx, *radius, true, *preserve, None),
         FilterParams::Offset { horizontal, vertical, undefined } => other::offset(src, out, ctx, *horizontal, *vertical, *undefined),
         FilterParams::Mosaic { cell_size } => stylize::mosaic(src, out, ctx, *cell_size),
-        FilterParams::Emboss { angle, height, amount } => stylize::emboss(src, out, ctx, *angle, *height, *amount),
+        FilterParams::Emboss { angle, height, amount } => stylize::emboss(src, out, ctx, *angle, *height, *amount, photocraft_color::SampleType::F32),
         FilterParams::FindEdges => stylize::find_edges(src, out, ctx),
         FilterParams::Solarize => stylize::solarize(src, out, ctx),
         FilterParams::Invert => stylize::per_pixel(src, out, ctx, |v| 1.0 - v),
@@ -1431,6 +1431,7 @@ fn apply_tiled_with_impl(
                     Some(noise::add(src, *t, &ctx, amount, distribution, monochromatic, seed, true))
                 }
                 FilterParams::Minimum { radius, preserve } => Some(min_max_ink(src, *t, &ctx, radius, false, preserve, Some(fmt.sample))),
+                FilterParams::Emboss { angle, height, amount } => Some(stylize::emboss(src, *t, &ctx, angle, height, amount, fmt.sample)),
                 FilterParams::FilterGallery { ref effects } => Some(artistic_fx::run_with_extent(effects, src, *t, &ctx, extent.unwrap_or(src.rect))),
                 _ => Some(kernel(params, src, *t, &ctx)),
             },
@@ -1668,6 +1669,9 @@ mod filter_gallery_charcoal_tests;
 #[cfg(test)]
 mod filter_gallery_conte_crayon_tests;
 #[cfg(test)]
+#[cfg(test)]
+mod filter_gallery_note_paper_tests;
+mod emboss_height_tests;
 mod filter_gallery_grain_speckle_tests;
 #[cfg(test)]
 mod filter_gallery_dark_strokes_tones_tests;
