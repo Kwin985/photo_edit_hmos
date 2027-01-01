@@ -1161,7 +1161,7 @@ pub(crate) fn run_with_extent_and_sample(effects: &[GalleryEffect], src: &Image,
 /// Whether a stack needs the whole image at once (Cutout traces it; Dark Strokes reads its tone
 /// shares from the whole layer).
 pub(crate) fn is_global(effects: &[GalleryEffect]) -> bool {
-    effects.iter().any(|e| matches!(e.filter, F::Cutout | F::DarkStrokes))
+    effects.iter().any(|e| matches!(e.filter, F::Cutout | F::DarkStrokes | F::InkOutlines))
 }
 
 /// A stack with a Cutout or Dark Strokes, prepared once for all tiles over the whole image: up to
@@ -1171,6 +1171,8 @@ pub(crate) struct Prepared {
     traced: Option<cutout::Traced>,
     rest: Vec<GalleryEffect>,
     dark_points: Vec<Option<(f32, f32)>>,
+    ink_points: Vec<Option<(f32, f32)>>,
+    ink_base: Option<Vec<Px>>,
     sample: SampleType,
 }
 
@@ -1179,7 +1181,7 @@ impl Prepared {
     pub(crate) fn new(effects: &[GalleryEffect], src: &Image, ctx: &Ctx, sample: SampleType) -> Option<Prepared> {
         // Held to the declared ranges once here (see `run`), so prepared values and tiles agree.
         let effects: Vec<GalleryEffect> = effects.iter().map(GalleryEffect::clamped).collect();
-        let last_global = effects.iter().rposition(|e| matches!(e.filter, F::Cutout | F::DarkStrokes))?;
+        let last_global = effects.iter().rposition(|e| matches!(e.filter, F::Cutout | F::DarkStrokes | F::InkOutlines))?;
         let last_cutout = effects.iter().rposition(|e| e.filter == F::Cutout);
         let r = src.rect;
         let (w, h) = (r.width() as usize, r.height() as usize);
@@ -1188,6 +1190,7 @@ impl Prepared {
         let prefix = effects.get(..=last_global).unwrap_or_default();
         let mut traced = None;
         let mut all_dark_points = vec![None; effects.len()];
+        let mut all_ink_points = vec![None; effects.len()];
         for (i, e) in prefix.iter().enumerate() {
             match e.filter {
                 F::Cutout => {
@@ -1205,16 +1208,32 @@ impl Prepared {
                         dark_strokes_stretch(&mut win.c, pts);
                     }
                 }
+                F::InkOutlines => {
+                    ink_outlines_draw(e, &mut win);
+                    let pts = ink_tone_points(&win.c, e.get("darkIntensity"), e.get("lightIntensity"));
+                    all_ink_points[i] = Some(pts);
+                    apply_ink_tone_stretch(&mut win.c, pts.0, pts.1);
+                }
                 _ => apply(e, &mut win, &hidden, ctx, src.rect, sample),
             }
         }
         let start = last_cutout.map_or(0, |c| c + 1);
-        Some(Prepared {
-            traced,
-            rest: effects.get(start..).unwrap_or_default().to_vec(),
-            dark_points: all_dark_points.get(start..).unwrap_or_default().to_vec(),
-            sample,
-        })
+        // When the last global filter is Ink Outlines its whole-image result (outlines and tone
+        // stretch) is kept, and tiles start from it and only run the trailing effects. This also
+        // keeps a Cutout before it from being re-rendered slightly differently per tile.
+        let ink_base = effects.get(last_global).is_some_and(|e| e.filter == F::InkOutlines).then(|| win.c.clone());
+        let (rest, dark_points, ink_points) = if ink_base.is_some() {
+            let rest = effects.get(last_global + 1..).unwrap_or_default().to_vec();
+            let n = rest.len();
+            (rest, vec![None; n], vec![None; n])
+        } else {
+            (
+                effects.get(start..).unwrap_or_default().to_vec(),
+                all_dark_points.get(start..).unwrap_or_default().to_vec(),
+                all_ink_points.get(start..).unwrap_or_default().to_vec(),
+            )
+        };
+        Some(Prepared { traced, rest, dark_points, ink_points, ink_base, sample })
     }
 
     /// The stack's result over `out` (`src` is the image it was prepared from).
@@ -1224,15 +1243,33 @@ impl Prepared {
         if w == 0 || h == 0 {
             return src.crop(out);
         }
-        let pixels = match &self.traced {
-            Some(traced) => traced.render(r),
-            None => src.crop(r).chunks_exact(src.ch).map(|px| rgb(rgba(ctx, px))).collect(),
+        let pixels = if let Some(base) = &self.ink_base {
+            let full = src.rect;
+            let fw = full.width() as usize;
+            let rw = r.width() as usize;
+            let mut out = Vec::with_capacity(rw * r.height() as usize);
+            for y in r.y0..r.y1 {
+                let start = ((y - full.y0) as usize * fw + (r.x0 - full.x0) as usize).min(base.len());
+                let end = (start + rw).min(base.len());
+                out.extend_from_slice(&base[start..end]);
+            }
+            out
+        } else {
+            match &self.traced {
+                Some(traced) => traced.render(r),
+                None => src.crop(r).chunks_exact(src.ch).map(|px| rgb(rgba(ctx, px))).collect(),
+            }
         };
         let mut win = Win { r, w, h, c: pixels };
         let hidden = hidden_mask(src, r, ctx);
-        for (e, pts) in self.rest.iter().zip(&self.dark_points) {
+        for ((e, pts), ink_pts) in self.rest.iter().zip(&self.dark_points).zip(&self.ink_points) {
             if e.filter == F::DarkStrokes {
                 apply_dark_strokes(e, &mut win, &hidden, *pts);
+            } else if e.filter == F::InkOutlines {
+                ink_outlines_draw(e, &mut win);
+                if let Some((black, white)) = *ink_pts {
+                    apply_ink_tone_stretch(&mut win.c, black, white);
+                }
             } else {
                 apply(e, &mut win, &hidden, ctx, src.rect, self.sample);
             }
@@ -1884,6 +1921,99 @@ fn apply_dark_strokes(e: &GalleryEffect, win: &mut Win, hidden: &[bool], points:
     dark_strokes_stretch(&mut win.c, pts);
 }
 
+/// Draws Ink Outlines' dark outlines over `win` without the tone stretch that follows them.
+fn ink_outlines_draw(e: &GalleryEffect, win: &mut Win) {
+    let (w, h) = (win.w, win.h);
+    let di = e.get("darkIntensity") / 50.0;
+    let l = win.lum();
+    let edge = grad_mag(&l, w, h);
+    line_blur3(&mut win.c, w, h, (1, 1), (e.get("strokeLength") / 2.0) as usize);
+    for i in 0..win.c.len() {
+        let ink = clamp01(edge[i] * 5.0) * di * 1.5;
+        win.c[i] = map(win.c[i], |v| v * (1.0 - clamp01(ink)));
+    }
+}
+
+#[inline]
+fn max_channel(p: &Px) -> f32 {
+    let v = p[0].max(p[1]).max(p[2]);
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Whole-image black and white percentile points on each pixel's largest channel:
+/// `dark_pct` from the dark end sets the black point and `light_pct` from the light end sets
+/// the white point.
+fn ink_tone_points(pixels: &[Px], dark_pct: f32, light_pct: f32) -> (f32, f32) {
+    if pixels.is_empty() {
+        return (0.0, 1.0);
+    }
+    let dark_pct = if dark_pct.is_finite() { f64::from(dark_pct.clamp(0.0, 100.0)) } else { 0.0 };
+    let light_pct = if light_pct.is_finite() { f64::from(light_pct.clamp(0.0, 100.0)) } else { 0.0 };
+    if dark_pct <= 0.0 && light_pct <= 0.0 {
+        return (0.0, 1.0);
+    }
+    let mut hist = [0usize; 256];
+    for p in pixels {
+        let bin = (clamp01(max_channel(p)) * 255.0).round() as usize;
+        hist[bin.min(255)] += 1;
+    }
+    let total = pixels.len() as f64;
+    let black = if dark_pct <= 0.0 {
+        0.0
+    } else {
+        let target = (dark_pct / 100.0) * total;
+        let mut cum = 0usize;
+        let mut level = 255usize;
+        for (i, &count) in hist.iter().enumerate() {
+            cum += count;
+            if (cum as f64) >= target {
+                level = i;
+                break;
+            }
+        }
+        level as f32 / 255.0
+    };
+    let white = if light_pct <= 0.0 {
+        1.0
+    } else {
+        let target = (light_pct / 100.0) * total;
+        let mut cum = 0usize;
+        let mut level = 0usize;
+        for (i, &count) in hist.iter().enumerate().rev() {
+            cum += count;
+            if (cum as f64) >= target {
+                level = i;
+                break;
+            }
+        }
+        level as f32 / 255.0
+    };
+    (black, white)
+}
+
+/// Linear levels stretch of each pixel's largest channel from `[black, white]` to `[0, 1]`,
+/// scaling all three channels by the same ratio so hue proportions stay unchanged. Points that
+/// meet or cross (a single tone, or shares that overlap) leave the tones as they are.
+fn apply_ink_tone_stretch(pixels: &mut [Px], black: f32, white: f32) {
+    if (black == 0.0 && white == 1.0) || black >= white {
+        return;
+    }
+    let span = white - black;
+    for p in pixels.iter_mut() {
+        let v = max_channel(p);
+        if v <= 0.0 {
+            *p = [0.0, 0.0, 0.0];
+            continue;
+        }
+        let new_v = ((v - black) / span).clamp(0.0, 1.0);
+        if new_v <= 0.0 {
+            *p = [0.0, 0.0, 0.0];
+            continue;
+        }
+        *p = [clamp01((p[0] / v) * new_v), clamp01((p[1] / v) * new_v), clamp01((p[2] / v) * new_v)];
+    }
+}
+
 fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
@@ -1982,15 +2112,9 @@ fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> boo
         }
         F::DarkStrokes => apply_dark_strokes(e, win, hidden, None),
         F::InkOutlines => {
-            let (di, li) = (g("darkIntensity") / 50.0, g("lightIntensity") / 50.0);
-            let l = win.lum();
-            let edge = grad_mag(&l, w, h);
-            line_blur3(&mut win.c, w, h, (1, 1), (g("strokeLength") / 2.0) as usize);
-            for i in 0..win.c.len() {
-                let ink = clamp01(edge[i] * 5.0) * di * 1.5;
-                let (lt, dk) = (smoothstep(0.5, 1.0, l[i]) * li, smoothstep(0.5, 0.0, l[i]) * di * 0.8);
-                win.c[i] = map(win.c[i], |v| (v + (1.0 - v) * lt) * (1.0 - dk) * (1.0 - clamp01(ink)));
-            }
+            ink_outlines_draw(e, win);
+            let (black, white) = ink_tone_points(&win.c, g("darkIntensity"), g("lightIntensity"));
+            apply_ink_tone_stretch(&mut win.c, black, white);
         }
         F::Spatter => {
             let rad = g("sprayRadius");
