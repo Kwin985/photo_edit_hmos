@@ -39,6 +39,28 @@ fn dither8(px: &mut [f32], x: i32, y: i32) {
     }
 }
 
+/// A row of a plain stroke in the brush colour `src` over the pixels `row` at `(x, y)`, three
+/// colours and alpha: Normal mode, coverage `cov` times `opacity`. The same bits as the general
+/// loop in [`StrokeRenderer::composite`], but without its tests per pixel, so that a pixel's
+/// channels are computed together.
+fn over_rgba_row(row: &mut [f32], cov: &[f32], src: [f32; 4], opacity: f32, (x, y): (i32, i32), dither: bool) {
+    for ((px, &c), x) in row.as_chunks_mut::<4>().0.iter_mut().zip(cov).zip(x..) {
+        let k = (c * opacity).min(1.0);
+        if k <= 0.0 {
+            continue;
+        }
+        let d = if dither { (hash2(x, y, DITHER_SALT) - 0.5) / 255.0 } else { 0.0 };
+        let (da, rest) = (px[3], 1.0 - k);
+        let oa = k + da * rest;
+        let mut out = [0.0; 4];
+        for (o, (dst, s)) in out.iter_mut().zip(px.iter().zip(src)) {
+            *o = (s * k + *dst * da * rest) / oa + d;
+        }
+        out[3] = oa + d;
+        *px = out;
+    }
+}
+
 /// Edge of a stroke-buffer tile.
 pub const COV_TILE: i32 = 64;
 
@@ -1123,6 +1145,24 @@ impl StrokeRenderer {
     /// pre-stroke surface; pass a clone of the target taken before the first `push`). With
     /// `all = false` only tiles touched since the last composite are processed (interactive use).
     /// Returns the damaged rectangle.
+    /// A tile of [`composite`](Self::composite) for an ordinary stroke in the colour `src`: four channels, alpha last.
+    fn composite_plain_tile(&self, item: &mut ((i32, i32), Rect, Vec<f32>), pre: &Surface, src: [f32; 4], bounds: Rect, dither: bool) {
+        let ((tx, ty), done, region) = item;
+        let Some(tile) = self.cov.tiles.get(&tile_key((*tx, *ty))) else { return };
+        let (x0, y0) = (*tx * COV_TILE, *ty * COV_TILE);
+        let tr = Rect::new(x0, y0, x0 + COV_TILE, y0 + COV_TILE).intersect(&bounds);
+        if tr.is_empty() {
+            return;
+        }
+        let opacity = self.ctx.brush.opacity.clamp(0.0, 1.0);
+        pre.read_region_into(tr, region);
+        for (row, y) in region.chunks_exact_mut(tr.width() as usize * 4).zip(tr.y0..) {
+            let start = ((y - y0) * COV_TILE + (tr.x0 - x0)) as usize;
+            over_rgba_row(row, &tile.cov[start..], src, opacity, (tr.x0, y), dither);
+        }
+        *done = tr;
+    }
+
     pub fn composite(&mut self, pre: &Surface, target: &mut Surface, selection: Option<&Surface>, lock_transparency: bool, all: bool) -> Rect {
         let keys: Vec<(i32, i32)> = if all {
             self.cov.dirty.clear();
@@ -1159,6 +1199,22 @@ impl StrokeRenderer {
         // gradient to band and are not dithered: a Pencil line at partial opacity is one flat
         // colour, as in Photoshop, not grain that a tolerance-0 Magic Wand or Paint Bucket trips on.
         let dither = fmt.sample == SampleType::U8 && !b.aliased;
+        // The colour of an ordinary stroke on 8 or 16-bit RGB or Lab pixels with alpha, where
+        // coverage and opacity alone decide each pixel (#34358).
+        let plain = (a_idx == Some(3)
+            && n == 4
+            && fmt.sample != SampleType::F32
+            && b.color[3] == 1.0
+            && b.mode == BlendMode::Normal
+            && selection.is_none()
+            && self.dual.is_none()
+            && (self.ctx.texture.is_none() || b.texture.each_tip)
+            && !lock_transparency
+            && !b.erase
+            && !b.behind
+            && !b.wet_edges
+            && !self.per_dab_color)
+            .then(|| [src[0], src[1], src[2], src[3]]);
         let mut dmg = Rect::EMPTY;
         // Each tile composites into a buffer of its own (a large stroke's tiles in parallel, to
         // the same pixels); the writes to the target go one by one, in order. Batches keep the
@@ -1262,8 +1318,9 @@ impl StrokeRenderer {
                 }
                 *done = tr;
             };
-            for_each_item(&mut items, batch.len() * (COV_TILE * COV_TILE) as usize, |item| {
-                photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || composite_tile(item))
+            for_each_item(&mut items, batch.len() * (COV_TILE * COV_TILE) as usize, |item| match plain {
+                Some(src) => self.composite_plain_tile(item, pre, src, bounds, dither),
+                None => photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || composite_tile(item)),
             });
             for (_, tr, region) in items {
                 if !tr.is_empty() {
