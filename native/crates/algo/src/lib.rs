@@ -1334,7 +1334,7 @@ fn apply_tiled_with_impl(
     let shared = (halo == Halo::Bounds).then(|| Image::read(surface, bounds.union(&area)));
     // A Filter Gallery stack with a Cutout traces the whole image once; tiles only fill it in.
     let gallery = match (params, &shared) {
-        (FilterParams::FilterGallery { effects }, Some(src)) => artistic_fx::Prepared::new(effects, src, &ctx),
+        (FilterParams::FilterGallery { effects }, Some(src)) => artistic_fx::Prepared::new(effects, src, &ctx, fmt.sample),
         _ => None,
     };
     if ctl.cancelled() {
@@ -1437,7 +1437,7 @@ fn apply_tiled_with_impl(
                     &ctx,
                     &stylize2::ExtrudeSpec::new(kind, size, depth, level_based, solid_front, mask_incomplete, extrude_edge, seed),
                 )),
-                FilterParams::FilterGallery { ref effects } => Some(artistic_fx::run_with_extent(effects, src, *t, &ctx, extent.unwrap_or(src.rect))),
+                FilterParams::FilterGallery { ref effects } => Some(artistic_fx::run_with_extent_and_sample(effects, src, *t, &ctx, extent.unwrap_or(src.rect), fmt.sample)),
                 _ => Some(kernel(params, src, *t, &ctx)),
             },
         }) else {

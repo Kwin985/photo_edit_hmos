@@ -12,6 +12,7 @@ use std::f32::consts::PI;
 
 use crate::photo_util::{par_rows, par_rows2};
 
+use photocraft_color::SampleType;
 use photocraft_geom::Rect;
 
 use crate::Ctx;
@@ -574,6 +575,23 @@ fn neon_glow_sigma(size: f32, black_on_white: bool) -> f32 {
     }
 }
 
+/// How much further Chrome smooths the slope that tells a flat patch from a sloped one.
+const CHROME_GATE_RADIUS: usize = 3;
+
+/// The slopes (per pixel) over which Chrome goes from keeping a tone to reflecting it. A gentle
+/// ramp in an 8- or 16-bit document is a staircase of one-level steps: a step on its own stays
+/// below a quarter of a level, so its flat parts and its edges keep the same tone instead of
+/// making stripes. From one level per pixel a ramp reflects in full. 32-bit pixels are taken to
+/// have no such steps: only the rounding noise of a flat patch keeps its tone.
+fn chrome_gate(sample: SampleType) -> (f32, f32) {
+    let level = match sample {
+        SampleType::U8 => 1.0 / 255.0,
+        SampleType::U16 => 1.0 / 65535.0,
+        SampleType::F32 => return (0.0, 1e-6),
+    };
+    (level / 4.0, level)
+}
+
 /// Pixels an effect reads around an output pixel.
 pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
     // Stored values come from a project file unclamped; keep the arithmetic below inside i32.
@@ -634,7 +652,7 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         }
         F::BasRelief => gs(basrelief_sigma(e)) + 2,
         F::Charcoal => charcoal_radius(e).max(CHARCOAL_DETAIL) as i32,
-        F::Chrome => gs(1.0 + g("smoothness") * 0.4) + 2,
+        F::Chrome => gs(1.0 + g("smoothness") * 0.4) + 2 + CHROME_GATE_RADIUS as i32,
         F::ConteCrayon => gs(0.9),
         F::GraphicPen => (g("strokeLength") / 2.0) as i32 + 2,
         F::HalftonePattern => gs(halftone_cell(e) * 0.15),
@@ -1113,11 +1131,15 @@ fn changes_nothing(e: &GalleryEffect) -> bool {
 
 /// Runs a stack of effects over `out` (the source covers `out` grown by [`reach`]).
 pub(crate) fn run(effects: &[GalleryEffect], src: &Image, out: Rect, ctx: &Ctx) -> Vec<f32> {
-    run_with_extent(effects, src, out, ctx, src.rect)
+    run_with_extent_and_sample(effects, src, out, ctx, src.rect, SampleType::F32)
 }
 
 /// Runs a stack with the sampling extent used to repeat the image edges in `src`.
 pub(crate) fn run_with_extent(effects: &[GalleryEffect], src: &Image, out: Rect, ctx: &Ctx, extent: Rect) -> Vec<f32> {
+    run_with_extent_and_sample(effects, src, out, ctx, extent, SampleType::F32)
+}
+
+pub(crate) fn run_with_extent_and_sample(effects: &[GalleryEffect], src: &Image, out: Rect, ctx: &Ctx, extent: Rect, sample: SampleType) -> Vec<f32> {
     let n = src.ch;
     let r = src.rect;
     let (w, h) = (r.width() as usize, r.height() as usize);
@@ -1131,7 +1153,7 @@ pub(crate) fn run_with_extent(effects: &[GalleryEffect], src: &Image, out: Rect,
     let mut win = Win { r, w, h, c: src.data.chunks_exact(n).map(|px| rgb(rgba(ctx, px))).collect() };
     let hidden = hidden_mask(src, r, ctx);
     for e in &effects {
-        apply(e, &mut win, &hidden, ctx, extent);
+        apply(e, &mut win, &hidden, ctx, extent, sample);
     }
     finish(&win, src, out, ctx)
 }
@@ -1149,11 +1171,12 @@ pub(crate) struct Prepared {
     traced: Option<cutout::Traced>,
     rest: Vec<GalleryEffect>,
     dark_points: Vec<Option<(f32, f32)>>,
+    sample: SampleType,
 }
 
 impl Prepared {
     /// `None` for a stack with no global effect (it runs tile by tile as usual).
-    pub(crate) fn new(effects: &[GalleryEffect], src: &Image, ctx: &Ctx) -> Option<Prepared> {
+    pub(crate) fn new(effects: &[GalleryEffect], src: &Image, ctx: &Ctx, sample: SampleType) -> Option<Prepared> {
         // Held to the declared ranges once here (see `run`), so prepared values and tiles agree.
         let effects: Vec<GalleryEffect> = effects.iter().map(GalleryEffect::clamped).collect();
         let last_global = effects.iter().rposition(|e| matches!(e.filter, F::Cutout | F::DarkStrokes))?;
@@ -1182,7 +1205,7 @@ impl Prepared {
                         dark_strokes_stretch(&mut win.c, pts);
                     }
                 }
-                _ => apply(e, &mut win, &hidden, ctx, src.rect),
+                _ => apply(e, &mut win, &hidden, ctx, src.rect, sample),
             }
         }
         let start = last_cutout.map_or(0, |c| c + 1);
@@ -1190,6 +1213,7 @@ impl Prepared {
             traced,
             rest: effects.get(start..).unwrap_or_default().to_vec(),
             dark_points: all_dark_points.get(start..).unwrap_or_default().to_vec(),
+            sample,
         })
     }
 
@@ -1210,7 +1234,7 @@ impl Prepared {
             if e.filter == F::DarkStrokes {
                 apply_dark_strokes(e, &mut win, &hidden, *pts);
             } else {
-                apply(e, &mut win, &hidden, ctx, src.rect);
+                apply(e, &mut win, &hidden, ctx, src.rect, self.sample);
             }
         }
         finish(&win, src, out, ctx)
@@ -1235,7 +1259,7 @@ fn finish(win: &Win, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f32> {
 
 /// Applies one gallery effect to the working window in place. Each category handles its own
 /// filters and reports whether the effect was one of them.
-fn apply(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx, extent: Rect) {
+fn apply(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx, extent: Rect, sample: SampleType) {
     if e.filter == F::Watercolor {
         apply_watercolor(e, win, hidden);
         return;
@@ -1243,7 +1267,7 @@ fn apply(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx, extent: R
     let handled = apply_artistic(e, win, hidden, extent)
         || apply_brush_strokes(e, win, hidden)
         || apply_distort(e, win)
-        || apply_sketch(e, win, hidden, ctx)
+        || apply_sketch(e, win, hidden, ctx, sample)
         || apply_stylize_texture(e, win, hidden, ctx);
     debug_assert!(handled, "every gallery filter belongs to a category");
 }
@@ -2200,7 +2224,7 @@ const CHARCOAL_DETAIL: usize = 8;
 fn charcoal_radius(e: &GalleryEffect) -> usize {
     (e.get("charcoalThickness") * 1.5).round() as usize
 }
-fn apply_sketch(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) -> bool {
+fn apply_sketch(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx, sample: SampleType) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
     let (fg, bg) = (rgb(e.foreground), rgb(e.background));
@@ -2292,11 +2316,14 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) ->
             let mut fine: Vec<_> = win.c.iter().map(photocopy_tone).collect();
             let mut local = fine.clone();
             let mut wide = fine.clone();
-            // The broad slope determines where the surface reflects light. Its
-            // extra two pixels and the Sobel tap fit Chrome's existing reach.
+            // The broad slope determines where the surface reflects light. The further
+            // smoothing evens out the steps of a ramp; `effect_reach` covers all of it.
             blur1(&mut wide, w, h, 1.0 + sm * 0.4);
             box_blur_n(&mut wide, w, h, 1, 2);
-            let slope = grad_mag(&wide, w, h);
+            let mut smoothed = wide.clone();
+            box_blur_n(&mut smoothed, w, h, 1, CHROME_GATE_RADIUS);
+            let slope = grad_mag(&smoothed, w, h);
+            let (keeps, reflects) = chrome_gate(sample);
             let local_sigma = 0.7 + 0.03 * sm * sm;
             blur1(&mut local, w, h, local_sigma);
             let gain = 0.8 + 0.6 * detail;
@@ -2309,9 +2336,7 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) ->
                 // Both differences vanish on a ramp. Curvature lights one side
                 // of a border and shades the other, with finer rims at high Detail.
                 let v = 0.75 + gain * (wide[i] - local[i]) + ripple * (fine[i] - local[i]);
-                // Any real slope reflects at full strength, however shallow: only the
-                // rounding noise of a flat patch (far below one 8-bit step) keeps its tone.
-                let reflect = smoothstep(0.0, 1e-6, slope[i]);
+                let reflect = smoothstep(keeps, reflects, slope[i]);
                 win.c[i] = grey(local[i] + reflect * (clamp01(v) - local[i]));
             }
         }
