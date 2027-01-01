@@ -318,7 +318,8 @@ impl PreparedIris {
     }
 }
 
-/// Field Blur: blur amounts at pins, interpolated by inverse squared distance.
+/// Field Blur: blur amounts at pins, evenly from one to the other between two of them, else
+/// interpolated by inverse squared distance (#29872).
 pub(crate) fn field(src: &Image, out: Rect, ctx: &Ctx, pins: &[FieldPin]) -> Vec<f32> {
     let b = ctx.bounds;
     if pins.is_empty() {
@@ -327,15 +328,26 @@ pub(crate) fn field(src: &Image, out: Rect, ctx: &Ctx, pins: &[FieldPin]) -> Vec
     let smax = pins.iter().map(|p| sigma_of(p.blur)).fold(0.0, f32::max);
     let pts: Vec<(f32, f32, f32)> =
         pins.iter().map(|p| (b.x0 as f32 + p.x * b.width() as f32, b.y0 as f32 + p.y * b.height() as f32, sigma_of(p.blur))).collect();
-    variable_blur(src, out, ctx, smax, false, |x, y| {
-        let (mut ws, mut s) = (0.0f32, 0.0f32);
-        for &(px, py, sg) in &pts {
-            let w = 1.0 / ((x - px).powi(2) + (y - py).powi(2) + 1.0);
-            ws += w;
-            s += w * sg;
-        }
-        s / ws
-    })
+    variable_blur(src, out, ctx, smax, false, |x, y| field_sigma(&pts, x, y))
+}
+
+/// Field Blur's σ map: a linear ramp along the line through two pins, held beyond them (#29872).
+/// More pins were not measured; their σs are weighted by inverse squared distance.
+fn field_sigma(pts: &[(f32, f32, f32)], x: f32, y: f32) -> f32 {
+    if let [(ax, ay, a), (bx, by, b)] = pts {
+        let (dx, dy) = (bx - ax, by - ay);
+        let along = ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy);
+        // Two pins on the same spot have no line through them.
+        let along = if along.is_finite() { along.clamp(0.0, 1.0) } else { 0.5 };
+        return a + (b - a) * along;
+    }
+    let (mut ws, mut s) = (0.0f32, 0.0f32);
+    for &(px, py, sg) in pts {
+        let w = 1.0 / ((x - px).powi(2) + (y - py).powi(2) + 1.0);
+        ws += w;
+        s += w * sg;
+    }
+    s / ws
 }
 
 /// Spin Blur: content inside each ellipse is blurred along arcs about its
@@ -473,3 +485,6 @@ pub(crate) fn path(src: &Image, out: Rect, ctx: &Ctx, paths: &[BlurPath]) -> Vec
 
 #[cfg(test)]
 mod prepared_spin_tests;
+#[cfg(test)]
+#[path = "field_blur_two_pin_tests.rs"]
+mod field_blur_two_pin_tests;

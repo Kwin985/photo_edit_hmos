@@ -1606,6 +1606,8 @@ mod lens_blur_iris_tests;
 mod color_halftone_grid_origin_tests;
 #[cfg(test)]
 mod mezzotint_strokes_tests;
+#[cfg(test)]
+mod extrude_transparency_tests;
 /// The current upstream sampler through the identical source/selection/tile pipeline.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
