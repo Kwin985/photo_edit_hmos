@@ -1134,9 +1134,17 @@ impl<'a> FlatSource<'a> {
         let sample = csample(fmt.sample);
         // A Lab document keeps its pixels only for a format that stores Lab (TIFF); for the others it
         // goes through the sRGB composite, which flattens nothing when there is a single plain layer.
+        // A Multichannel document's ink composite is always rendered in sRGB (never through
+        // `doc.icc_profile` as an RGB space), so its flat RGB output must be tagged sRGB rather than
+        // carrying a CMYK, n-colour or unparsable document profile. A single plain layer can only
+        // skip the compositor when it is opaque and therefore covers the Multichannel ink backdrop.
         let single = single_layer(doc);
-        let native = single.filter(|_| fmt.mode != ColorMode::Lab || lab_target);
-        let mut icc = doc.icc_profile.as_ref().map(|i| i.to_vec());
+        let native = single.filter(|s| (fmt.mode != ColorMode::Lab || lab_target) && (doc.mode != ColorMode::Multichannel || opaque_surface(s, doc.bounds())));
+        let mut icc = if doc.mode == ColorMode::Multichannel {
+            Some(photocraft_cms::Builtin::Srgb.profile().to_bytes().to_vec())
+        } else {
+            doc.icc_profile.as_ref().map(|i| i.to_vec())
+        };
         if native.is_some() {
             return Ok(Self { doc, native, mode: fmt.mode, sample, inks: false, space: None, icc, rows: 0 });
         }
@@ -2290,3 +2298,6 @@ mod streamed_png_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod multichannel_flat_icc_tests;
