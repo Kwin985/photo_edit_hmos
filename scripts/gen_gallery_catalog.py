@@ -84,6 +84,8 @@ def parse_params(doc: str):
             out.append((key, 0, len(choices) - 1, 1, 0, choices))
         elif value == "bool":
             out.append((key, 0, 1, 1, 0, ["关", "开"]))
+        elif value.startswith("u32"):
+            pass  # seed 每次运行由 buildGalleryArgs 随机生成，不作为界面参数。
         elif "=" in value:
             rng, default = value.split("=", 1)
             lo, hi = rng.split("..", 1)
@@ -122,6 +124,7 @@ def main():
     lines.append("  label: string;")
     lines.append("  category: string;")
     lines.append("  params: GalleryParamDef[];")
+    lines.append("  drawsNewPattern: boolean;")
     lines.append("}")
     lines.append("")
     lines.append("function gp(key: string, label: string, min: number, max: number, step: number, value: number, choices: string[]): GalleryParamDef {")
@@ -129,8 +132,8 @@ def main():
     lines.append("  return p;")
     lines.append("}")
     lines.append("")
-    lines.append("function gdef(id: string, label: string, category: string, params: GalleryParamDef[]): GalleryPresetDef {")
-    lines.append("  const p: GalleryPresetDef = { id: id, label: label, category: category, params: params };")
+    lines.append("function gdef(id: string, label: string, category: string, params: GalleryParamDef[], drawsNewPattern: boolean): GalleryPresetDef {")
+    lines.append("  const p: GalleryPresetDef = { id: id, label: label, category: category, params: params, drawsNewPattern: drawsNewPattern };")
     lines.append("  return p;")
     lines.append("}")
     lines.append("")
@@ -147,7 +150,8 @@ def main():
             parts.append(
                 f"gp('{pkey}', '{label_key}', {lo}, {hi}, {step}, {default}, {ts_array(choices)})"
             )
-        lines.append(f"  gdef('{key}', '{label}', '{cat}', [{', '.join(parts)}]),")
+        draws = "true" if '"seed"' in doc else "false"
+        lines.append(f"  gdef('{key}', '{label}', '{cat}', [{', '.join(parts)}], {draws}),")
     lines.append("];")
     lines.append("")
     lines.append("/** 按 id 找预设；找不到回退到第一项。 */")
@@ -167,8 +171,9 @@ def main():
     lines.append("  return out;")
     lines.append("}")
     lines.append("")
-    lines.append("/** 生成带一层画廊特效的 filterGallery 参数 JSON（颜色走 GalleryEffect 默认）。 */")
-    lines.append("export function buildGalleryArgs(preset: GalleryPresetDef, values: Map<string, number>): string {")
+    lines.append("/** 生成带一层画廊特效的 filterGallery 参数 JSON（颜色走 GalleryEffect 默认）。")
+    lines.append(" * 随机图案滤镜（preset.drawsNewPattern）每次运行生成新 seed；seed 为 0 时保持旧图案。 */")
+    lines.append("export function buildGalleryArgs(preset: GalleryPresetDef, values: Map<string, number>, explicitSeed?: number): string {")
     lines.append("  const effectValues: Record<string, number> = {};")
     lines.append("  for (const param of preset.params) {")
     lines.append("    const stored: number | undefined = values.get(param.key);")
@@ -179,6 +184,10 @@ def main():
     lines.append("    'filter': preset.id, 'values': effectValues,")
     lines.append("    'foreground': [0, 0, 0, 1], 'background': [1, 1, 1, 1], 'color': [0, 0.62, 1, 1]")
     lines.append("  };")
+    lines.append("  if (preset.drawsNewPattern) {")
+    lines.append("    const drawn: number = Math.floor(Math.random() * 4294967295) + 1;")
+    lines.append("    effect['seed'] = explicitSeed === undefined ? drawn : explicitSeed;")
+    lines.append("  }")
     lines.append("  const payload: Record<string, Object> = { 'filter': 'filterGallery', 'effects': [effect] };")
     lines.append("  return JSON.stringify(payload);")
     lines.append("}")

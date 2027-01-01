@@ -48,6 +48,15 @@ interface CafParamsTest {
   samplingStrokes: CafStrokeTest[];
 }
 
+interface GalleryEffectArgsTest {
+  filter: string;
+  seed?: number;
+}
+
+interface GalleryArgsTest {
+  effects: GalleryEffectArgsTest[];
+}
+
 interface PuppetPinTest {
   src: number[];
   dst: number[];
@@ -1106,6 +1115,34 @@ export default function engineTest() {
       } finally {
         Engine.close(docId);
       }
+    });
+
+    it('galleryRandomPatternSeedControls', 0, async () => {
+      // 11 个 Sketch/Texture 滤镜每次运行带随机 seed；显式 seed（含 0）原样透传；其他滤镜不带 seed。
+      const patternIds: string[] = [];
+      for (const preset of GALLERY_PRESETS) {
+        if (preset.drawsNewPattern) {
+          patternIds.push(preset.id);
+        }
+        const fresh: GalleryArgsTest = JSON.parse(buildGalleryArgs(preset, new Map<string, number>())) as GalleryArgsTest;
+        const effect: GalleryEffectArgsTest = fresh.effects[0];
+        expect(effect.filter).assertEqual(preset.id);
+        if (preset.drawsNewPattern) {
+          const seed: number = effect.seed === undefined ? 0 : effect.seed;
+          expect(seed > 0 && seed <= 4294967295).assertTrue();
+          const fixed: GalleryArgsTest = JSON.parse(buildGalleryArgs(preset, new Map<string, number>(), 12345)) as GalleryArgsTest;
+          expect(fixed.effects[0].seed).assertEqual(12345);
+          const legacy: GalleryArgsTest = JSON.parse(buildGalleryArgs(preset, new Map<string, number>(), 0)) as GalleryArgsTest;
+          expect(legacy.effects[0].seed).assertEqual(0);
+        } else {
+          expect(effect.seed === undefined).assertTrue();
+        }
+      }
+      expect(patternIds.length).assertEqual(11);
+      expect(patternIds.indexOf('chalkCharcoal') >= 0).assertTrue();
+      expect(patternIds.indexOf('grain') >= 0).assertTrue();
+      expect(patternIds.indexOf('stainedGlass') >= 0).assertTrue();
+      expect(patternIds.indexOf('sponge') < 0).assertTrue();
     });
   });
 }

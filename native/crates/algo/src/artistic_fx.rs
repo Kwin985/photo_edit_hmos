@@ -1325,8 +1325,8 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, ctx: &Ctx) -> bool {
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
                 let l = lum(&win.c[i]);
-                let cn = strokes(x, y, (1, 1), 9.0, 0.9, 121) - 0.5;
-                let kn = strokes(x, y, (1, -1), 9.0, 0.9, 122) - 0.5;
+                let cn = strokes(x, y, (1, 1), 9.0, 0.9, e.noise(121)) - 0.5;
+                let kn = strokes(x, y, (1, -1), 9.0, 0.9, e.noise(122)) - 0.5;
                 let cc = smoothstep(0.25, 0.6, (1.0 - l) * (0.4 + ca * 1.2) + cn * (0.6 + pr * 0.4) - 0.15);
                 let kc = smoothstep(0.25, 0.6, l * (0.4 + ch * 1.2) + kn * (0.6 + pr * 0.4) - 0.15);
                 win.c[i] = mix(mix(mid, fg, cc), bg, kc * (1.0 - cc));
@@ -1374,7 +1374,7 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, ctx: &Ctx) -> bool {
             let mut n: Vec<f32> = (0..win.c.len())
                 .map(|i| {
                     let (x, y) = win.xy(i);
-                    hash01(x, y, 0, 151)
+                    hash01(x, y, 0, e.noise(151))
                 })
                 .collect();
             line_blur(&mut n, 1, w, h, direction(e.choice("strokeDirection")), r);
@@ -1438,7 +1438,7 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, ctx: &Ctx) -> bool {
             let (gx, gy) = sobel(&m, w, h);
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let n = (hash01(x, y, 0, 161) - 0.5) * gr * 0.3;
+                let n = (hash01(x, y, 0, e.noise(161)) - 0.5) * gr * 0.3;
                 let f = shade(gx[i], gy[i], light_dir("topLeft"), rel * 6.0).clamp(0.0, 2.0);
                 win.c[i] = map(mix(fg, bg, m[i]), |v| (v + n) * f);
             }
@@ -1473,7 +1473,7 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, ctx: &Ctx) -> bool {
             let paper = mix(bg, fg, bl * 0.6);
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let n = 0.5 * hash01(x, y, 0, 171) + 0.5 * vnoise(x as f32 / 1.8, y as f32 / 1.8, 172);
+                let n = 0.5 * hash01(x, y, 0, e.noise(171)) + 0.5 * vnoise(x as f32 / 1.8, y as f32 / 1.8, e.noise(172));
                 let t = (1.0 - lum(&win.c[i])) + (n - 0.5) * (0.4 + den * 1.2);
                 win.c[i] = mix(paper, ink_c, smoothstep(0.45, 0.55, t));
             }
@@ -1503,7 +1503,7 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, ctx: &Ctx) -> bool {
             };
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let raw_n = 0.65 * fbm(x as f32 * 0.45, y as f32 * 0.45, 181) + 0.35 * hash01(x, y, 0, 182);
+                let raw_n = 0.65 * fbm(x as f32 * 0.45, y as f32 * 0.45, e.noise(181)) + 0.35 * hash01(x, y, 0, e.noise(182));
                 let n = clamp01((raw_n - 0.5) * 1.65 + 0.5);
                 win.c[i] = mix(bg, fg, smoothstep(lo, hi, m[i] - n * amp));
             }
@@ -1516,7 +1516,7 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, ctx: &Ctx) -> bool {
             line_blur3(&mut win.c, w, h, (0, 1), r);
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let fib = strokes(x, y, (1, 0), fl, 1.0, 191).max(strokes(x, y, (0, 1), fl, 1.0, 192));
+                let fib = strokes(x, y, (1, 0), fl, 1.0, e.noise(191)).max(strokes(x, y, (0, 1), fl, 1.0, e.noise(192)));
                 win.c[i] = map(win.c[i], |v| (v * (0.85 + 0.25 * fib) - 0.5) * (co * 1.6 + 0.2) + 0.5 + (br - 0.5) * 0.8);
             }
         }
@@ -1576,7 +1576,7 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
             let cell = sp * 1.3 + 1.0;
             let width = 0.8 + dep * 0.8;
             let crack = |x: f32, y: f32| {
-                let (d1, d2, _) = voronoi(x, y, cell, 201);
+                let (d1, d2, _) = voronoi(x, y, cell, e.noise(201));
                 1.0 - smoothstep(0.0, width, d2 - d1)
             };
             for i in 0..win.c.len() {
@@ -1593,30 +1593,35 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
             let ty = e.choice("grainType");
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let hc = |c: u32| hash01(x, y, c, 211) - 0.5;
+                let hc = |c: u32| hash01(x, y, c, e.noise(211)) - 0.5;
                 let p = win.c[i];
                 let q = match ty {
                     "soft" => [p[0] + hc(0) * it * 0.4, p[1] + hc(1) * it * 0.4, p[2] + hc(2) * it * 0.4],
                     "sprinkles" => {
-                        if hash01(x, y, 3, 211) < it * 0.15 {
+                        if hash01(x, y, 3, e.noise(211)) < it * 0.15 {
                             bg
                         } else {
                             p
                         }
                     }
-                    "clumped" => map(p, |v| v + (vnoise(x as f32 / 2.0, y as f32 / 2.0, 212) - 0.5) * it * 1.2),
+                    "clumped" => map(p, |v| v + (vnoise(x as f32 / 2.0, y as f32 / 2.0, e.noise(212)) - 0.5) * it * 1.2),
                     "contrasty" => map(p, |v| (v - 0.5) * (1.0 + it * 2.0) + 0.5 + hc(4) * it * 0.5),
                     "enlarged" => {
                         let (fx, fy) = (x as f32 / 3.0, y as f32 / 3.0);
-                        [p[0] + (vnoise(fx, fy, 213) - 0.5) * it, p[1] + (vnoise(fx, fy, 214) - 0.5) * it, p[2] + (vnoise(fx, fy, 215) - 0.5) * it]
+                        [
+                            p[0] + (vnoise(fx, fy, e.noise(213)) - 0.5) * it,
+                            p[1] + (vnoise(fx, fy, e.noise(214)) - 0.5) * it,
+                            p[2] + (vnoise(fx, fy, e.noise(215)) - 0.5) * it,
+                        ]
                     }
                     "stippled" => {
-                        let st = if lum(&p) > hash01(x, y, 5, 211) { bg } else { fg };
+                        let st = if lum(&p) > hash01(x, y, 5, e.noise(211)) { bg } else { fg };
                         mix(p, st, 0.3 + it * 0.7)
                     }
-                    "horizontal" => map(p, |v| v + (vnoise(x as f32 / 25.0, y as f32, 216) - 0.5) * it),
-                    "vertical" => map(p, |v| v + (vnoise(x as f32, y as f32 / 25.0, 217) - 0.5) * it),
+                    "horizontal" => map(p, |v| v + (vnoise(x as f32 / 25.0, y as f32, e.noise(216)) - 0.5) * it),
+                    "vertical" => map(p, |v| v + (vnoise(x as f32, y as f32 / 25.0, e.noise(217)) - 0.5) * it),
                     "speckle" => {
+                        // The one type that stays the same on every run (#28862).
                         if hash01(x, y, 6, 211) < it * 0.1 {
                             mix(p, fg, 0.85)
                         } else {
@@ -1631,8 +1636,8 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
         F::MosaicTiles => {
             let (ts, gw, lg) = (g("tileSize"), g("groutWidth"), g("lightenGrout") / 10.0);
             let edge = |x: f32, y: f32| {
-                let jx = x + (vnoise(x / ts * 0.7, y / ts * 0.7, 221) - 0.5) * ts * 0.3;
-                let jy = y + (vnoise(x / ts * 0.7, y / ts * 0.7, 222) - 0.5) * ts * 0.3;
+                let jx = x + (vnoise(x / ts * 0.7, y / ts * 0.7, e.noise(221)) - 0.5) * ts * 0.3;
+                let jy = y + (vnoise(x / ts * 0.7, y / ts * 0.7, e.noise(222)) - 0.5) * ts * 0.3;
                 let (u, v) = (jx.rem_euclid(ts), jy.rem_euclid(ts));
                 u.min(ts - u).min(v.min(ts - v))
             };
@@ -1656,7 +1661,7 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
                 let (bx, by) = ((x / size).floor() as i32, (y / size).floor() as i32);
                 let (u, v) = (x.rem_euclid(size), y.rem_euclid(size));
                 let bevel = smoothstep(0.0, 1.5, u.min(size - u).min(v.min(size - v)));
-                hash01(bx, by, 0, 231) * bevel
+                hash01(bx, by, 0, e.noise(231)) * bevel
             };
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
@@ -1678,7 +1683,7 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
                 let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let (d1, d2, p) = voronoi(fx, fy, cell, 241);
+                let (d1, d2, p) = voronoi(fx, fy, cell, e.noise(241));
                 let border = smoothstep(bt * 0.5 + 0.6, bt * 0.5 - 0.4, (d2 - d1) * 0.5);
                 let dn = (((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() / half).min(1.0);
                 let col = map(src.at(p.0 as i32, p.1 as i32), |v| v * (1.0 + li * 0.6 * (1.0 - dn)));

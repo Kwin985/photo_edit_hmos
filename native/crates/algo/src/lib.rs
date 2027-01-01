@@ -1658,6 +1658,8 @@ mod minimum_32_bit_tests;
 mod filter_gallery_sprayed_strokes_tests;
 #[cfg(test)]
 mod filter_gallery_ocean_ripple_magnitude_tests;
+#[cfg(test)]
+mod filter_gallery_seed_random_pattern_tests;
 /// The current upstream sampler through the identical source/selection/tile pipeline.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]

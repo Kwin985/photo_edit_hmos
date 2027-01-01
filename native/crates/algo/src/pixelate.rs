@@ -6,6 +6,8 @@
 use photocraft_geom::Rect;
 
 pub(crate) mod cells;
+#[cfg(test)]
+mod crystallize_antialias_tests;
 mod facet;
 #[cfg(test)]
 mod reference;
@@ -121,20 +123,18 @@ pub(crate) fn color_halftone(src: &Image, out: Rect, ctx: &Ctx, max_radius: f32,
     res
 }
 
+fn crystallize_spacing(cell_size: f32) -> f32 {
+    (cell_size * 0.7).max(2.0)
+}
+
 /// Crystallize: Voronoi cells around jittered points, each filled with the colour at its
-/// point, as Photoshop's are: cells stay solid, so a black-and-white image (a layer mask
-/// being distressed) keeps hard edges and its weight instead of greying where cells straddle
-/// an edge. A cell whose point falls outside the image takes the (premultiplied) average
-/// colour of its pixels.
+/// point and anti-aliased across a 1 px band along cell borders. A point outside the image
+/// takes the colour of the nearest pixel inside it.
 fn crystallize_direct(src: &Image, out: Rect, ctx: &Ctx, cell_size: f32, seed: u32) -> Vec<f32> {
     let n = src.ch;
-    let cell = cell_size.max(2.0);
+    let cell = crystallize_spacing(cell_size);
     let b = ctx.bounds;
     let origin = (b.x0 as f32, b.y0 as f32);
-    // Cells whose territory can reach `out`, and the window holding all their pixels.
-    let c0 = (((out.x0 - b.x0) as f32 / cell).floor() as i32 - 2, ((out.y0 - b.y0) as f32 / cell).floor() as i32 - 2);
-    let c1 = (((out.x1 - b.x0) as f32 / cell).floor() as i32 + 2, ((out.y1 - b.y0) as f32 / cell).floor() as i32 + 2);
-    let (gw, gh) = ((c1.0 - c0.0 + 1) as usize, (c1.1 - c0.1 + 1) as usize);
     let owner = |x: i32, y: i32| -> (i32, i32) {
         let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
         let (cx, cy) = (((fx - origin.0) / cell).floor() as i32, ((fy - origin.1) / cell).floor() as i32);
@@ -150,62 +150,59 @@ fn crystallize_direct(src: &Image, out: Rect, ctx: &Ctx, cell_size: f32, seed: u
         }
         best.1
     };
-    let mut acc = vec![0.0f32; gw * gh * (n + 1)];
-    let win = Rect::new(
-        b.x0 + (c0.0 as f32 * cell).floor() as i32,
-        b.y0 + (c0.1 as f32 * cell).floor() as i32,
-        b.x0 + ((c1.0 + 1) as f32 * cell).ceil() as i32,
-        b.y0 + ((c1.1 + 1) as f32 * cell).ceil() as i32,
-    )
-    .intersect(&src.rect)
-    .intersect(&b);
-    let mut owners = vec![(0i32, 0i32); out.width() as usize * out.height() as usize];
-    for y in win.y0..win.y1 {
-        for x in win.x0..win.x1 {
-            let (cx, cy) = owner(x, y);
-            if out.contains(x, y) {
-                owners[((y - out.y0) as usize) * out.width() as usize + (x - out.x0) as usize] = (cx, cy);
-            }
-            if cx < c0.0 || cy < c0.1 || cx > c1.0 || cy > c1.1 {
-                continue;
-            }
-            let k = ((cy - c0.1) as usize * gw + (cx - c0.0) as usize) * (n + 1);
-            let a = if ctx.alpha { src.get(x, y, n - 1) } else { 1.0 };
-            for c in 0..n {
-                let s = src.get(x, y, c);
-                acc[k + c] += if ctx.alpha && c < n - 1 { s * a } else { s };
-            }
-            acc[k + n] += 1.0;
+    let cell_color = |cx: i32, cy: i32, dst: &mut [f32; MAXC]| -> bool {
+        let (sx, sy) = cell_point(cx, cy, cell, seed, origin);
+        let (sx, sy) = cells::onto(b, sx.floor() as i32, sy.floor() as i32);
+        if !src.rect.contains(sx, sy) {
+            return false;
         }
-    }
-    // Pixels of `out` outside the bounds keep their own value; resolve owners for any missed.
+        for (c, v) in dst.iter_mut().enumerate().take(n) {
+            *v = src.get(sx, sy, c);
+        }
+        true
+    };
+    // Pixels of `out` outside the bounds keep their own value.
     let mut res = src.crop(out);
     for (i, px) in res.chunks_exact_mut(n).enumerate() {
         let (x, y) = xy(out, i);
         if !b.contains(x, y) {
             continue;
         }
-        let (cx, cy) = if win.contains(x, y) { owners[i] } else { owner(x, y) };
-        let (sx, sy) = cell_point(cx, cy, cell, seed, origin);
-        let (sx, sy) = (sx.floor() as i32, sy.floor() as i32);
-        if src.rect.contains(sx, sy) && b.contains(sx, sy) {
-            for (c, v) in px.iter_mut().enumerate() {
-                *v = src.get(sx, sy, c);
+        let (cx, cy) = owner(x, y);
+        let mut c1 = [0.0f32; MAXC];
+        if !cell_color(cx, cy, &mut c1) {
+            continue;
+        }
+        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+        let (p1x, p1y) = cell_point(cx, cy, cell, seed, origin);
+        let d1 = (p1x - fx).powi(2) + (p1y - fy).powi(2);
+        let (bx, by) = (((fx - origin.0) / cell).floor() as i32, ((fy - origin.1) / cell).floor() as i32);
+        let mut best_h = 0.5f32;
+        let mut other: Option<(i32, i32)> = None;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (ox, oy) = (bx + dx, by + dy);
+                if (ox, oy) == (cx, cy) {
+                    continue;
+                }
+                let (qx, qy) = cell_point(ox, oy, cell, seed, origin);
+                let d2 = (qx - fx).powi(2) + (qy - fy).powi(2);
+                let h = cells::bisector_distance((p1x, p1y), (qx, qy), d1, d2);
+                if h < best_h {
+                    best_h = h;
+                    other = Some((ox, oy));
+                }
             }
-            continue;
         }
-        if cx < c0.0 || cy < c0.1 || cx > c1.0 || cy > c1.1 {
-            continue;
+        let weight = if other.is_some() { (0.5 - best_h).clamp(0.0, 0.5) } else { 0.0 };
+        if weight > 0.0 && let Some((ox, oy)) = other {
+            let mut c2 = [0.0f32; MAXC];
+            if cell_color(ox, oy, &mut c2) {
+                cells::mix_cells(px, &c1[..n], &c2[..n], weight, ctx.alpha);
+                continue;
+            }
         }
-        let k = ((cy - c0.1) as usize * gw + (cx - c0.0) as usize) * (n + 1);
-        let cnt = acc[k + n];
-        if cnt <= 0.0 {
-            continue;
-        }
-        for c in 0..n {
-            px[c] = acc[k + c] / cnt;
-        }
-        crate::fxutil::unpremul_px(px, ctx.alpha);
+        px.copy_from_slice(&c1[..n]);
     }
     res
 }
