@@ -102,29 +102,11 @@ fn extrude_direct(src: &Image, out: Rect, ctx: &Ctx, spec: &ExtrudeSpec) -> Vec<
     let mut res = src.crop(out);
     let cell_rect = |gx: i32, gy: i32| Rect::new(b.x0 + gx * cs, b.y0 + gy * cs, b.x0 + (gx + 1) * cs, b.y0 + (gy + 1) * cs);
     let incomplete = |r: &Rect| r.intersect(&b) != *r;
-    // Average colour and height of a cell (cached for the last cell queried per pixel row).
+    // Average colour and height of a cell (cached per row, or for the whole call from 16 px cells up).
     let cell_info = |gx: i32, gy: i32| -> ([f32; MAXC], f32) {
         let r = cell_rect(gx, gy).intersect(&b);
-        let mut acc = [0.0f32; MAXC];
-        let mut cnt = 0.0;
         // Sparse sampling keeps big cells cheap; the average only colours faces.
-        let step = (cs / 8).max(1);
-        let mut yy = r.y0;
-        while yy < r.y1 {
-            let mut xx = r.x0;
-            while xx < r.x1 {
-                extrude::add_sample(src, ctx, xx, yy, &mut acc);
-                cnt += 1.0;
-                xx += step;
-            }
-            yy += step;
-        }
-        if cnt > 0.0 {
-            for v in acc.iter_mut().take(n) {
-                *v /= cnt;
-            }
-        }
-        crate::fxutil::unpremul_px(&mut acc[..n], ctx.alpha);
+        let acc = extrude::cell_average(src, ctx, r, cs);
         let h = if spec.level_based { luma(ctx, &acc[..n]).clamp(0.0, 1.0) } else { hash01(gx, gy, 21, spec.seed) };
         (acc, h)
     };
@@ -135,28 +117,21 @@ fn extrude_direct(src: &Image, out: Rect, ctx: &Ctx, spec: &ExtrudeSpec) -> Vec<
             px[c] = if sub { 1.0 - (1.0 - col[c]) * k } else { col[c] * k }.clamp(0.0, 1.0);
         }
     };
-    type CellInfo = ((i32, i32), ([f32; MAXC], f32));
-    let mut cache: Vec<CellInfo> = Vec::with_capacity(32);
+    // From 16 px up the average samples sparsely and may rescan the whole cell (see `cell_average`), which is too
+    // costly to repeat on every pixel row: those cells are kept for the whole call. Smaller cells are cheap and
+    // only kept for the current row.
+    let keep_all = cs >= 16;
+    let mut cache: std::collections::HashMap<(i32, i32), ([f32; MAXC], f32)> = std::collections::HashMap::new();
     let w = out.width() as usize;
     for (i, px) in res.chunks_exact_mut(n).enumerate() {
         let (x, y) = (out.x0 + (i % w) as i32, out.y0 + (i / w) as i32);
         if !b.contains(x, y) {
             continue;
         }
-        if i % w == 0 {
+        if i % w == 0 && !keep_all {
             cache.clear();
         }
-        let mut info = |gx: i32, gy: i32| -> ([f32; MAXC], f32) {
-            if let Some((_, v)) = cache.iter().find(|(k, _)| *k == (gx, gy)) {
-                return *v;
-            }
-            let v = cell_info(gx, gy);
-            if cache.len() >= 64 {
-                cache.remove(0);
-            }
-            cache.push(((gx, gy), v));
-            v
-        };
+        let mut info = |gx: i32, gy: i32| -> ([f32; MAXC], f32) { *cache.entry((gx, gy)).or_insert_with(|| cell_info(gx, gy)) };
         let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
         let (gx, gy) = ((x - b.x0).div_euclid(cs), (y - b.y0).div_euclid(cs));
         match spec.kind {

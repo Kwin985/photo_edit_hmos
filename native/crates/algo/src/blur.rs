@@ -448,7 +448,7 @@ pub(crate) fn boxed(src: &Image, out: Rect, ctx: &Ctx, radius: f32) -> Vec<f32> 
     }
 }
 
-fn average_samples(src: &Image, out: Rect, ctx: &Ctx, offsets: impl Fn(f32, f32, &mut Vec<(f32, f32)>) + Sync) -> Vec<f32> {
+fn average_samples(src: &Image, out: Rect, ctx: &Ctx, (edge, area): (Edge, Rect), offsets: impl Fn(f32, f32, &mut Vec<(f32, f32)>) + Sync) -> Vec<f32> {
     let n = src.ch;
     let (ow, oh) = (out.width() as usize, out.height() as usize);
     let mut res = vec![0.0; ow * oh * n];
@@ -467,7 +467,7 @@ fn average_samples(src: &Image, out: Rect, ctx: &Ctx, offsets: impl Fn(f32, f32,
                 *a = 0.0;
             }
             for &(sx, sy) in &pts {
-                src.sample(sx, sy, Edge::Transparent, src.rect, ctx.alpha, &mut tmp);
+                src.sample(sx, sy, edge, area, ctx.alpha, &mut tmp);
                 // Accumulate premultiplied.
                 let a = if ctx.alpha { tmp[n - 1] } else { 1.0 };
                 for c in 0..n {
@@ -601,11 +601,27 @@ fn zoom_scale(span: f32, i: usize, n: usize) -> f32 {
     1.0 + (i as f32 / n as f32 - 0.5) * span
 }
 
+/// One coordinate of a Zoom sample: `center + offset * scale`. Scales above 1 can push the
+/// product of an extreme finite centre's offset past `f32::MAX`; that case is recomputed in `f64`
+/// (the true position is in range, as the scale is within 0.8..=1.2) so the sample isn't lost.
+/// Ordinary coordinates keep the plain `f32` result.
+#[inline]
+fn zoom_coord(center: f32, offset: f32, scale: f32) -> f32 {
+    let p = center + offset * scale;
+    if p.is_finite() || !center.is_finite() || !offset.is_finite() || !scale.is_finite() {
+        return p;
+    }
+    (f64::from(center) + f64::from(offset) * f64::from(scale)).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+}
+
 pub(crate) fn radial(src: &Image, out: Rect, ctx: &Ctx, amount: f32, method: RadialMethod, quality: RadialQuality, center: (f32, f32)) -> Vec<f32> {
     let b = ctx.bounds;
     let (cx, cy) = (b.x0 as f32 + b.width() as f32 * center.0, b.y0 as f32 + b.height() as f32 * center.1);
     let amount = amount.clamp(0.0, 100.0);
-    average_samples(src, out, ctx, |x, y, pts| {
+    // Samples past the frame repeat its edge pixels, as Photoshop's do: a Spin arc leaves the
+    // canvas near its corners, and reading transparency there faded an opaque layer's corners
+    // (#10542).
+    average_samples(src, out, ctx, (Edge::Repeat, ctx.bounds), |x, y, pts| {
         let (dx, dy) = (x - cx, y - cy);
         let r = (dx * dx + dy * dy).sqrt();
         match method {
@@ -624,7 +640,7 @@ pub(crate) fn radial(src: &Image, out: Rect, ctx: &Ctx, amount: f32, method: Rad
                 let n = radial_intervals(span * r, quality);
                 for i in 0..=n {
                     let k = zoom_scale(span, i, n);
-                    pts.push((cx + dx * k, cy + dy * k));
+                    pts.push((zoom_coord(cx, dx, k), zoom_coord(cy, dy, k)));
                 }
             }
         }
