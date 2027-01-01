@@ -10,7 +10,7 @@
 //!   tangential `p1, p2` terms. Photoshop's *Remove Distortion* slider adds to `k1`
 //!   (positive values correct barrel distortion).
 //! * **Chromatic aberration** (lateral): the red and blue planes are scaled radially about the
-//!   centre relative to green (*Fix Red/Cyan Fringe*, *Fix Blue/Yellow Fringe*).
+//!   centre relative to green (*Fix Red/Cyan Fringe*, *Fix Green/Magenta Fringe*, *Fix Blue/Yellow Fringe*).
 //! * **Vignetting**: the lens profile's `1 + v1·r² + v2·r⁴ + v3·r⁶` falloff is divided out, then
 //!   the *Vignette Amount / Midpoint* sliders apply an exposure change ramping in from the
 //!   midpoint.
@@ -97,6 +97,8 @@ pub struct LensCorrection {
     pub distortion: f64,
     /// Fix Red/Cyan Fringe −100..=100.
     pub red_cyan: f64,
+    /// Fix Green/Magenta Fringe −100..=100.
+    pub green_magenta: f64,
     /// Fix Blue/Yellow Fringe −100..=100.
     pub blue_yellow: f64,
     /// Vignette Amount −100..=100 (positive lightens the corners).
@@ -123,6 +125,7 @@ impl Default for LensCorrection {
             correct_ca: true,
             distortion: 0.0,
             red_cyan: 0.0,
+            green_magenta: 0.0,
             blue_yellow: 0.0,
             vignette_amount: 0.0,
             vignette_midpoint: 50.0,
@@ -184,8 +187,8 @@ impl LensMap {
             k2: pk2,
             p1: pp1,
             p2: pp2,
-            ca_r: if lc.correct_ca { prof.ca_red } else { 0.0 } - lc.red_cyan * 4e-5,
-            ca_b: if lc.correct_ca { prof.ca_blue } else { 0.0 } - lc.blue_yellow * 4e-5,
+            ca_r: if lc.correct_ca { prof.ca_red } else { 0.0 } - (lc.red_cyan - lc.green_magenta) * 4e-5,
+            ca_b: if lc.correct_ca { prof.ca_blue } else { 0.0 } - (lc.blue_yellow - lc.green_magenta) * 4e-5,
             vig_profile: if lc.correct_vignette { prof.vignette } else { [0.0; 3] },
             vig_amount: lc.vignette_amount / 100.0,
             vig_mid: lc.vignette_midpoint.clamp(0.0, 100.0) / 100.0,
@@ -232,11 +235,15 @@ pub fn auto_scale(lc: &LensCorrection, frame: Rect) -> f64 {
     let covers = |scale: f64| {
         let m = LensMap::new(&LensCorrection { scale, ..lc.clone() }, frame);
         let (x0, y0, x1, y1) = (frame.x0 as f64, frame.y0 as f64, frame.x1 as f64, frame.y1 as f64);
+        let inside = |p: [f64; 2]| p[0] >= x0 - 0.5 && p[0] <= x1 + 0.5 && p[1] >= y0 - 0.5 && p[1] <= y1 + 0.5;
+        // Keep the profile-only scale based on green. Manual fringe adjustments can pull a colour
+        // channel inside the border, so check all three planes when the offsets do not cancel.
+        let manual_fringe = lc.red_cyan != lc.green_magenta || lc.blue_yellow != lc.green_magenta;
         (0..=40).all(|i| {
             let t = i as f64 / 40.0;
             [(x0 + t * (x1 - x0), y0), (x0 + t * (x1 - x0), y1), (x0, y0 + t * (y1 - y0)), (x1, y0 + t * (y1 - y0))]
                 .iter()
-                .all(|&(x, y)| m.sample(x, y).is_some_and(|s| s.p[0] >= x0 - 0.5 && s.p[0] <= x1 + 0.5 && s.p[1] >= y0 - 0.5 && s.p[1] <= y1 + 0.5))
+                .all(|&(x, y)| m.sample(x, y).is_some_and(|s| inside(s.p) && (!manual_fringe || (inside(s.pr) && inside(s.pb)))))
         })
     };
     if covers(lc.scale) {
@@ -566,6 +573,45 @@ mod tests {
         s.fill_rect(Rect::new(0, 0, 40, 40), &[0.5, 0.5, 0.5, 0.5]);
         let out = correct(&s, Rect::new(0, 0, 40, 40), &LensCorrection { vignette_amount: 100.0, edge: EdgeMode::Extension, ..Default::default() });
         assert!(out.pixel(0, 0)[0] < 0.4 && (out.pixel(20, 20)[0] - 0.5).abs() < 0.02, "{:?}", out.pixel(0, 0));
+    }
+
+    #[test]
+    fn green_magenta_fringe_shifts_red_and_blue_together() {
+        let frame = Rect::new(0, 0, 300, 200);
+        let base = LensMap::new(&LensCorrection::default(), frame).sample(10.0, 10.0).unwrap();
+        // Positive Green/Magenta moves both red and blue away from the optical centre.
+        let gm = LensMap::new(&LensCorrection { green_magenta: 50.0, ..Default::default() }, frame).sample(10.0, 10.0).unwrap();
+        assert_eq!(gm.p, base.p);
+        assert!(gm.pr[0] < base.pr[0] && gm.pr[1] < base.pr[1]);
+        assert!(gm.pb[0] < base.pb[0] && gm.pb[1] < base.pb[1]);
+        // Equal sliders cancel on both planes.
+        let equal = LensMap::new(
+            &LensCorrection { red_cyan: 50.0, green_magenta: 50.0, blue_yellow: 50.0, ..Default::default() },
+            frame,
+        )
+        .sample(10.0, 10.0)
+        .unwrap();
+        assert_eq!(equal.pr, base.pr);
+        assert_eq!(equal.pb, base.pb);
+        // Green/Magenta composes with the red/blue controls in opposite directions.
+        let red = LensMap::new(&LensCorrection { red_cyan: 100.0, ..Default::default() }, frame).sample(10.0, 10.0).unwrap();
+        let gm_neg = LensMap::new(&LensCorrection { green_magenta: -100.0, ..Default::default() }, frame).sample(10.0, 10.0).unwrap();
+        assert!((red.pr[0] - gm_neg.pr[0]).abs() < 1e-9 && (red.pr[1] - gm_neg.pr[1]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn green_magenta_auto_scale_checks_all_three_planes() {
+        let frame = Rect::new(0, 0, 300, 200);
+        let profile = LensProfile { name: "CA test".into(), ca_red: 0.02, ca_blue: -0.02, ..Default::default() };
+        let base = LensCorrection { profile: Some(profile.clone()), ..Default::default() };
+        let base_scale = auto_scale(&base, frame);
+        assert_eq!(base_scale, 100.0, "profile-only Auto Scale stays based on green");
+        for v in [50.0, -50.0] {
+            let equal = LensCorrection { profile: Some(profile.clone()), red_cyan: v, green_magenta: v, blue_yellow: v, ..Default::default() };
+            assert_eq!(auto_scale(&equal, frame), base_scale, "equal sliders {v}");
+        }
+        let non_zero = LensCorrection { profile: Some(profile), green_magenta: -100.0, ..Default::default() };
+        assert!(auto_scale(&non_zero, frame) > base_scale);
     }
 }
 

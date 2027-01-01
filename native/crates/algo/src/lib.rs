@@ -1661,6 +1661,14 @@ mod filter_gallery_sumi_e_ink_tests;
 #[cfg(test)]
 mod filter_gallery_chrome_tests;
 #[cfg(test)]
+mod artistic_neon_glow_tests;
+#[cfg(test)]
+mod filter_gallery_charcoal_tests;
+#[cfg(test)]
+mod filter_gallery_reticulation_tests;
+#[cfg(test)]
+mod filter_gallery_grain_clumped_tests;
+#[cfg(test)]
 mod filter_gallery_displacement_colors_tests;
 #[cfg(test)]
 mod filter_gallery_crosshatch_lines_tests;

@@ -576,6 +576,22 @@ fn pencil_radius(e: &GalleryEffect) -> usize {
     (e.get("pencilWidth").powi(2) / 8.0).round().max(1.0) as usize
 }
 
+fn neon_glow_black_on_white(e: &GalleryEffect) -> bool {
+    rgb(e.foreground) == [0.0; 3] && rgb(e.background) == [1.0; 3]
+}
+
+/// The blur used by both the tile halo and the Neon Glow renderer.
+fn neon_glow_sigma(size: f32, black_on_white: bool) -> f32 {
+    let size = size.abs();
+    if !black_on_white {
+        size * 0.6 + 0.5
+    } else if size < 0.5 {
+        0.0
+    } else {
+        size * 1.15 + 2.0
+    }
+}
+
 /// Pixels an effect reads around an output pixel.
 pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
     // Stored values come from a project file unclamped; keep the arithmetic below inside i32.
@@ -588,11 +604,16 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         F::Cutout => 0,
         F::DryBrush | F::Fresco => kuwahara_reach(1 + g("brushSize") as usize) + gs(1.0) + 2,
         F::Grain if grain_streaks(e) => gs(STREAK_SIGMA),
-        F::FilmGrain | F::DiffuseGlow | F::ChalkCharcoal | F::Reticulation | F::Grain | F::MosaicTiles | F::Texturizer => 0,
+        F::Grain if e.choice("grainType") == "enlarged" => 2,
+        F::FilmGrain | F::DiffuseGlow | F::ChalkCharcoal | F::Grain | F::MosaicTiles | F::Texturizer => 0,
+        // Twice: the blur reads hidden pixels within its radius, which take their colour from up to that far further.
+        F::Reticulation => 2 * gs(1.3) + 2,
         F::RoughPastels if g("relief") == 0.0 => 0,
         // Half a diagonal stroke, its stagger and the bilinear tap.
         F::RoughPastels => (g("strokeLength") * 0.5).round() as i32 + (1.0 + g("strokeDetail") * 0.5).ceil() as i32 + 1,
-        F::NeonGlow => gs(g("glowSize").abs() * 0.6 + 0.5),
+        // Black on white at Glow Brightness 0 is solid Foreground and reads no neighbour.
+        F::NeonGlow if neon_glow_black_on_white(e) && g("glowBrightness") <= 0.0 => 0,
+        F::NeonGlow => gs(neon_glow_sigma(g("glowSize"), neon_glow_black_on_white(e))),
         // The last gs(1.5): hidden pixels take their colour from up to one blur further.
         F::PaintDaubs => daubs_radius(e) as i32 + gs(0.8) + 2 * gs(1.5),
         F::PaletteKnife => kuwahara_reach((g("strokeSize") / 3.0).max(1.0) as usize) + gs(g("softness") * 0.5),
@@ -623,7 +644,7 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
             (amplitude + drift).ceil() as i32 + 2
         }
         F::BasRelief => gs(basrelief_sigma(e)) + 2,
-        F::Charcoal => gs(1.0) + 2,
+        F::Charcoal => charcoal_radius(e).max(CHARCOAL_DETAIL) as i32,
         F::Chrome => gs(1.0 + g("smoothness") * 0.4) + 2,
         F::ConteCrayon => 0,
         F::GraphicPen => (g("strokeLength") / 2.0) as i32 + 2,
@@ -953,12 +974,87 @@ fn daubs_smooth(win: &mut Win, hidden: &[bool], ty: &str, sharp: f32) {
     }
 }
 
+/// The tones Neon Glow compares stay between black and 1000, as Diffuse Glow's do: a 32-bit pixel can hold any finite value,
+/// and beside an extreme one the running sums of the blur would lose the small values, so the edge would depend on the tile.
+const NEON_GLOW_TONE_MAX: f32 = 1e3;
+
+/// Blurs the tone plane while keeping the colour stored under fully transparent pixels out of it:
+/// hidden pixels first take the mean colour of their visible neighbours ring by ring.
+fn neon_glow_blur_covered(avg: &[f32], hidden: &[bool], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    let mut m = if hidden.contains(&true) {
+        let mut cover: Vec<Px> = avg.iter().map(|&v| [v, 0.0, 0.0]).collect();
+        bleed_into_hidden(&mut cover, hidden, w, h, gs(sigma));
+        cover.iter().map(|p| p[0]).collect()
+    } else {
+        avg.to_vec()
+    };
+    blur1(&mut m, w, h, sigma);
+    m
+}
+
+fn apply_neon_glow(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) {
+    let (w, h) = (win.w, win.h);
+    let (fg, bg) = (rgb(e.foreground), rgb(e.background));
+    let size = e.get("glowSize");
+    let br = e.get("glowBrightness") / 50.0;
+    let glow = rgb(e.color);
+    let black_on_white = neon_glow_black_on_white(e);
+    let sigma = neon_glow_sigma(size, black_on_white);
+    if !black_on_white {
+        // Other foreground/background pairs keep the original luminance mix and screen blend.
+        let l = win.lum();
+        let mut m: Vec<f32> = if size >= 0.0 { l.clone() } else { l.iter().map(|v| 1.0 - v).collect() };
+        blur1(&mut m, w, h, sigma);
+        for i in 0..win.c.len() {
+            let base = mix(fg, bg, l[i]);
+            let k = clamp01(m[i] * 1.2) * br * 2.0;
+            win.c[i] = [0, 1, 2].map(|c| 1.0 - (1.0 - base[c]) * (1.0 - clamp01(glow[c] * k)));
+        }
+    } else if br <= 0.0 {
+        win.c.fill(fg);
+    } else {
+        // A plain mean treats every hue alike. Sum in f64 so finite F32 channels cannot overflow.
+        let avg: Vec<f32> = win
+            .c
+            .iter()
+            .map(|p| {
+                let v = ((f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0) as f32;
+                if v.is_finite() { v.clamp(0.0, NEON_GLOW_TONE_MAX) } else { 0.0 }
+            })
+            .collect();
+        let blurred = (sigma > 0.0).then(|| neon_glow_blur_covered(&avg, hidden, w, h, sigma));
+        let cut = 0.22 + 0.56 * br;
+        let fade_span = (1.0 - cut).max(0.05);
+        let flat_amp = (br / 0.20).clamp(0.0, 1.0);
+        let edge_gain = 1.0 + 2.85 * br;
+        for i in 0..win.c.len() {
+            let v = avg[i];
+            let edge = match &blurred {
+                Some(m) if size > 0.0 => (v - m[i]).max(0.0),
+                Some(m) => (m[i] - v).max(0.0),
+                None => 0.0,
+            };
+            let t_fade = ((v - cut) / fade_span).clamp(0.0, 1.0);
+            let neut_w = v * (1.0 - t_fade) * flat_amp;
+            let flat_tint = 0.31 * (1.0 - br) * (((v - 0.25) / 0.75).clamp(0.0, 1.0) * PI).sin().max(0.0).powf(1.1) * flat_amp;
+            let edge_h = edge * edge_gain;
+            let e_glow = clamp01(edge_h);
+            let e_white = clamp01((edge_h - 0.32) / 0.68).powf(1.25);
+
+            let base = mix(fg, bg, neut_w);
+            let out = [0, 1, 2].map(|c| clamp01(base[c] + glow[c] * flat_tint));
+            let edge_col = mix([glow[0] * e_glow, glow[1] * e_glow, glow[2] * e_glow], bg, e_white);
+            win.c[i] = [0, 1, 2].map(|c| clamp01(1.0 - (1.0 - out[c]) * (1.0 - edge_col[c])));
+        }
+    }
+}
+
 /// Artistic filters: the painterly looks of the gallery.
 /// Filter Gallery effects: each runs on the tile window whose margin covers the effects' reach.
 fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
-    let (fg, bg) = (rgb(e.foreground), rgb(e.background));
+    let bg = rgb(e.background);
     match e.filter {
         F::ColoredPencil => {
             let width = g("pencilWidth");
@@ -1023,19 +1119,7 @@ fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
                 win.c[i] = highlights(grainy, v, area, inten);
             }
         }
-        F::NeonGlow => {
-            let size = g("glowSize");
-            let br = g("glowBrightness") / 50.0;
-            let glow = rgb(e.color);
-            let l = win.lum();
-            let mut m: Vec<f32> = if size >= 0.0 { l.clone() } else { l.iter().map(|v| 1.0 - v).collect() };
-            blur1(&mut m, w, h, size.abs() * 0.6 + 0.5);
-            for i in 0..win.c.len() {
-                let base = mix(fg, bg, l[i]);
-                let k = clamp01(m[i] * 1.2) * br * 2.0;
-                win.c[i] = [0, 1, 2].map(|c| 1.0 - (1.0 - base[c]) * (1.0 - clamp01(glow[c] * k)));
-            }
-        }
+        F::NeonGlow => apply_neon_glow(e, win, hidden),
         F::PaintDaubs => {
             let ty = e.choice("brushType");
             let r = daubs_radius(e);
@@ -1680,6 +1764,13 @@ fn photocopy_tone(p: &Px) -> f32 {
 }
 
 /// Sketch filters (foreground is ink, background is paper).
+/// The thin stick picks up detail up to an eight-pixel check. At maximum
+/// thickness the dark side of a step carries an outline about 11 pixels wide (#28781).
+const CHARCOAL_DETAIL: usize = 8;
+
+fn charcoal_radius(e: &GalleryEffect) -> usize {
+    (e.get("charcoalThickness") * 1.5).round() as usize
+}
 fn apply_sketch(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
@@ -1711,15 +1802,60 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) ->
             }
         }
         F::Charcoal => {
-            let (th, det, bal) = (g("charcoalThickness"), g("detail") / 5.0, g("lightDarkBalance") / 100.0);
-            let mut l = win.lum();
-            blur1(&mut l, w, h, 1.0);
-            let edge = grad_mag(&l, w, h);
+            let radius = charcoal_radius(e);
+            let thick = (g("charcoalThickness") - 1.0) / 6.0;
+            // Fit the share of the checker covered by strokes at Detail 0 and 5,
+            // keeping peak ink strength roughly constant as the marks grow.
+            let amount = g("detail") / 5.0;
+            let threshold = 0.77 - 0.08 * amount;
+            let strength = (1.0 - thick) * 0.84 / (1.0 - threshold);
+            let pressure = 0.5 + g("lightDarkBalance") / 100.0;
+            let tone: Vec<_> = win
+                .c
+                .iter()
+                .map(|&p| {
+                    // Sum in a fixed order in f64 so channel swaps and finite HDR values cannot create false edges.
+                    let mut channels = p;
+                    channels.sort_unstable_by(f32::total_cmp);
+                    let [low, middle, high] = channels.map(f64::from);
+                    // Add the extremes first so large opposite values can cancel before adding the middle.
+                    ((low + high + middle) / 3.0) as f32
+                })
+                .collect();
             for i in 0..win.c.len() {
-                let (x, y) = win.xy(i);
-                let sn = strokes(x, y, (1, 1), 8.0 + th * 3.0, 0.6 + th * 0.5, 131) - 0.5;
-                let cov = smoothstep(1.0 - bal - 0.2, 1.0 - bal + 0.2, 1.0 - l[i] + sn * 0.6) + clamp01(edge[i] * det * 6.0);
-                win.c[i] = mix(bg, fg, clamp01(cov));
+                let (x, y) = (i % w, i / w);
+                let pairs = |r: usize| {
+                    [
+                        (tone[y * w + x.saturating_sub(r)], tone[y * w + (x + r).min(w - 1)]),
+                        (tone[y.saturating_sub(r) * w + x], tone[(y + r).min(h - 1) * w + x]),
+                    ]
+                };
+                // A light or dark feature has contrasting neighbours on both sides.
+                // Flats, ramps and isolated steps have no such fine detail.
+                let mut detail = 0.0_f32;
+                for r in [1, 2, 4, CHARCOAL_DETAIL] {
+                    for (a, b) in pairs(r) {
+                        detail = detail.max(a.min(b) - tone[i]).max(tone[i] - a.max(b));
+                    }
+                }
+                let fine = smoothstep(0.01, 0.2, detail);
+                let mut ink = 0.0;
+                if fine > 0.0 && strength > 0.0 {
+                    let (x, y) = win.xy(i);
+                    let grain = strokes(x, y, (1, -1), 8.0, 1.0 + thick, 131);
+                    ink = fine * (grain - threshold).max(0.0) * strength;
+                }
+                // Sample every distance so the outline touches the dark side of even a narrow highlight.
+                if thick > 0.0 {
+                    let mut light = tone[i];
+                    for r in 1..=radius {
+                        for (a, b) in pairs(r) {
+                            light = light.max(a).max(b);
+                        }
+                    }
+                    ink += thick * (light - tone[i] + fine * 0.05 * amount);
+                }
+                win.c[i] = mix(bg, fg, clamp01(pressure * ink));
             }
         }
         F::Chrome => {
@@ -1865,13 +2001,38 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) ->
         }
         F::Reticulation => {
             let (den, fl, bl) = (g("density") / 50.0, g("foregroundLevel") / 50.0, g("backgroundLevel") / 50.0);
-            let ink_c = mix(bg, fg, 0.3 + fl * 0.7);
-            let paper = mix(bg, fg, bl * 0.6);
+            let l: Vec<f32> = win.c.iter().map(channel_mean).collect();
+            // The colour stored under transparency must not read as an edge: the blur gets a copy in
+            // which each hidden pixel near a visible one takes its neighbours' colour.
+            let mut seen = win.c.clone();
+            bleed_into_hidden(&mut seen, hidden, w, h, gs(1.3));
+            // Non-finite samples become 0 and extreme finite ones are bounded: in the blur's running
+            // sum either would leave an error along the line that depends on where a tile starts.
+            let mut l_edge: Vec<f32> = seen.iter().map(channel_mean).map(|v| if v.is_finite() { v.clamp(-1000.0, 1000.0) } else { 0.0 }).collect();
+            blur1(&mut l_edge, w, h, 1.3);
+            let lo = fl * 0.45;
+            let hi = 1.0 - bl * 0.60;
+            let span = (hi - lo).max(0.01);
+            let lift = den.powf(1.15);
+            let amp = if den <= 0.0 { 0.0 } else { (0.04 + 0.96 * (1.0 - den).powf(1.7)) * (den / 0.16).min(1.0) };
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let n = 0.5 * hash01(x, y, 0, e.noise(171)) + 0.5 * vnoise(x as f32 / 1.8, y as f32 / 1.8, e.noise(172));
-                let t = (1.0 - lum(&win.c[i])) + (n - 0.5) * (0.4 + den * 1.2);
-                win.c[i] = mix(paper, ink_c, smoothstep(0.45, 0.55, t));
+                let v_tone = l[i] * 0.7 + l_edge[i] * 0.3;
+                let u = ((v_tone - lo) / span).clamp(0.0, 1.0);
+                let base = lift * 0.36 + u * (0.725 + lift * 0.765);
+                let n = vnoise(x as f32 / 1.7, y as f32 / 1.7, e.noise(172));
+                let blob = ((n - 0.5) * 1.8 + 0.5).clamp(0.0, 1.0);
+                let g_val = if blob > 0.5 { (blob - 0.5) * 1.6 } else { (blob - 0.5) * 2.1 } * 0.85;
+                let edge = l[i] - l_edge[i];
+                let edge_term = if edge > 0.02 {
+                    (edge * 1.8).min(0.45)
+                } else if edge < -0.02 {
+                    edge * 0.9
+                } else {
+                    0.0
+                };
+                let out = (base - 0.14 * u * amp + amp * g_val + edge_term).clamp(0.0, 1.0);
+                win.c[i] = mix(fg, bg, out);
             }
         }
         F::Stamp => {
@@ -2029,6 +2190,68 @@ fn visible_blur(c: &[Px], hidden: &[bool], (w, h): (usize, usize), sigma: f32) -
     colors
 }
 
+fn grain_clump_noise(x: i32, y: i32, c: u32, vseed: u32, hseed: u32) -> f32 {
+    0.85 * (vnoise(x as f32 / 3.6, y as f32 / 3.6, vseed) - 0.5) + 0.15 * (hash01(x, y, c, hseed) - 0.5)
+}
+
+fn grain_enlarged_noise(x: i32, y: i32, c: u32, vseed: u32, hseed: u32) -> f32 {
+    0.72 * (vnoise(x as f32 / 2.2, y as f32 / 2.2, vseed) - 0.5) + 0.28 * (hash01(x, y, c, hseed) - 0.5)
+}
+
+/// Contrasty's tone stretch (`~2x - 125/255` from Clumped). Above the knee at 220/255 the curve
+/// flattens but still reaches white, from about 0.78 up, so light midtones become pure white.
+fn grain_contrasty_boost(v: f32) -> f32 {
+    let x = (2.0 * v - 125.0 / 255.0).max(0.0);
+    let knee = 220.0 / 255.0;
+    if x > knee {
+        let over = x - knee;
+        clamp01(knee + over / (1.0 + over * 2.4))
+    } else {
+        x
+    }
+}
+
+/// Enlarged's tone curve (crushes shadows below ~46/255 to black and softens highlights near 245/255).
+fn grain_enlarged_tone(v: f32) -> f32 {
+    if v <= 0.18 {
+        0.0
+    } else if v <= 0.63 {
+        (v - 0.18) / (0.63 - 0.18) * 0.74
+    } else {
+        0.74 + ((v - 0.63) / (1.0 - 0.63)).powf(0.6) * (0.96 - 0.74)
+    }
+}
+
+/// Uses the 4 axial neighbors (second-smallest blended with mean) so flat areas stay unchanged,
+/// checkerboard side edges soften slightly (~233/255), and corners where two dark sides meet turn black.
+/// One-pixel details keep their own value: a pixel that differs from both neighbors across a straight
+/// line (or from all four neighbors when isolated) is blended back to itself, while a square corner,
+/// whose two bright neighbors are adjacent rather than opposite, is not.
+/// Fully transparent neighbors (`hidden`) are replaced by the center pixel so hidden RGB never leaks.
+/// The arithmetic runs in f64 and keeps values above white, so finite F32 samples cannot overflow the
+/// mean and channel ratios survive; non-finite samples are clamped to 0..=1.
+fn grain_enlarged_sample(src: &[Px], hidden: &[bool], w: usize, h: usize, i: usize) -> Px {
+    let (xi, yi) = (i % w, i / w);
+    let coords = [(xi.saturating_sub(1), yi), ((xi + 1).min(w - 1), yi), (xi, yi.saturating_sub(1)), (xi, (yi + 1).min(h - 1))];
+    let finite = |v: f32| f64::from(if v.is_finite() { v } else { clamp01(v) });
+    std::array::from_fn(|c| {
+        let v = finite(src[i][c]);
+        let [l, r, u, d] = coords.map(|(nx, ny)| {
+            let ni = ny * w + nx;
+            if hidden.get(ni) == Some(&true) { v } else { finite(src[ni][c]) }
+        });
+        let mut vals = [l, r, u, d];
+        vals.sort_by(f64::total_cmp);
+        let mean = vals.iter().sum::<f64>() * 0.25;
+        let base = 0.65 * vals[1] + 0.35 * mean;
+        // How far the pixel stands out from its surroundings as a one-pixel line or dot.
+        let bright = (v.min(u).min(d) - l.max(r)).max(v.min(l).min(r) - u.max(d)).max(v - vals[3]);
+        let dark = (l.min(r) - v.max(u).max(d)).max(u.min(d) - v.max(l).max(r)).max(vals[0] - v);
+        let detail = (bright.max(dark) * 4.0).clamp(0.0, 1.0);
+        (base + (v - base) * detail) as f32
+    })
+}
+
 /// Stylize and Texture filters.
 fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) -> bool {
     let g = |k: &str| e.get(k);
@@ -2099,6 +2322,7 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
             let (it, co) = (g("intensity") / 100.0, g("contrast") / 100.0);
             let ty = e.choice("grainType");
             let tint = grain_streaks(e).then(|| visible_blur(&win.c, hidden, (w, h), STREAK_SIGMA));
+            let enlarged_src = (ty == "enlarged").then(|| win.c.clone());
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
                 let hc = |c: u32| hash01(x, y, c, e.noise(211)) - 0.5;
@@ -2112,15 +2336,54 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
                             p
                         }
                     }
-                    "clumped" => map(p, |v| v + (vnoise(x as f32 / 2.0, y as f32 / 2.0, e.noise(212)) - 0.5) * it * 1.2),
-                    "contrasty" => map(p, |v| (v - 0.5) * (1.0 + it * 2.0) + 0.5 + hc(4) * it * 0.5),
+                    "clumped" => {
+                        let s = it / 0.4;
+                        let vseed = e.noise(212);
+                        std::array::from_fn(|c| p[c] - 0.039 * s + grain_clump_noise(x, y, c as u32, e.noise(212 + c as u32), vseed) * (0.165 * s))
+                    }
+                    "contrasty" => {
+                        let s = it / 0.4;
+                        if p[0].max(p[1]).max(p[2]) <= 0.0 {
+                            [0.0; 3]
+                        } else {
+                            let vseed = e.noise(212);
+                            let clumped: Px = std::array::from_fn(|c| {
+                                clamp01(p[c] - 0.039 * s + grain_clump_noise(x, y, c as u32, e.noise(212 + c as u32), vseed) * (0.165 * s))
+                            });
+                            let m = clumped[0].max(clumped[1]).max(clumped[2]);
+                            if m <= 0.0 {
+                                [0.0; 3]
+                            } else {
+                                let target = m + (grain_contrasty_boost(m) - m) * s.min(1.0);
+                                map(clumped, |v| v / m * target)
+                            }
+                        }
+                    }
                     "enlarged" => {
-                        let (fx, fy) = (x as f32 / 3.0, y as f32 / 3.0);
-                        [
-                            p[0] + (vnoise(fx, fy, e.noise(213)) - 0.5) * it,
-                            p[1] + (vnoise(fx, fy, e.noise(214)) - 0.5) * it,
-                            p[2] + (vnoise(fx, fy, e.noise(215)) - 0.5) * it,
-                        ]
+                        let s = it / 0.4;
+                        if s <= 0.0 {
+                            p
+                        } else {
+                            let nb = grain_enlarged_sample(enlarged_src.as_deref().unwrap_or(&[]), hidden, w, h, i);
+                            let m = nb[0].max(nb[1]).max(nb[2]);
+                            // The curve sees at most white, and the channels are scaled by the largest one
+                            // in f64, so a bright sample keeps its channel ratios without overflowing.
+                            let target = grain_enlarged_tone(m.min(1.0));
+                            let toned = if m <= 0.0 || target <= 0.0 {
+                                [0.0; 3]
+                            } else {
+                                let scale = f64::from(target) / f64::from(m);
+                                // The grain fades in with the tone, so it starts at zero where the curve does.
+                                let fade = (target / 0.1).min(1.0);
+                                let hseed = e.noise(213);
+                                std::array::from_fn(|c| {
+                                    clamp01((f64::from(nb[c]) * scale) as f32 + grain_enlarged_noise(x, y, c as u32, e.noise(213 + c as u32), hseed) * (0.41 * s * fade))
+                                })
+                            };
+                            // At full weight `toned` is the result: interpolating from a huge `p` would lose it.
+                            let weight = s.min(1.0);
+                            if weight >= 1.0 { toned } else { mix(p, toned, weight) }
+                        }
                     }
                     "stippled" => {
                         let st = if lum(&p) > hash01(x, y, 5, e.noise(211)) { bg } else { fg };
