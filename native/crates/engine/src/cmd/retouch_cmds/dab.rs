@@ -1,9 +1,10 @@
 use super::sampling::{AllLayers, sample_all_layers};
 use super::{
-    BrushSettings, Document, EngineError, Footprint, IndexedParallelIterator, LayerId, ParallelIterator, ParallelSliceMut, PixelFormat, Rect, Region, Result,
-    Session, Smudge, Stroke, StrokePoint, Surface, ToneRange, Value, alpha_index, apply_dab_stroke, bad, damage_json, dodge_burn, flag, from_rgba_into,
-    has_pixel_layer, json, local_blur, local_sharpen, num, parse_brush, run_stroke, sponge, string, to_rgba,
+    BrushSettings, Document, EngineError, Footprint, IndexedParallelIterator, LayerId, PROTECT_DETAIL_SIGMA, ParallelIterator, ParallelSliceMut, PixelFormat, Rect,
+    Region, Result, SampleType, Session, Smudge, Stroke, StrokePoint, Surface, ToneRange, Value, alpha_index, apply_dab_stroke, bad, damage_json, dodge_burn,
+    flag, from_rgba_into, has_pixel_layer, json, local_blur3x3, local_sharpen, local_sharpen3x3, num, parse_brush, run_stroke, sponge, string, to_rgba,
 };
+use photocraft_paint::retouch::mix_premultiplied;
 
 // ---------------------------------------------------------------------------------------------
 // Toning (Dodge / Burn / Sponge) and focus (Blur / Sharpen), Smudge
@@ -128,7 +129,7 @@ fn tone_range(p: &Value, cmd: &str) -> Result<ToneRange> {
 pub(super) enum DabTool {
     Tone { burn: bool, range: ToneRange, exposure: f32, protect: bool },
     Sponge { saturate: bool, vibrance: bool },
-    Focus { sharpen: bool, strength: f32, protect: bool, sigma: f32 },
+    Focus { sharpen: bool, strength: f32, protect: bool },
     Smudge { strength: f32, finger: Option<[f32; 4]>, max_size: f32 },
 }
 
@@ -194,7 +195,6 @@ impl DabTool {
                     sharpen,
                     strength: num(p, "strength", 50.0).clamp(1.0, 100.0) / 100.0,
                     protect: flag(p, "protectDetail", true),
-                    sigma: (stroke.brush.size * 0.03).clamp(1.0, 4.0),
                 };
                 (tool, if sharpen { "Sharpen Tool" } else { "Blur Tool" })
             }
@@ -209,7 +209,8 @@ impl DabTool {
     /// How far around each dab the effect reads (Blur and Sharpen read a neighbourhood).
     fn neighborhood(&self) -> DabNeighborhood {
         match self {
-            Self::Focus { sigma, .. } => DabNeighborhood::Halo((sigma * 3.0).ceil() as i32 + 1),
+            Self::Focus { sharpen: true, protect: true } => DabNeighborhood::Halo((PROTECT_DETAIL_SIGMA * 3.0).ceil() as i32 + 1),
+            Self::Focus { .. } => DabNeighborhood::Halo(1),
             Self::Smudge { max_size, .. } => DabNeighborhood::Smudge(Smudge::sampling_radius(*max_size)),
             _ => DabNeighborhood::Halo(0),
         }
@@ -222,8 +223,12 @@ impl DabTool {
             Self::Tone { burn, range, exposure, protect } => tone_stroke(fmt, move |c| dodge_burn(c, exposure, range, burn, protect)),
             // Flow is already in each dab's coverage; a full-flow pass moves colours half-way.
             Self::Sponge { saturate, vibrance } => Box::new(move |work, fp| color_dab(&fmt, work, fp, 0.5, sp, |c, k| sponge(c, k, saturate, vibrance))),
-            Self::Focus { sharpen, strength, protect, sigma } => {
+            Self::Focus { sharpen, strength, protect } => {
                 let a = alpha_index(&fmt);
+                // Sharpen sharpens alpha too (#12940), measured at 8 bits only: 16- and 32-bit
+                // layers keep their alpha as before.
+                let keep_alpha = if sharpen && fmt.sample != SampleType::U8 { a } else { None };
+                let clamp = fmt.sample != SampleType::F32;
                 Box::new(move |work, fp| {
                     let r = fp.rect.intersect(&work.rect);
                     if r.is_empty() {
@@ -231,7 +236,14 @@ impl DabTool {
                     }
                     let (w, h, n) = (work.width(), work.height(), work.ch);
                     let win = ((r.x0 - work.rect.x0) as usize, (r.y0 - work.rect.y0) as usize, (r.x1 - work.rect.x0) as usize, (r.y1 - work.rect.y0) as usize);
-                    let out = if sharpen { local_sharpen(&work.data, w, h, n, a, win, 1.0, protect) } else { local_blur(&work.data, w, h, n, a, win, sigma) };
+                    let bounds = (0, 0, w, h);
+                    let out = if !sharpen {
+                        local_blur3x3(&work.data, w, h, n, a, win, bounds)
+                    } else if protect {
+                        local_sharpen(&work.data, w, h, n, a, win, 1.0, true)
+                    } else {
+                        local_sharpen3x3(&work.data, w, h, n, a, win, bounds)
+                    };
                     let rw = r.width() as usize;
                     // Row-parallel, like the blur itself (#5426).
                     let (wx0, wy0) = (work.rect.x0, work.rect.y0);
@@ -241,15 +253,35 @@ impl DabTool {
                             return;
                         }
                         for x in r.x0..r.x1 {
-                            let k = per_dab(fp.at(x, y) * strength, sp);
+                            // Blur and Sharpen (Protect Detail off) apply a full step per dab, so
+                            // overlapping dabs compound and a click does its whole strength (#12939).
+                            // Protect Detail is spread over the dabs as before (#12938).
+                            let k = if sharpen && protect { per_dab(fp.at(x, y) * strength, sp) } else { fp.at(x, y) * strength };
                             if k <= 0.0 {
                                 continue;
                             }
                             let o = ((y - r.y0) as usize * rw + (x - r.x0) as usize) * n;
                             let i = (x - wx0) as usize * n;
-                            let px = &mut line[i..i + n];
-                            for c in 0..n {
-                                px[c] += (out[o + c] - px[c]) * k;
+                            let (Some(px), Some(s)) = (line.get_mut(i..i + n), out.get(o..o + n)) else { continue };
+                            if !sharpen {
+                                match a {
+                                    // Mixed premultiplied, so a partial step next to transparency
+                                    // doesn't show the colour stored under transparent pixels.
+                                    Some(a) => mix_premultiplied(px, s, a, k),
+                                    None => {
+                                        for (p, b) in px.iter_mut().zip(s) {
+                                            *p += (b - *p) * k;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            for (c, (p, want)) in px.iter_mut().zip(s).enumerate() {
+                                if Some(c) == keep_alpha {
+                                    continue;
+                                }
+                                let v = *p + (want - *p) * k;
+                                *p = if clamp { v.clamp(0.0, 1.0) } else { v };
                             }
                         }
                     });

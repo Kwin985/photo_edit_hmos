@@ -15,7 +15,7 @@ use std::sync::Arc;
 use photocraft_cms::{Builtin, Intent, Profile, Transform};
 use photocraft_codecs::{self as codecs, ChannelLayout, Format, Image, SampleType};
 pub use photocraft_raw::Demosaic;
-use photocraft_raw::{CameraLook, DevelopOptions, Limits, PreviewColorSpace, RawError, Reference, Sensor, WhiteBalance};
+use photocraft_raw::{CameraLook, DevelopOptions, Limits, PreviewColorSpace, RawError, RawFormat, Reference, Sensor, WhiteBalance};
 pub use photocraft_raw::{EXTENSIONS, Tone, retone};
 
 use crate::flat::image_to_document;
@@ -80,7 +80,7 @@ pub struct RawTuning {
 /// no as-shot white balance: Temperature / Tint were then not applied, and the caller keeps
 /// them as RGB adjustments.
 pub fn import_raw_tuned(name: &str, bytes: &[u8], tuning: &RawTuning) -> Result<(ImportResult, bool), IoError> {
-    let format = photocraft_raw::identify(bytes).map(|f| f.name()).unwrap_or("camera raw");
+    let raw_format = photocraft_raw::identify(bytes);
     let exposure = f64::from(tuning.exposure);
     if !exposure.is_finite() || !(-10.0..=10.0).contains(&exposure) {
         return Err(IoError::Raw(RawError::Malformed(format!("exposure {} EV is out of range", tuning.exposure))));
@@ -118,7 +118,7 @@ pub fn import_raw_tuned(name: &str, bytes: &[u8], tuning: &RawTuning) -> Result<
         .map(|(k, v)| format!(", {k} {v:+.0}"))
         .collect::<String>();
     let summary = format!("developed in Camera Raw (exposure {:+.2} EV{tone}, {wb}, {} demosaic)", tuning.exposure, tuning.demosaic.id());
-    Ok((developed_document(name, bytes, format, dev, &summary)?, wb_applied))
+    Ok((developed_document(name, bytes, raw_format, dev, &summary)?, wb_applied))
 }
 
 /// The tone curve `bytes` develop with by default: the fitted look's for a file without colour
@@ -171,7 +171,8 @@ fn wb_gains(temperature: f32, tint: f32) -> [f64; 3] {
 }
 
 /// A developed raw as a 16-bit ProPhoto document, with a note saying how it was developed.
-fn developed_document(name: &str, bytes: &[u8], format: &str, dev: photocraft_raw::Developed, summary: &str) -> Result<ImportResult, IoError> {
+fn developed_document(name: &str, bytes: &[u8], raw_format: Option<RawFormat>, dev: photocraft_raw::Developed, summary: &str) -> Result<ImportResult, IoError> {
+    let format = raw_format.map_or("camera raw", RawFormat::name);
     let mut img = Image::from_u16(dev.width, dev.height, ChannelLayout::Rgb, &dev.rgb)?;
     // The raw's own EXIF (camera, lens, exposure, date), for File Info's Camera Data. It carries
     // no orientation: the developed image is already upright.
@@ -185,7 +186,42 @@ fn developed_document(name: &str, bytes: &[u8], format: &str, dev: photocraft_ra
         photocraft_raw::OUTPUT_SPACE
     ));
     r.warnings.extend(dev.warnings);
+    keep_dng_metadata(raw_format, bytes, &mut r);
     Ok(r)
+}
+
+/// Keep the descriptive packets beside Exif: a DNG's XMP (subject keywords among it) and its
+/// IPTC-IIM stream, so saving to PSD carries the camera's keywords over. Read the two IFD0
+/// values by reference so opening a DNG never copies or decodes the entire raw as metadata.
+fn keep_dng_metadata(format: Option<RawFormat>, bytes: &[u8], result: &mut ImportResult) {
+    if format != Some(RawFormat::Dng) {
+        return;
+    }
+    const TAG_XMP: u16 = 700;
+    const TAG_IPTC: u16 = 33723;
+    // Match the shared extended XMP reader's budget for retained metadata packets.
+    const MAX_PACKET_BYTES: usize = 16 * 1024 * 1024;
+    const PSD_IPTC_RESOURCE: u16 = 1028;
+    let mut packet = |tag, name| {
+        let Some(data) = codecs::tiff_first_ifd_tag_bytes(bytes, tag) else { return None };
+        if data.len() > MAX_PACKET_BYTES {
+            result.warnings.push(format!("DNG {name} metadata exceeds the 16 MiB packet limit"));
+            return None;
+        }
+        (!data.is_empty()).then_some(data)
+    };
+    let xmp = packet(TAG_XMP, "XMP");
+    if let Some(iptc) = packet(TAG_IPTC, "IPTC") {
+        // The tag holds an opaque IIM byte stream, including in files with a LONG entry.
+        result.document.metadata.psd_resources.push((PSD_IPTC_RESOURCE, String::new(), Arc::new(iptc.to_vec())));
+    }
+    if let Some(xmp) = xmp {
+        match std::str::from_utf8(xmp).map(|x| x.trim_end_matches('\0')) {
+            Ok(xmp) if !xmp.is_empty() => result.document.metadata.xmp = Some(Arc::from(xmp)),
+            Ok(_) => {}
+            Err(_) => result.warnings.push("DNG XMP metadata is not UTF-8".into()),
+        }
+    }
 }
 
 /// Develops a raw file with the default settings.
@@ -274,11 +310,12 @@ pub fn developed_demosaic(warnings: &[String]) -> Option<Demosaic> {
 /// Develops a raw file with explicit settings. Without `opts.camera_look`, a file without
 /// colour calibration gets one fitted to its embedded JPEG when that clearly helps.
 pub fn import_raw_with(name: &str, bytes: &[u8], opts: &DevelopOptions) -> Result<ImportResult, IoError> {
-    let format = photocraft_raw::identify(bytes).map(|f| f.name()).unwrap_or("camera raw");
+    let raw_format = photocraft_raw::identify(bytes);
+    let format = raw_format.map_or("camera raw", RawFormat::name);
     match develop_fitted(bytes, opts) {
         Ok(dev) => {
             let summary = format!("{DEVELOPED_NOTE} ({} demosaic, as-shot white balance)", opts.demosaic.id());
-            developed_document(name, bytes, format, dev, &summary)
+            developed_document(name, bytes, raw_format, dev, &summary)
         }
         Err(RawError::Unsupported(reason)) => {
             let jpeg = photocraft_raw::embedded_preview(bytes);
@@ -302,6 +339,7 @@ pub fn import_raw_with(name: &str, bytes: &[u8], opts: &DevelopOptions) -> Resul
                     "{format}: {reason} is not supported yet; opened the camera's embedded {w}x{h} {kind} preview instead ({depth}, not the raw sensor data)"
                 ),
             );
+            keep_dng_metadata(raw_format, bytes, &mut r);
             Ok(r)
         }
         Err(e) => Err(IoError::Raw(e)),

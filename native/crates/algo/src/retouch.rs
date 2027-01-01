@@ -194,10 +194,209 @@ pub fn local_blur(data: &[f32], w: usize, h: usize, ch: usize, alpha: Option<usi
     out
 }
 
-/// Unsharp-mask sharpen of a window (same layout as [`local_blur`]): `v + amount·(v − blur(v))`.
+/// The 3x3 binomial blur (`[1 2 1] × [1 2 1] / 16`) of the window `[x0, x1) × [y0, y1)` of an
+/// interleaved `w × h × ch` buffer: one Blur tool dab (#12640). Neighbours are read from
+/// `bounds` (`[bx0, bx1) × [by0, by1)`, clipped to the buffer), and a neighbour outside it repeats
+/// the nearest pixel inside, so the canvas edge repeats its edge pixel. With an alpha channel
+/// (`alpha = Some(index)`) colour is blurred premultiplied, as in [`local_blur`]: a pixel whose
+/// neighbourhood is fully transparent keeps its colour. Returns the window's blurred pixels
+/// (`(x1−x0) × (y1−y0) × ch`), or the window as it is when `bounds` is empty. The window must lie
+/// inside the buffer.
 ///
-/// With `protect_detail`, each result is clamped to the 3×3 neighbourhood's range, which stops
-/// halos and noise from being amplified into new extremes. Alpha is left unchanged.
+/// It costs 9 multiply-adds per channel per pixel: about 58,000 for a 40 px RGBA dab.
+#[allow(clippy::too_many_arguments)]
+pub fn local_blur3x3(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    ch: usize,
+    alpha: Option<usize>,
+    win: (usize, usize, usize, usize),
+    bounds: (usize, usize, usize, usize),
+) -> Vec<f32> {
+    let (x0, y0, x1, y1) = win;
+    let (ow, oh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if ow == 0 || oh == 0 || ch == 0 || x1 > w || y1 > h || data.len() < w * h * ch {
+        return Vec::new();
+    }
+    let stride = ow * ch;
+    let (bx0, by0, bx1, by1) = (bounds.0, bounds.1, bounds.2.min(w), bounds.3.min(h));
+    if bx0 >= bx1 || by0 >= by1 {
+        let mut out = Vec::with_capacity(stride * oh);
+        for y in y0..y1 {
+            out.extend_from_slice(&data[(y * w + x0) * ch..(y * w + x1) * ch]);
+        }
+        return out;
+    }
+    const WEIGHTS: [f32; 3] = [0.25, 0.5, 0.25];
+    let mut out = vec![0.0f32; stride * oh];
+    let row = |(oy, dst): (usize, &mut [f32])| {
+        let y = y0 + oy;
+        // Colour with alpha last, all neighbours inside `bounds`: the loop below in the same order
+        // of operations, without its clamps and checks per sample.
+        if ch == 4 && alpha == Some(3) && y > by0 && y + 1 < by1 && x0 > bx0 && x1 < bx1 {
+            let line = |y: usize| data[(y * w + x0 - 1) * 4..(y * w + x1 + 1) * 4].as_chunks::<4>().0;
+            let rows = [line(y - 1), line(y), line(y + 1)];
+            for (ox, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let mut sum = [0.0f32; 4];
+                for (src, wy) in rows.iter().zip(WEIGHTS) {
+                    for (s, wx) in src[ox..ox + 3].iter().zip(WEIGHTS) {
+                        let k = wy * wx * s[3];
+                        for (d, v) in sum.iter_mut().zip([k * s[0], k * s[1], k * s[2], k]) {
+                            *d += v;
+                        }
+                    }
+                }
+                let [r, g, b, a] = sum;
+                let own = rows[1][ox + 1];
+                *px = if a > 1e-6 { [r / a, g / a, b / a, a] } else { [own[0], own[1], own[2], a] };
+            }
+            return;
+        }
+        for (ox, px) in dst.chunks_exact_mut(ch).enumerate() {
+            let x = x0 + ox;
+            for (dy, wy) in WEIGHTS.iter().enumerate() {
+                let sy = (y + dy).saturating_sub(1).clamp(by0, by1 - 1);
+                for (dx, wx) in WEIGHTS.iter().enumerate() {
+                    let sx = (x + dx).saturating_sub(1).clamp(bx0, bx1 - 1);
+                    let i = (sy * w + sx) * ch;
+                    let src = &data[i..i + ch];
+                    let k = wy * wx;
+                    let k = alpha.map_or(k, |a| k * src[a]);
+                    for (c, (d, s)) in px.iter_mut().zip(src).enumerate() {
+                        // Alpha itself is weighted by the kernel only.
+                        *d += if Some(c) == alpha { wy * wx * s } else { k * s };
+                    }
+                }
+            }
+            if let Some(a) = alpha {
+                let av = px[a];
+                let i = (y * w + x) * ch;
+                for (c, v) in px.iter_mut().enumerate() {
+                    if c != a {
+                        *v = if av > 1e-6 { *v / av } else { data[i + c] };
+                    }
+                }
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        out.par_chunks_mut(stride).enumerate().for_each(row);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        out.chunks_mut(stride).enumerate().for_each(row);
+    }
+    out
+}
+
+/// One Sharpen tool dab with Protect Detail off (#12939), at full strength: each pixel of the
+/// window `[x0, x1) × [y0, y1)` moves away from the mean of its 8 neighbours by half the
+/// difference, `v + ½ × (v − mean8)`, which is the 3x3 kernel `[-1 -1 -1; -1 24 -1; -1 -1 -1] / 16`.
+/// The buffer layout, `bounds` and the edge rule are those of [`local_blur3x3`]. With an alpha
+/// channel (`alpha = Some(index)`) the colour mean is taken premultiplied, so transparent
+/// neighbours don't pull the colour, and a pixel whose neighbours are all transparent keeps its
+/// colour; alpha follows the same rule (#12940). Neither colour nor alpha is clamped: the caller
+/// mixes by strength first and clamps after, so an opaque pixel next to a transparent one stays as
+/// it is and a partial strength keeps the full step's reach. Returns the window's sharpened
+/// pixels, the window as it is when `bounds` is empty, or nothing when the window doesn't lie
+/// inside the buffer.
+///
+/// It costs 9 multiply-adds per channel per pixel, like [`local_blur3x3`].
+#[allow(clippy::too_many_arguments)]
+pub fn local_sharpen3x3(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    ch: usize,
+    alpha: Option<usize>,
+    win: (usize, usize, usize, usize),
+    bounds: (usize, usize, usize, usize),
+) -> Vec<f32> {
+    let (x0, y0, x1, y1) = win;
+    let (ow, oh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if ow == 0 || oh == 0 || ch == 0 || x1 > w || y1 > h || data.len() < w * h * ch {
+        return Vec::new();
+    }
+    let stride = ow * ch;
+    let (bx0, by0, bx1, by1) = (bounds.0, bounds.1, bounds.2.min(w), bounds.3.min(h));
+    if bx0 >= bx1 || by0 >= by1 {
+        let mut out = Vec::with_capacity(stride * oh);
+        for y in y0..y1 {
+            out.extend_from_slice(&data[(y * w + x0) * ch..(y * w + x1) * ch]);
+        }
+        return out;
+    }
+    let mut out = vec![0.0f32; stride * oh];
+    let row = |(oy, dst): (usize, &mut [f32])| {
+        let y = y0 + oy;
+        for (ox, px) in dst.chunks_exact_mut(ch).enumerate() {
+            let x = x0 + ox;
+            // `px` sums the 8 neighbours first (colour premultiplied by their alpha).
+            for dy in 0..3 {
+                let sy = (y + dy).saturating_sub(1).clamp(by0, by1 - 1);
+                for dx in 0..3 {
+                    if (dx, dy) == (1, 1) {
+                        continue;
+                    }
+                    let sx = (x + dx).saturating_sub(1).clamp(bx0, bx1 - 1);
+                    let i = (sy * w + sx) * ch;
+                    let src = &data[i..i + ch];
+                    let k = alpha.map_or(1.0, |a| src[a]);
+                    for (c, (d, s)) in px.iter_mut().zip(src).enumerate() {
+                        *d += if Some(c) == alpha { *s } else { k * s };
+                    }
+                }
+            }
+            let i = (y * w + x) * ch;
+            let own = &data[i..i + ch];
+            let weight = alpha.map_or(8.0, |a| px[a]);
+            for (c, (v, &o)) in px.iter_mut().zip(own).enumerate() {
+                if Some(c) == alpha {
+                    *v = o + 0.5 * (o - *v / 8.0);
+                } else if weight > 1e-6 {
+                    *v = o + 0.5 * (o - *v / weight);
+                } else {
+                    *v = o;
+                }
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        out.par_chunks_mut(stride).enumerate().for_each(row);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        out.chunks_mut(stride).enumerate().for_each(row);
+    }
+    out
+}
+
+/// Gaussian sigma of the Protect Detail sharpen in [`local_sharpen`], in pixels. It reads
+/// `ceil(3·sigma)` pixels around each output pixel.
+pub const PROTECT_DETAIL_SIGMA: f32 = 2.5;
+
+/// Largest change one Protect Detail pass makes to a pixel (6 levels of 255), approached softly.
+const PROTECT_DETAIL_LIMIT: f32 = 6.0 / 255.0;
+
+/// Unsharp-mask sharpen of a window (same layout as [`local_blur`]): `v + amount·d` with
+/// `d = v − blur(v)`, against a Gaussian of sigma 1.
+///
+/// With `protect_detail` (the Sharpen tool's default) it sharpens gently, as the reference
+/// application does (#12938): the Gaussian is wider ([`PROTECT_DETAIL_SIGMA`]), so an edge gets a
+/// low halo a few pixels wide, and each difference is soft-limited to `L` = 6 levels:
+/// `v + amount·d·L/(L + |d|)`. Fine detail is sharpened about as much as without it, while a
+/// strong edge or a lone bright pixel moves by less than `L` per pass instead of overshooting.
+/// Uniform areas stay exactly as they are.
+///
+/// Without `protect_detail`, alpha is sharpened by the same rule as colour and clamped to 0..1
+/// (#12940): a semi-transparent edge gets crisper while the colour stays, since the colour is
+/// blurred premultiplied. An opaque pixel next to a transparent one stays as it is, because the
+/// clamp holds both at their limits. With `protect_detail`, alpha is left unchanged (not measured).
 #[allow(clippy::too_many_arguments)]
 pub fn local_sharpen(
     data: &[f32],
@@ -214,7 +413,7 @@ pub fn local_sharpen(
     if ow == 0 || oh == 0 || ch == 0 {
         return Vec::new();
     }
-    let blur = local_blur(data, w, h, ch, alpha, win, 1.0);
+    let blur = local_blur(data, w, h, ch, alpha, win, if protect_detail { PROTECT_DETAIL_SIGMA } else { 1.0 });
     let mut out = vec![0.0f32; blur.len()];
     let stride = ow * ch;
 
@@ -223,53 +422,18 @@ pub fn local_sharpen(
         let y = y0 + oy;
         let blur_row = &blur[oy * stride..(oy + 1) * stride];
         for ox in 0..ow {
-            let x = x0 + ox;
             let o = ox * ch;
-            let i = (y * w + x) * ch;
-
-            // Precompute 3×3 neighbourhood offsets once per pixel if protecting detail.
-            let offsets: [usize; 8] = if protect_detail {
-                if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
-                    let w_ch = w * ch;
-                    [i - w_ch - ch, i - w_ch, i - w_ch + ch, i - ch, i + ch, i + w_ch - ch, i + w_ch, i + w_ch + ch]
-                } else {
-                    let get_n_idx = |dx: i32, dy: i32| -> usize {
-                        let nx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
-                        let ny = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
-                        (ny * w + nx) * ch
-                    };
-                    [
-                        get_n_idx(-1, -1),
-                        get_n_idx(0, -1),
-                        get_n_idx(1, -1),
-                        get_n_idx(-1, 0),
-                        get_n_idx(1, 0),
-                        get_n_idx(-1, 1),
-                        get_n_idx(0, 1),
-                        get_n_idx(1, 1),
-                    ]
-                }
-            } else {
-                [0; 8]
-            };
-
+            let i = (y * w + x0 + ox) * ch;
             for c in 0..ch {
                 let v = data[i + c];
                 if Some(c) == alpha {
-                    dst[o + c] = v;
+                    dst[o + c] = if protect_detail { v } else { (v + amount * (v - blur_row[o + c])).clamp(0.0, 1.0) };
                     continue;
                 }
-                let mut s = v + amount * (v - blur_row[o + c]);
-                if protect_detail {
-                    let (mut lo, mut hi) = (v, v);
-                    for &n_idx in &offsets {
-                        let nv = data[n_idx + c];
-                        lo = lo.min(nv);
-                        hi = hi.max(nv);
-                    }
-                    s = s.clamp(lo, hi);
-                }
-                dst[o + c] = s;
+                let d = v - blur_row[o + c];
+                // `PROTECT_DETAIL_LIMIT + |d|` is never zero, so this can't divide by zero.
+                let d = if protect_detail { d * PROTECT_DETAIL_LIMIT / (PROTECT_DETAIL_LIMIT + d.abs()) } else { d };
+                dst[o + c] = v + amount * d;
             }
         }
     };
@@ -353,10 +517,12 @@ mod tests {
         let s = local_sharpen(&smooth, w, h, ch, None, win, 1.0, false);
         let so: Vec<f32> = (4..12).flat_map(|y| (4..12).map(move |x| (x, y))).map(|(x, y)| smooth[y * w + x]).collect();
         assert!(var(&s) > var(&so));
-        // Protect detail never exceeds the local range.
+        // Protect detail soft-limits a strong edge to `amount * LIMIT` per pass.
         let sp = local_sharpen(&smooth, w, h, ch, None, win, 4.0, true);
-        let hi = smooth.iter().cloned().fold(0.0, f32::max);
-        assert!(sp.iter().all(|v| *v <= hi + 1e-6));
+        let swo: Vec<f32> = (4..12).flat_map(|y| (4..12).map(move |x| (x, y))).map(|(x, y)| smooth[y * w + x]).collect();
+        for (i, (&a, &b)) in swo.iter().zip(&sp).enumerate() {
+            assert!((a - b).abs() <= 4.0 * PROTECT_DETAIL_LIMIT + 1e-6, "sample {i}: {a} -> {b}");
+        }
     }
 
     #[test]

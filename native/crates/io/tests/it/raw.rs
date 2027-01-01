@@ -531,3 +531,44 @@ fn a_re_develop_keeps_the_fitted_look() {
     let mid = curve.iter().find(|k| k[0] >= 0.18).unwrap();
     assert!(mid[1] > mid[0], "{mid:?}");
 }
+
+const DNG_KEYWORD_XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:subject><rdf:Bag><rdf:li>citrus blossom</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+const DNG_KEYWORD_IIM: &[u8; 12] = b"\x1c\x02\x19\x00\x07orchard";
+
+fn save_dng_with_keywords(big_endian: bool, tuned: bool, tag: u16, value: Val) -> photocraft_doc::Metadata {
+    let (w, h) = (40, 24);
+    let mut spec = DngSpec::cfa(w, h, mosaic(&scene(w, h), w, [0, 1, 1, 2], 0, 65535));
+    spec.big_endian = big_endian;
+    spec.ifd0_extra.push((tag, value));
+    let input = spec.build();
+    let raw = if tuned {
+        let tuning = photocraft_io::raw::RawTuning { exposure: 1.0, ..Default::default() };
+        photocraft_io::raw::import_raw_tuned("keywords.dng", &input, &tuning).unwrap().0
+    } else {
+        import("keywords.dng", &input).unwrap()
+    };
+    let encoded = photocraft_io::export(&raw.document, "keywords.psd", &Default::default()).unwrap();
+    import("keywords.psd", &encoded.bytes).unwrap().document.metadata
+}
+
+#[test]
+fn dng_xmp_keywords_survive_develop_and_psd_save() {
+    const TAG_XMP: u16 = 700;
+    for (big_endian, tuned) in [(false, false), (true, false), (false, true)] {
+        let saved = save_dng_with_keywords(big_endian, tuned, TAG_XMP, Val::Byte(DNG_KEYWORD_XMP.as_bytes().to_vec()));
+        assert!(saved.xmp.as_deref().is_some_and(|packet| packet.contains("<rdf:li>citrus blossom</rdf:li>")), "{:?}", saved.xmp);
+    }
+}
+
+#[test]
+fn dng_iptc_keywords_survive_develop_and_psd_save() {
+    const TAG_IPTC: u16 = 33723;
+    let words = DNG_KEYWORD_IIM.as_chunks::<4>().0;
+    let little: Vec<u32> = words.iter().copied().map(u32::from_le_bytes).collect();
+    let big: Vec<u32> = words.iter().copied().map(u32::from_be_bytes).collect();
+    for (big_endian, field) in [(false, Val::Undefined(DNG_KEYWORD_IIM.to_vec())), (false, Val::Long(little)), (true, Val::Long(big))] {
+        let saved = save_dng_with_keywords(big_endian, true, TAG_IPTC, field);
+        let iim = saved.psd_resources.iter().find(|(id, _, _)| *id == 1028).map(|(_, _, bytes)| bytes.as_slice());
+        assert_eq!(iim, Some(DNG_KEYWORD_IIM.as_slice()), "IPTC resource in the reopened PSD");
+    }
+}

@@ -440,6 +440,16 @@ pub fn tiff_info(bytes: &[u8]) -> Result<TiffInfo, CodecError> {
     info_of(&f)
 }
 
+/// The raw value bytes of tag `tag` in the file's first image directory (IFD0), whatever its
+/// type: XMP (700), IPTC-NAA (33723) and other opaque metadata packets are read by reference,
+/// without copying or decoding the image data. `None` when the file is not a (Big)TIFF, the
+/// directory or tag is missing, or its bytes lie outside the file.
+pub fn tiff_first_ifd_tag_bytes(bytes: &[u8], tag: u16) -> Option<&[u8]> {
+    let f = File::parse(bytes)?;
+    let ifd = f.ifd(f.first_ifd)?;
+    f.data(ifd.get(tag)?)
+}
+
 pub(crate) fn info_of(f: &File<'_>) -> Result<TiffInfo, CodecError> {
     let mut w = Walk { f, seen: HashSet::new(), pages: Vec::new(), complete: true, entry_budget: (f.b.len() as u64) / 12 + 64 };
     w.chain(f.first_ifd, None, 0);

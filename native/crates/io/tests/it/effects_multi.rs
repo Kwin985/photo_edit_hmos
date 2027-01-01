@@ -81,3 +81,43 @@ fn joined_shape_components_roundtrip() {
     let m = max_diff(&d, &back);
     assert!(m <= 1.0 / 255.0 + 1e-5, "render changed by {m}");
 }
+
+fn legacy_drop_shadow() -> Vec<u8> {
+    // version 0, count 1, 'dsdw' v2 record (the sample from effects_map's parser tests).
+    let mut d = vec![0, 0, 0, 1];
+    d.extend_from_slice(b"8BIMdsdw");
+    let mut rec = Vec::new();
+    rec.extend_from_slice(&2u32.to_be_bytes());
+    rec.extend_from_slice(&(7u32 << 16).to_be_bytes());
+    rec.extend_from_slice(&0u32.to_be_bytes());
+    rec.extend_from_slice(&(90u32 << 16).to_be_bytes());
+    rec.extend_from_slice(&(4u32 << 16).to_be_bytes());
+    rec.extend_from_slice(&[0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+    rec.extend_from_slice(b"8BIMmul ");
+    rec.extend_from_slice(&[1, 1, 128]);
+    rec.extend_from_slice(&[0; 10]);
+    d.extend_from_slice(&(rec.len() as u32).to_be_bytes());
+    d.extend(rec);
+    d
+}
+
+/// #25941: a legacy `lrFX` block beside an undecodable modern style is written back unchanged,
+/// and a new style supersedes it (the legacy block is dropped so it cannot override the edit).
+#[test]
+fn legacy_effects_survive_unchanged_and_an_edit_supersedes_them() {
+    let mut d = Document::with_background("t", Size::new(32, 32), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+    let mut l = Layer::raster("styled", PixelFormat::RGBA8);
+    l.surface_mut().unwrap().fill_rect(Rect::new(8, 8, 24, 24), &[0.8, 0.2, 0.1, 1.0]);
+    l.effects.psd_raw = Some(std::sync::Arc::new(vec![0, 0]));
+    l.psd_blocks.push((*b"lrFX", std::sync::Arc::new(legacy_drop_shadow())));
+    d.layers.push(l);
+    let mut back = roundtrip(&d);
+    assert!(back.layers[1].psd_blocks.iter().any(|(k, b)| k == b"lrFX" && b.starts_with(&legacy_drop_shadow())), "the lrFX is written back");
+    assert!(back.layers[1].effects.items.is_empty());
+    assert!(back.layers[1].effects.psd_raw.is_some());
+
+    back.layers[1].effects.items.push(stroke(3.0, StrokePosition::Outside, FxPaint::Color(Color::BLACK), 1.0));
+    let edited = roundtrip(&back);
+    assert!(matches!(edited.layers[1].effects.items.as_slice(), [Effect::Stroke(s)] if s.size == 3.0));
+    assert!(!edited.layers[1].psd_blocks.iter().any(|(k, _)| k == b"lrFX"), "the new style supersedes the legacy block");
+}

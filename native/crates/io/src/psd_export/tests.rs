@@ -343,8 +343,10 @@ fn light_adjustment_is_kept_verbatim_and_warned() {
     let file = PsdFile::from_bytes(&document_to_psd(&doc).to_bytes().unwrap()).unwrap();
     let (restored, warnings) = crate::psd_import::psd_to_document(&file);
     assert!(warnings.iter().any(|w| w.contains("\"Light 1\"") && w.contains("Light settings")), "{warnings:?}");
-    // Saved again unchanged, both blocks are written back byte for byte.
+    // Saved again unchanged, both payloads are preserved; the CgEd length counts zero padding.
     let again = PsdFile::from_bytes(&document_to_psd(&restored).to_bytes().unwrap()).unwrap();
+    let mut cged = cged;
+    cged.resize(cged.len().next_multiple_of(4), 0);
     assert_eq!(block(&again, b"brit").as_deref(), Some(&brit[..]));
     assert_eq!(block(&again, b"CgEd").as_deref(), Some(&cged[..]));
     // A plain Brightness/Contrast descriptor still reads as Brightness/Contrast.
@@ -897,4 +899,75 @@ fn cancelled_filter_document_export_skips_rasterization() {
     let (file, _) = document_to_psd_interruptible(&doc, &PsdExportOptions::default(), &ctl);
     assert!(ctl.cancelled());
     assert!(file.layer_info.as_ref().is_none_or(|info| info.layers.is_empty()));
+}
+
+fn legacy_drop_shadow_bytes() -> Vec<u8> {
+    // version 0, count 1, 'dsdw' v2 record (the sample from effects_map's parser tests).
+    let mut d = vec![0, 0, 0, 1];
+    d.extend_from_slice(b"8BIMdsdw");
+    let mut rec = Vec::new();
+    rec.extend_from_slice(&2u32.to_be_bytes());
+    rec.extend_from_slice(&(7u32 << 16).to_be_bytes());
+    rec.extend_from_slice(&0u32.to_be_bytes());
+    rec.extend_from_slice(&(90u32 << 16).to_be_bytes());
+    rec.extend_from_slice(&(4u32 << 16).to_be_bytes());
+    rec.extend_from_slice(&[0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+    rec.extend_from_slice(b"8BIMmul ");
+    rec.extend_from_slice(&[1, 1, 128]);
+    rec.extend_from_slice(&[0; 10]);
+    d.extend_from_slice(&(rec.len() as u32).to_be_bytes());
+    d.extend(rec);
+    d
+}
+
+/// #16908: saved effects are exposed as editable styles — the layer record carries the 0x20
+/// effects flag, the `lfx2` block is written, every layer block is 4-byte aligned inside its
+/// length, and the style round-trips through the importer.
+#[test]
+fn modern_effects_set_the_effects_flag_align_blocks_and_round_trip() {
+    use photocraft_doc::effects::Effect;
+    let mut doc = document(8, 6);
+    doc.layers.push(Layer::raster("Layer 1", doc.pixel_format()));
+    doc.layers[0].effects.items.push(Effect::default_drop_shadow());
+    let file = document_to_psd(&doc);
+    let rec = &file.layer_info.as_ref().unwrap().layers[0];
+    assert_eq!(rec.flags.0 & 0x20, 0x20, "editable effects flag");
+    assert!(rec.blocks.iter().any(|b| &b.key == b"lfx2"));
+    for b in &rec.blocks {
+        assert_eq!(b.data.len() % 4, 0, "block {:?} length {}", b.key, b.data.len());
+    }
+    let back = crate::import("fx.psd", &file.to_bytes().unwrap()).unwrap().document;
+    assert_eq!(back.layers[0].effects.items, doc.layers[0].effects.items);
+    assert_eq!(back.layers[0].effects.enabled, doc.layers[0].effects.enabled);
+}
+
+/// #23841/#25941: an unchanged legacy `lrFX` style stays as it was (no modern block, no flag),
+/// and once the style changes a modern `lfx2` replaces it and the stale legacy block is dropped.
+#[test]
+fn unchanged_legacy_effects_stay_and_are_replaced_when_the_style_changes() {
+    use photocraft_doc::effects::Effect;
+    let bytes = legacy_drop_shadow_bytes();
+    let (enabled, items) = crate::effects_map::parse_lrfx(&bytes).unwrap();
+    let mut doc = document(8, 6);
+    doc.layers.push(Layer::raster("Layer 1", doc.pixel_format()));
+    let l = &mut doc.layers[0];
+    l.effects.enabled = enabled;
+    l.effects.items = items;
+    l.psd_blocks.push((*b"lrFX", std::sync::Arc::new(bytes)));
+    let file = document_to_psd(&doc);
+    let rec = &file.layer_info.as_ref().unwrap().layers[0];
+    assert!(rec.blocks.iter().any(|b| &b.key == b"lrFX"), "unchanged legacy style stays");
+    assert!(!rec.blocks.iter().any(|b| &b.key == b"lfx2"), "no modern style is generated for it");
+    assert_eq!(rec.flags.0 & 0x20, 0, "a legacy-only style does not set the modern effects flag");
+
+    let mut changed = doc.clone();
+    match &mut changed.layers[0].effects.items[0] {
+        Effect::DropShadow(s) => s.distance += 3.0,
+        other => panic!("expected a drop shadow, got {other:?}"),
+    }
+    let file = document_to_psd(&changed);
+    let rec = &file.layer_info.as_ref().unwrap().layers[0];
+    assert!(rec.blocks.iter().any(|b| &b.key == b"lfx2"));
+    assert!(!rec.blocks.iter().any(|b| &b.key == b"lrFX"), "stale legacy style dropped");
+    assert_eq!(rec.flags.0 & 0x20, 0x20);
 }

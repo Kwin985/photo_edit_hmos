@@ -544,6 +544,32 @@ export default function engineTest() {
       }
     });
 
+    it('psdExportKeepsEditableLayerEffects', 0, async () => {
+      // #16946/#25941：PSD 导出写 lfx2 与 0x20 效果标志；重新打开后投影仍是可编辑样式。
+      const created = Engine.newDocument(48, 36, 'psd-fx');
+      const docId: number = created.id;
+      try {
+        const layerId: number = Engine.createLayer(docId, 0, 'styled').layerId;
+        const fx = Engine.updateLayerEffect(docId, layerId, JSON.stringify({ op: 'add', kind: 'dropShadow' }));
+        expect(fx.items.length).assertEqual(1);
+        expect(fx.items[0].kind).assertEqual('dropShadow');
+        const bytes = await Engine.exportImage(docId, 'psd', 90);
+        const opened = await Engine.open('psd-fx.psd', bytes);
+        try {
+          const styled = opened.info.layers.find((l) => l.name === 'styled');
+          expect(styled !== undefined).assertTrue();
+          const back = Engine.layerEffects(opened.id, styled!.id);
+          expect(back.items.length).assertEqual(1);
+          expect(back.items[0].kind).assertEqual('dropShadow');
+          expect(Math.abs(back.items[0].distance - fx.items[0].distance) < 1e-3).assertTrue();
+        } finally {
+          Engine.close(opened.id);
+        }
+      } finally {
+        Engine.close(docId);
+      }
+    });
+
     it('exportImagePngNonEmpty', 0, async () => {
       const created = Engine.newDocument(64, 48, 'export-png');
       const docId: number = created.id;
