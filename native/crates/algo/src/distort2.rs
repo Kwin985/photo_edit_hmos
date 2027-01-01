@@ -36,9 +36,14 @@ pub(crate) fn displace(src: &Image, out: Rect, ctx: &Ctx, scale: (f32, f32), str
     // Colour channels of the map (alpha excluded when present: 2 = gray+alpha, 4 = RGBA…).
     let vc = if map.ch >= 3 { 1 } else { 0 };
     let (sx, sy) = (scale.0 / 100.0 * DISPLACE_PX, scale.1 / 100.0 * DISPLACE_PX);
+    // Align pixel indices when stretching, then restore the centre offset that map_sample
+    // subtracts (#27274). Keep the original arithmetic on an axis that already fits.
+    let stretched = |local: f32, span: f32, size: f32| {
+        if span == size { local / span * size } else { (local - 0.5) / span * size + 0.5 }
+    };
     remap(src, out, ctx, edge_of(undefined), |x, y| {
         let (lx, ly) = (x - b.x0 as f32, y - b.y0 as f32);
-        let (u, v) = if stretch { (lx / bw * mw, ly / bh * mh) } else { (lx.rem_euclid(mw), ly.rem_euclid(mh)) };
+        let (u, v) = if stretch { (stretched(lx, bw, mw), stretched(ly, bh, mh)) } else { (lx.rem_euclid(mw), ly.rem_euclid(mh)) };
         let dx = (map_sample(map, u, v, 0) - 0.5) * 2.0 * sx;
         let dy = (map_sample(map, u, v, vc) - 0.5) * 2.0 * sy;
         (x + dx, y + dy)

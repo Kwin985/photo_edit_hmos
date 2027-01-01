@@ -899,7 +899,7 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
         FilterParams::UnsharpMask { amount, radius, threshold } => sharpen::unsharp(src, out, ctx, *amount, *radius, *threshold),
         FilterParams::SmartSharpen { amount, radius, reduce_noise } => sharpen::smart(src, out, ctx, *amount, *radius, *reduce_noise),
         FilterParams::HighPass { radius } => sharpen::high_pass(src, out, ctx, *radius),
-        FilterParams::AddNoise { amount, distribution, monochromatic, seed } => noise::add(src, out, ctx, *amount, *distribution, *monochromatic, *seed),
+        FilterParams::AddNoise { amount, distribution, monochromatic, seed } => noise::add(src, out, ctx, *amount, *distribution, *monochromatic, *seed, false),
         FilterParams::Median { radius } => noise::median(src, out, *radius, None),
         FilterParams::DustAndScratches { radius, threshold } => noise::median(src, out, *radius, Some(*threshold)),
         FilterParams::Minimum { radius, preserve } => min_max_ink(src, out, ctx, *radius, false, *preserve),
@@ -1296,6 +1296,9 @@ fn apply_tiled_with_impl(
     let tile = if matches!(params, FilterParams::ShapeBlur { .. } | FilterParams::UnsharpMask { .. }) { tile.clamp(1, 2048) } else { tile };
     let fmt = surface.format();
     let ctx = Ctx { bounds, mode: fmt.mode, alpha: fmt.alpha };
+    // RGB8 Add Noise keeps small Uniform amounts visible by spreading over a whole number of
+    // levels plus one extra at the top (#27282); integer storage rounds the result.
+    let dither_noise = fmt.mode == ColorMode::Rgb && fmt.sample == photocraft_color::SampleType::U8;
     // Prepare the immutable sample transforms once for all output tiles. If the
     // optional table allocation fails, use the existing sampler; only a real
     // cancellation returns None. Source reads keep their upstream semantics.
@@ -1417,6 +1420,9 @@ fn apply_tiled_with_impl(
             },
             (None, None) => match *params {
                 FilterParams::UnsharpMask { amount, radius, threshold } => sharpen::exact::run(src, *t, &ctx, amount, radius, threshold, ctl),
+                FilterParams::AddNoise { amount, distribution, monochromatic, seed } if dither_noise => {
+                    Some(noise::add(src, *t, &ctx, amount, distribution, monochromatic, seed, true))
+                }
                 _ => Some(kernel(params, src, *t, &ctx)),
             },
         }) else {
@@ -1608,6 +1614,12 @@ mod color_halftone_grid_origin_tests;
 mod mezzotint_strokes_tests;
 #[cfg(test)]
 mod extrude_transparency_tests;
+#[cfg(test)]
+mod add_noise_dither_tests;
+#[cfg(test)]
+mod displace_stretch_alignment_tests;
+#[cfg(test)]
+mod filter_gallery_torn_edges_tests;
 #[cfg(test)]
 mod mezzotint_lab_tests;
 #[cfg(test)]
