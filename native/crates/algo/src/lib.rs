@@ -1705,6 +1705,8 @@ mod filter_gallery_glass_textures_tests;
 #[cfg(test)]
 mod filter_gallery_ink_outlines_tones_tests;
 #[cfg(test)]
+mod quantize_preserve_exact_tests;
+#[cfg(test)]
 mod filter_gallery_texturizer_textures_tests;
 #[cfg(test)]
 mod minimum_32_bit_tests;
