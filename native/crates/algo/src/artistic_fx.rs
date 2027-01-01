@@ -503,13 +503,27 @@ fn voronoi(x: f32, y: f32, cell: f32, seed: u32) -> (f32, f32, (f32, f32)) {
     (d1, d2, p1)
 }
 
-/// Brightens highlights (Film Grain / Smudge Stick "Highlight Area" and "Intensity").
-fn highlights(p: Px, l: f32, area: f32, intensity: f32) -> Px {
-    if area <= 0.0 {
-        return p;
-    }
-    let m = smoothstep(1.0 - area / 20.0 * 0.75, 1.02, l) * (1.0 - intensity / 10.0 * 0.6);
-    map(p, |v| v + (1.0 - v) * m)
+/// The strongest channel.
+fn brightness(p: &Px) -> f32 {
+    p[0].max(p[1]).max(p[2])
+}
+
+/// `p` with `to` as its strongest channel and the proportions between the channels kept. Black has none and turns gray.
+fn with_brightness(p: Px, to: f32) -> Px {
+    let from = brightness(&p);
+    if from > 0.0 { map(p, |v| v / from * to) } else { grey(to) }
+}
+
+/// Lifts the light tones of `p`. `before` is its brightness without Film Grain's grain or the darker tones of Smudge Stick.
+/// Highlight Area 0 to 20 moves the start of the lift from 201 down to 0 and the tone lifted all the way to white from 255
+/// down to 145, both measured (#28520). Intensity is how much of the lift is added.
+fn highlights(p: Px, before: f32, area: f32, intensity: f32) -> Px {
+    let area = area / 20.0;
+    let (start, full) = (0.787 * (1.0 - area), 1.0 - 0.432 * area);
+    let lift = clamp01((before - start) / (full - start)) * intensity / 10.0;
+    let own = brightness(&p);
+    // Brighter than white, as in a 32-bit picture, there is nothing left to lift.
+    with_brightness(p, own.max(clamp01(own + lift)))
 }
 
 /// Pixels an effect reads around an output pixel.
@@ -522,18 +536,26 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         // Traced over the whole image before tiling (see [`Prepared`]).
         F::Cutout => 0,
         F::DryBrush | F::Fresco => kuwahara_reach(1 + g("brushSize") as usize) + gs(1.0) + 2,
+        F::Grain if grain_streaks(e) => gs(STREAK_SIGMA),
         F::FilmGrain | F::DiffuseGlow | F::ChalkCharcoal | F::Reticulation | F::Grain | F::MosaicTiles | F::Texturizer => 0,
-        F::RoughPastels => gs(0.6 + 1.2) + ((2.0 + g("strokeLength")) / 2.0) as i32 + 3,
+        F::RoughPastels if g("relief") == 0.0 => 0,
+        // Half a diagonal stroke, its stagger and the bilinear tap.
+        F::RoughPastels => (g("strokeLength") * 0.5).round() as i32 + (1.0 + g("strokeDetail") * 0.5).ceil() as i32 + 1,
         F::NeonGlow => gs(g("glowSize").abs() * 0.6 + 0.5),
         F::PaintDaubs => kuwahara_reach(daubs_radius(e)) + gs(1.5) + 1,
         F::PaletteKnife => kuwahara_reach((g("strokeSize") / 3.0).max(1.0) as usize) + gs(g("softness") * 0.5),
-        F::PlasticWrap => gs(plastic_sigma(e)) + 2,
+        F::PlasticWrap if g("highlightStrength") == 0.0 => 0,
+        F::PlasticWrap => gs(plastic_spread(e)).max(gs(plastic_sigma(e))) + 1,
         F::PosterEdges => gs(0.6 + g("edgeThickness") * 0.6) + 2,
-        F::SmudgeStick => (g("strokeLength") * 1.5) as i32 + 2,
+        // Twice: hidden pixels within one spread take their colour from up to one spread further.
+        F::SmudgeStick => 2 * smudge_stick_spread(e),
         F::Sponge => kuwahara_reach(1 + g("brushSize") as usize),
         F::Underpainting => gs(underpainting_spread(e)),
         F::Watercolor => kuwahara_reach(watercolor_radius(e)) + 2,
-        F::AccentedEdges => gs(0.4 + g("smoothness") * 0.3) + gs(g("edgeWidth") * 0.5) + 2,
+        F::AccentedEdges => {
+            let (radius, width) = accented_window(e);
+            (radius + width.div_ceil(2)) as i32
+        }
         F::AngledStrokes => gs(0.8) + (g("strokeLength").max(3.0) / 2.0) as i32 + gs(1.0) + 3,
         // The soft base and the diagonal strokes read the same source. Sharpening reads their result.
         F::Crosshatch => ((g("strokeLength") / 2.0) as i32 + 1).max(gs(HATCH_SIGMA)) + gs(HATCH_SIGMA),
@@ -686,7 +708,14 @@ fn daubs_radius(e: &GalleryEffect) -> usize {
     r.max(1.0) as usize
 }
 fn plastic_sigma(e: &GalleryEffect) -> f32 {
-    0.5 + e.get("smoothness") * 0.5 + (15.0 - e.get("detail")) * 0.2
+    0.4 + (15.0 - e.get("detail")) * 0.3 + e.get("smoothness") * 0.12
+}
+
+/// The sheen's blur at Smoothness 1, the narrowest.
+const PLASTIC_SPREAD_MIN: f32 = 13.6;
+
+fn plastic_spread(e: &GalleryEffect) -> f32 {
+    12.0 + e.get("smoothness") * 1.6
 }
 fn watercolor_radius(e: &GalleryEffect) -> usize {
     1 + ((15.0 - e.get("brushDetail")) / 2.5) as usize
@@ -706,19 +735,39 @@ pub(crate) fn reach(effects: &[GalleryEffect]) -> i32 {
     effects.iter().map(effect_reach).fold(0, i32::saturating_add)
 }
 
+/// How far Smudge Stick reads around a pixel: the full tip and the longest possible extension.
+fn smudge_stick_spread(e: &GalleryEffect) -> i32 {
+    (0.8 * e.get("strokeLength").sqrt()).round() as i32 + 2
+}
+
+/// Smoothness rounds the corners with a median, then Edge Width gives the width of
+/// the rim on the smoothed outline. Both windows contribute to the tile reach.
+fn accented_window(e: &GalleryEffect) -> (usize, usize) {
+    let radius = ((e.get("smoothness") - 1.0) * 0.5).round() as usize;
+    (radius, e.get("edgeWidth").round() as usize)
+}
+
+/// Whether the effect leaves every pixel as it is (Rough Pastels without Relief).
+fn changes_nothing(e: &GalleryEffect) -> bool {
+    e.filter == F::RoughPastels && e.get("relief") == 0.0
+}
+
 /// Runs a stack of effects over `out` (the source covers `out` grown by [`reach`]).
 pub(crate) fn run(effects: &[GalleryEffect], src: &Image, out: Rect, ctx: &Ctx) -> Vec<f32> {
     let n = src.ch;
     let r = src.rect;
     let (w, h) = (r.width() as usize, r.height() as usize);
+    // The reach that sized `src` comes from the clamped values, so the pixels must use them too.
+    // An effect that changes nothing is left out, so a stack of them returns the source as it is
+    // (`finish` would clamp the colour of a float document).
+    let effects: Vec<GalleryEffect> = effects.iter().map(GalleryEffect::clamped).filter(|e| !changes_nothing(e)).collect();
     if effects.is_empty() || w == 0 || h == 0 {
         return src.crop(out);
     }
     let mut win = Win { r, w, h, c: src.data.chunks_exact(n).map(|px| rgb(rgba(ctx, px))).collect() };
     let hidden = hidden_mask(src, r, ctx);
-    // The reach that sized `src` comes from the clamped values, so the pixels must use them too.
-    for e in effects.iter().map(GalleryEffect::clamped) {
-        apply(&e, &mut win, &hidden, ctx);
+    for e in &effects {
+        apply(e, &mut win, &hidden, ctx);
     }
     finish(&win, src, out, ctx)
 }
@@ -789,7 +838,7 @@ fn finish(win: &Win, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f32> {
 /// Applies one gallery effect to the working window in place. Each category handles its own
 /// filters and reports whether the effect was one of them.
 fn apply(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) {
-    let handled = apply_artistic(e, win)
+    let handled = apply_artistic(e, win, hidden)
         || apply_brush_strokes(e, win)
         || apply_distort(e, win)
         || apply_sketch(e, win, ctx)
@@ -803,7 +852,7 @@ fn underpainting_spread(e: &GalleryEffect) -> f32 {
 
 /// Artistic filters: the painterly looks of the gallery.
 /// Filter Gallery effects: each runs on the tile window whose margin covers the effects' reach.
-fn apply_artistic(e: &GalleryEffect, win: &mut Win) -> bool {
+fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
     let (fg, bg) = (rgb(e.foreground), rgb(e.background));
@@ -847,9 +896,10 @@ fn apply_artistic(e: &GalleryEffect, win: &mut Win) -> bool {
             let (area, inten) = (g("highlightArea"), g("intensity"));
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let l = lum(&win.c[i]);
-                let n = (hash01(x, y, 0, 31) - 0.5) * grain * 0.5 * (0.3 + 2.8 * l * (1.0 - l));
-                win.c[i] = highlights(map(win.c[i], |v| v + n), l, area, inten);
+                // Grain 20 leaves only noise, and at 4 a fifth of every tone is noise, as strong on black as on gray (#28464).
+                let v = brightness(&win.c[i]);
+                let grainy = with_brightness(win.c[i], v + (hash01(x, y, 0, 31) - v) * grain);
+                win.c[i] = highlights(grainy, v, area, inten);
             }
         }
         F::NeonGlow => {
@@ -896,59 +946,148 @@ fn apply_artistic(e: &GalleryEffect, win: &mut Win) -> bool {
             blur3(&mut win.c, w, h, g("softness") * 0.5);
         }
         F::PlasticWrap => {
-            let hs = g("highlightStrength") / 20.0;
-            let mut l = win.lum();
-            blur1(&mut l, w, h, plastic_sigma(e));
-            let (gx, gy) = sobel(&l, w, h);
-            let lv = normalize3([-0.45, -0.65, 1.0]);
-            let hv = normalize3([lv[0], lv[1], lv[2] + 1.0]);
-            for i in 0..win.c.len() {
-                let k = 14.0;
-                let n = normalize3([-k * gx[i], -k * gy[i], 1.0]);
+            let strength = g("highlightStrength") / 20.0;
+            if strength == 0.0 {
+                return true;
+            }
+            // Spread edge strength into flat areas. A gentle gradient on its own
+            // should not light the entire surface.
+            let mut height = win.lum();
+            let mut edges = grad_mag(&height, w, h);
+            for v in &mut edges {
+                *v = (*v - 0.006).max(0.0);
+            }
+            blur1(&mut edges, w, h, plastic_spread(e));
+            let broaden = plastic_spread(e) / PLASTIC_SPREAD_MIN;
+
+            // The smaller relief supplies the sharp, directional rim.
+            let sigma = plastic_sigma(e);
+            blur1(&mut height, w, h, sigma);
+            let (gx, gy) = sobel(&height, w, h);
+            let hv = normalize3([-0.25, -0.35, 1.0]);
+            let detail = g("detail") / 16.0;
+            let smooth = (g("smoothness") - 1.0) / 14.0;
+            // Closely spaced edges reflect together most at intermediate Detail.
+            // At either extreme the individual highlights are too narrow or too broad.
+            let reflection = (1.0 - (1.0 - smooth).powi(3)) * detail * (1.0 - detail) * 4.5;
+            for (i, p) in win.c.iter_mut().enumerate() {
+                let n = normalize3([-12.0 * gx[i], -12.0 * gy[i], 1.0]);
                 let ndh = (n[0] * hv[0] + n[1] * hv[1] + n[2] * hv[2]).max(0.0);
-                let tilt = 1.0 - n[2];
-                let spec = ndh.powf(30.0) * smoothstep(0.01, 0.12, tilt) + smoothstep(0.25, 0.6, tilt) * 0.25;
-                win.c[i] = map(win.c[i], |v| v * 0.88 + spec * hs * 1.3);
+                let rim = smoothstep(0.01, 0.3, 1.0 - n[2]) * (ndh.powi(24) - 0.3);
+
+                // Let the rim take over from the broad sheen on a slope.
+                let slope = (gx[i] * gx[i] + gy[i] * gy[i]).sqrt();
+                // A wider blur lowers the peak of a long edge in proportion to its width and
+                // of a small patch, whose strength spreads over both axes, with the square of
+                // it. Compare the blurred strength scaled back to the narrowest blur's width.
+                let spread = smoothstep(0.0006, 0.005, edges[i] * broaden * broaden) * (1.0 - 0.75 * smoothstep(0.002, 0.004, slope));
+                let dense = smoothstep(0.025, 0.12, edges[i]);
+                let weight = spread * (1.0 - dense) + reflection * dense;
+                let [r, g, b] = *p;
+                // Reflect a neutral light so the brightest channel can dim as the others rise.
+                let mid = 0.5 * (r.max(g).max(b) + r.min(g).min(b));
+                let light = 0.38 + 0.44 * clamp01(mid);
+                let light = light + dense * (0.63 + 0.24 * smooth - light);
+                *p = map(*p, |v| v + strength * (0.6 * weight * (light - v) + rim * (1.0 - 0.8 * dense)));
             }
         }
         F::PosterEdges => {
-            let mut l = win.lum();
-            blur1(&mut l, w, h, 0.6 + g("edgeThickness") * 0.6);
-            let edge = grad_mag(&l, w, h);
-            let inten = g("edgeIntensity") / 10.0;
-            let levels = g("posterization") + 2.0;
-            for i in 0..win.c.len() {
-                let ink = smoothstep(0.015, 0.06, edge[i] * (1.0 + inten * 3.0)) * (0.55 + inten * 0.45);
-                win.c[i] = map(win.c[i], |v| posterize(v, levels) * (1.0 - ink));
+            let thickness = g("edgeThickness");
+            let gain = (5.4 + 2.4 * g("edgeIntensity")) / (1.0 + 0.1 * thickness);
+            let step = 128.0 / g("posterization").exp2();
+            let mut local: Vec<_> = win.c.iter().map(brightness).collect();
+            let mut wide = local.clone();
+            // Quantise the strongest channel in steps of 128, 64, ... 2
+            // levels, keeping the other channels in proportion. The rounded
+            // tone map is softened by one pixel, so band interiors stay on one
+            // level and only the transitions between bands blend.
+            let mut band: Vec<_> = local.iter().map(|&v| clamp01((v * 255.0 / step).round() * step / 255.0)).collect();
+            box_blur_n(&mut band, w, h, 1, 1);
+            // Only pixels darker than their wider surroundings get ink, so a
+            // ramp stays clean.
+            box_blur_n(&mut local, w, h, 1, 1);
+            blur1(&mut wide, w, h, 0.6 + thickness * 0.6);
+            box_blur_n(&mut wide, w, h, 1, 2);
+            for (i, p) in win.c.iter_mut().enumerate() {
+                let ink = clamp01((wide[i] - local[i] - 0.007) * gain);
+                *p = with_brightness(*p, band[i] * (1.0 - ink));
             }
         }
         F::RoughPastels => {
-            // Chalk strokes up to the right; Stroke Detail keeps more of the image inside them.
-            let len = g("strokeLength");
-            let det = (g("strokeDetail") - 1.0) / 19.0;
-            if len >= 1.0 {
-                let mut soft = win.c.clone();
-                blur3(&mut soft, w, h, 0.6 + (1.0 - det) * 1.2);
-                let src = Win { r: win.r, w, h, c: soft };
-                for i in 0..win.c.len() {
-                    let (x, y) = win.xy(i);
-                    let (c, t) = paint_stroke(&src, x, y, (1, -1), 2.0 + len, 1.5, 51);
-                    // A chalk stroke is a little lighter in its middle, grainy along its length.
-                    let n = (strokes(x, y, (1, -1), 2.0 + len * 0.5, 0.8, 52) - 0.5) * 0.12 + (0.5 - (t - 0.5).abs()) * 0.06;
-                    win.c[i] = map(mix(c, win.c[i], det * 0.6), |v| v + n);
-                }
+            let relief = g("relief");
+            if relief == 0.0 {
+                return true;
             }
-            // Bright areas are thick chalk; in dark ones it's scraped off to show the texture.
-            texturize_by(win, e.choice("texture"), g("scaling"), g("relief"), e.choice("light"), e.flag("invert"), |p| 0.15 + 0.85 * (1.0 - clamp01(lum(p))));
+            let len = g("strokeLength");
+            let detail = g("strokeDetail");
+            let kind = e.choice("texture");
+            let scale = g("scaling") / 100.0;
+            let (lx, ly) = light_dir(e.choice("light"));
+            let gain = relief * 8.0 / (50.0 - relief).max(0.001);
+            let sign = if e.flag("invert") { -1.0 } else { 1.0 };
+            let mut src = Win { r: win.r, w, h, c: win.c.clone() };
+            line_blur3(&mut src.c, w, h, (1, -1), (len * 0.5).round() as usize);
+            let gradients = grad_mag(&win.lum(), w, h);
+            for (i, &gradient) in gradients.iter().enumerate() {
+                let (x, y) = win.xy(i);
+                // Only the side of a thread facing the light catches chalk. Relief
+                // fills in the partly covered pixels without changing the pigment.
+                let at = |d: f32| {
+                    let sample = |side: f32| texture(kind, x as f32 + d * lx - side * ly, y as f32 + d * ly + side * lx, scale);
+                    if kind == "canvas" {
+                        // Average over the two alternating strands of the weave.
+                        let half = 1.75 * scale;
+                        (sample(-half) + sample(half)) * 0.5
+                    } else {
+                        sample(0.0)
+                    }
+                };
+                let slope = sign * (at(-1.0) - at(1.0));
+                if slope <= 0.0 {
+                    continue;
+                }
+                let mask = clamp01(slope * gain);
+                // Stagger the strokes across the border even at zero length.
+                let offset = (strokes(x, y, (1, -1), len + 1.0, 1.0, 51) - 0.5) * (2.0 + detail);
+                let paint = src.sample(x as f32 + 0.5 + offset, y as f32 + 0.5 - offset);
+                let colour = mix(win.c[i], paint, 0.44);
+                // Detail deepens gradual transitions, leaving flat colours and hard steps alone.
+                let shade = 0.021 * detail * gradient / (gradient + 0.001) * (1.0 - smoothstep(0.005, 0.12, gradient));
+                let chalk = map(colour, |v| clamp01(v * 1.44 - 0.2 - shade));
+                win.c[i] = mix(win.c[i], chalk, mask);
+            }
         }
         F::SmudgeStick => {
-            line_blur3(&mut win.c, w, h, (1, 1), (g("strokeLength") * 1.5) as usize);
+            let length = g("strokeLength");
             let (area, inten) = (g("highlightArea"), g("intensity"));
-            for p in &mut win.c {
-                let l = lum(p);
-                let q = map(*p, |v| v * (0.7 + 0.3 * l));
-                *p = highlights(q, l, area, inten);
-            }
+            // The colour stored under transparency must not darken the visible edge.
+            bleed_into_hidden(&mut win.c, hidden, w, h, smudge_stick_spread(e));
+            let tones: Vec<_> = win.c.iter().map(brightness).collect();
+            let origin = win.r;
+            let extra = 0.8 * length.sqrt();
+            par_rows(&mut win.c, w, 1, |y, row| {
+                for (x, p) in row.iter_mut().enumerate() {
+                    let (px, py) = (origin.x0 + x as i32, origin.y0 + y as i32);
+                    // Far from the origin the noise lattice saturates and leaves its 0–1 range,
+                    // so keep the streak inside it: the tip length stays within the tile margin.
+                    let streak = clamp01(if length == 0.0 { hash01(px, py, 0, 59) } else { strokes(px, py, (1, 1), 1.5 * length, 0.7, 59) });
+                    // Spread the darkest tone under the tip, retaining the hue
+                    // at this pixel so neighbouring colours keep a crisp border.
+                    let at = |x: usize, y: usize| tones[y * w + x];
+                    let mut m = at(x, y).min(at((x + 1).min(w - 1), y)).min(at(x, (y + 1).min(h - 1)));
+                    for d in 1..=2 {
+                        m = m.min(at(x.saturating_sub(d), y)).min(at(x, y.saturating_sub(d)));
+                    }
+                    // Longer strokes pick up more of the dark tone above and
+                    // to the left. Vary their tips along the same fine streaks.
+                    let end = 2 + (extra * (1.0 - streak)).round() as usize;
+                    for d in 1..=end {
+                        m = m.min(at(x.saturating_sub(d), y.saturating_sub(d)));
+                    }
+                    let grain = 0.12 * streak.powi(3) * (1.0 - clamp01(m));
+                    *p = highlights(with_brightness(*p, m * 0.8275 + grain), m, area, inten);
+                }
+            });
         }
         F::Sponge => {
             kuwahara(win, 1 + g("brushSize") as usize);
@@ -1019,15 +1158,38 @@ fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win) -> bool {
     let (w, h) = (win.w, win.h);
     match e.filter {
         F::AccentedEdges => {
-            let mut l = win.lum();
-            blur1(&mut l, w, h, 0.4 + g("smoothness") * 0.3);
-            let mut edge = grad_mag(&l, w, h);
-            blur1(&mut edge, w, h, g("edgeWidth") * 0.5);
-            let eb = g("edgeBrightness") / 50.0;
-            for i in 0..win.c.len() {
-                let k = clamp01(edge[i] * 6.0);
-                win.c[i] =
-                    if eb >= 0.5 { map(win.c[i], |v| v + (1.0 - v) * k * (eb - 0.5) * 2.0) } else { map(win.c[i], |v| v * (1.0 - k * (0.5 - eb) * 2.0)) };
+            let (radius, width) = accented_window(e);
+            // Equal peaks make no edge, even where the hue changes. A median rounds
+            // corners without spreading out a straight step or flattening a ramp.
+            // The median reads `radius` pixels past every pixel of the window. A tile's
+            // window already holds that margin as pixels no one outputs, but the window
+            // may also end at the canvas edge (after a Cutout), so the edge pixels are
+            // repeated into the margin and every pixel of the window gets its median.
+            if w == 0 || h == 0 {
+                return true;
+            }
+            // The padded image is in local coordinates, so that a window at the last
+            // document coordinates (where `Rect::inflate` saturates) keeps its full margin.
+            let (pw, ph) = (w + 2 * radius, h + 2 * radius);
+            let padded = Rect::new(0, 0, pw as i32, ph as i32);
+            let mut data = Vec::with_capacity(pw * ph);
+            for y in 0..ph {
+                let row = y.saturating_sub(radius).min(h - 1) * w;
+                data.extend((0..pw).map(|x| brightness(&win.c[row + x.saturating_sub(radius).min(w - 1)])));
+            }
+            let peaks = Image { rect: padded, ch: 1, data };
+            let inner = Rect::new(radius as i32, radius as i32, (radius + w) as i32, (radius + h) as i32);
+            let smoothed = crate::noise::median(&peaks, inner, radius as f32, None);
+            let ranges = window_range(smoothed.as_chunks::<1>().0, w, h, width);
+            // A ramp rising one level per pixel gains about 7 levels at the default
+            // width and brightness, 13 at full brightness (#28528).
+            let gain = (g("edgeBrightness") - 25.0) * 0.25;
+            for (p, [range]) in win.c.iter_mut().zip(ranges) {
+                if range > 0.0 && gain != 0.0 {
+                    // Brighter than white, as in a 32-bit picture, a rim never pulls the pixel down to white.
+                    let own = brightness(p);
+                    *p = with_brightness(*p, (own + gain * range).clamp(0.0, own.max(1.0)));
+                }
             }
         }
         F::AngledStrokes => {
@@ -1528,12 +1690,11 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, ctx: &Ctx) -> bool {
 /// Per channel, the largest minus the smallest value of the window around each pixel that reaches
 /// `ceil(width / 2)` pixels left and up and `floor(width / 2)` right and down, cut off at the
 /// border. A straight step comes out as a line exactly `width` pixels wide.
-fn window_range(c: &[Px], w: usize, h: usize, width: usize) -> Vec<Px> {
+fn window_range<const N: usize>(c: &[[f32; N]], w: usize, h: usize, width: usize) -> Vec<[f32; N]> {
     let (before, after) = (width.div_ceil(2), width / 2);
-    let join = |(lo, hi): (Px, Px), (l, m): (Px, Px)| {
-        ([lo[0].min(l[0]), lo[1].min(l[1]), lo[2].min(l[2])], [hi[0].max(m[0]), hi[1].max(m[1]), hi[2].max(m[2])])
-    };
-    let none = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    type Bounds<const N: usize> = ([f32; N], [f32; N]);
+    let join = |(lo, hi): Bounds<N>, (l, m): Bounds<N>| (std::array::from_fn(|i| lo[i].min(l[i])), std::array::from_fn(|i| hi[i].max(m[i])));
+    let none = ([f32::INFINITY; N], [f32::NEG_INFINITY; N]);
     let mut rows = vec![none; c.len()];
     par_rows(&mut rows, w, 1, |y, row| {
         for (x, o) in row.iter_mut().enumerate() {
@@ -1541,15 +1702,69 @@ fn window_range(c: &[Px], w: usize, h: usize, width: usize) -> Vec<Px> {
             *o = c[y * w + a..=y * w + z].iter().fold(none, |acc, &p| join(acc, (p, p)));
         }
     });
-    let mut out = vec![[0.0; 3]; c.len()];
+    let mut out = vec![[0.0; N]; c.len()];
     par_rows(&mut out, w, 1, |y, row| {
         let (a, z) = (y.saturating_sub(before), (y + after).min(h - 1));
         for (x, o) in row.iter_mut().enumerate() {
             let (lo, hi) = (a..=z).fold(none, |acc, yy| join(acc, rows[yy * w + x]));
-            *o = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+            *o = std::array::from_fn(|i| hi[i] - lo[i]);
         }
     });
     out
+}
+
+const STREAK_SIGMA: f32 = 3.0;
+
+fn grain_streaks(e: &GalleryEffect) -> bool {
+    e.get("intensity") > 0.0 && matches!(e.choice("grainType"), "horizontal" | "vertical")
+}
+
+/// Approximate the patch tones and correlations in #28849. Only the hue comes from
+/// the blurred image, so even small black and white checks keep their sharp edges.
+fn streak_grain(p: Px, tint: Px, x: i32, y: i32, vertical: bool, intensity: f32, seed: u32) -> Px {
+    let (along, across) = if vertical { (y, x) } else { (x, y) };
+    // A common value along each line plus a two-pixel average for fine grain.
+    // Share some of each with adjacent lines to give the streaks their width.
+    let line = |row: i32| {
+        let base = hash01(row, 0, 0, seed) - 0.5;
+        let grain = hash01(row, along, 1, seed) + hash01(row, along.wrapping_sub(1), 1, seed) - 1.0;
+        base + 0.6 * grain
+    };
+    let noise = line(across) + 0.4 * (line(across.wrapping_sub(1)) + line(across.wrapping_add(1)));
+
+    // Equal weights keep the three primaries equally dark. Steepen the ramp and
+    // taper the noise at both ends. Vertical has darker midtones than Horizontal.
+    // The sum is in f64: three near-maximum F32 channels overflow f32 and the mean turns to NaN.
+    let mean = ((f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0) as f32;
+    let u = clamp01(mean + 0.11 * (brightness(&p) - mean));
+    let tone = u * u / (u * u + (1.0 - u) * (1.0 - u));
+    let middle = 4.0 * tone * (1.0 - tone);
+    let center = if vertical { tone - 0.1 * middle * middle * middle } else { tone };
+    let target = clamp01(center + middle * noise * intensity * 0.92);
+    // Fade in the tone curve up to the measured default, then increase the noise.
+    let replacement = with_brightness(tint, target);
+    let share = (intensity / 0.4).min(1.0);
+    // Interpolating to a full share can lose the end value to rounding with huge channels.
+    if share >= 1.0 { replacement } else { mix(p, replacement, share) }
+}
+
+/// The colour of `c` blurred with `sigma`, counting only the visible pixels with finite colours, so
+/// the hidden colour of an erased pixel (or an invalid sample) never reaches its neighbours. A
+/// pixel with nothing visible in reach keeps its own colour.
+fn visible_blur(c: &[Px], hidden: &[bool], (w, h): (usize, usize), sigma: f32) -> Vec<Px> {
+    let seen = |i: usize, p: &Px| hidden.get(i) != Some(&true) && p.iter().all(|v| v.is_finite());
+    let mut weight: Vec<f32> = c.iter().enumerate().map(|(i, p)| if seen(i, p) { 1.0 } else { 0.0 }).collect();
+    let mut colors: Vec<Px> = c.iter().zip(&weight).map(|(p, &v)| if v > 0.0 { *p } else { [0.0; 3] }).collect();
+    blur3(&mut colors, w, h, sigma);
+    blur1(&mut weight, w, h, sigma);
+    // The running sums leave a rounding residue where no visible pixel is in reach.
+    // The colour and weight planes are rounded on their own, so for near-maximum colours their f32
+    // quotient can pass the f32 range: divide in f64 and keep the result finite.
+    let finite = f64::from(f32::MAX);
+    for ((q, &v), p) in colors.iter_mut().zip(&weight).zip(c) {
+        *q = if v > 1e-6 { map(*q, |t| (f64::from(t) / f64::from(v)).clamp(-finite, finite) as f32) } else { *p };
+    }
+    colors
 }
 
 /// Stylize and Texture filters.
@@ -1591,6 +1806,7 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
         F::Grain => {
             let (it, co) = (g("intensity") / 100.0, g("contrast") / 100.0);
             let ty = e.choice("grainType");
+            let tint = grain_streaks(e).then(|| visible_blur(&win.c, hidden, (w, h), STREAK_SIGMA));
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
                 let hc = |c: u32| hash01(x, y, c, e.noise(211)) - 0.5;
@@ -1618,8 +1834,9 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
                         let st = if lum(&p) > hash01(x, y, 5, e.noise(211)) { bg } else { fg };
                         mix(p, st, 0.3 + it * 0.7)
                     }
-                    "horizontal" => map(p, |v| v + (vnoise(x as f32 / 25.0, y as f32, e.noise(216)) - 0.5) * it),
-                    "vertical" => map(p, |v| v + (vnoise(x as f32, y as f32 / 25.0, e.noise(217)) - 0.5) * it),
+                    "horizontal" | "vertical" => tint.as_ref().map_or(p, |colors| {
+                        streak_grain(p, colors[i], x, y, ty == "vertical", it, e.noise(if ty == "vertical" { 217 } else { 216 }))
+                    }),
                     "speckle" => {
                         // The one type that stays the same on every run (#28862).
                         if hash01(x, y, 6, 211) < it * 0.1 {
@@ -2026,7 +2243,8 @@ mod tests {
             let mut c = vec![[1.0; 3]; w * h];
             c[4 * w + 12] = [0.0; 3];
             let mut win = Win { r: Rect::new(0, 0, w as i32, h as i32), w, h, c };
-            assert!(apply_artistic(&e, &mut win));
+            let hidden = vec![false; win.w * win.h];
+            assert!(apply_artistic(&e, &mut win, &hidden));
             assert!(win.c.iter().flatten().all(|v| (0.0..=1.0).contains(v)), "{coverage} {relief}");
         }
     }

@@ -1660,6 +1660,20 @@ mod filter_gallery_sprayed_strokes_tests;
 mod filter_gallery_ocean_ripple_magnitude_tests;
 #[cfg(test)]
 mod filter_gallery_seed_random_pattern_tests;
+#[cfg(test)]
+mod lens_flare_prime35_tests;
+#[cfg(test)]
+mod artistic_plastic_wrap_tests;
+#[cfg(test)]
+mod artistic_smudge_stick_tests;
+#[cfg(test)]
+mod artistic_rough_pastels_tests;
+#[cfg(test)]
+mod filter_gallery_accented_edges_rims_tests;
+#[cfg(test)]
+mod artistic_poster_edges_tests;
+#[cfg(test)]
+mod filter_gallery_grain_streaks_tests;
 /// The current upstream sampler through the identical source/selection/tile pipeline.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
