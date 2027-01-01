@@ -215,3 +215,12 @@ Select-String -Path entry\build-profile.json5 -Pattern "abiFilters|obfuscation|e
 - **更新内容**：Camera Raw 滤镜与预设、6 色通道 HSL、HDR 色调 + 10 款新滤镜、撤销 64 步、多图钉变形与实时预览、扩展背景、选区笔、大图导入/合成/模糊性能优化、cgroup 可读修复（PSD/大 PNG 导入）
 - **报告与证据**：`verify-artifacts/1.0.4-20261229/REPORT.md`
 - **提审**：版本特性文案 `docs/launch/新版本特性.md`；上传前确认包名/证书未被改动；2026-12-29 已上传 1.0.4（1000010）并提交审核，状态「新版本 - 预审中」（`docs/launch/AGC上传记录-1.0.4.md`）
+## 六（补充 6）、1.0.5 出包记录（2027-01-01）
+
+- **产物**：`build/outputs/release/photocraft-release-signed.app`（32,446,677 B / 30.94 MB，15:34 构建）
+- **版本**：versionCode **1000011** / versionName **1.0.5**（已上架 1.0.4 包 versionCode 1000010 严格递增）；module.json debug=false；deviceTypes=phone,tablet,2in1
+- **验签**：`hap-sign-tool verify-app` success，SHA-256 digest true；SHA-256 `E19F523FE43F9AF328C68F4165DB6373E478045702217281A3EF69672B7F45A3`
+- **自检**：无 requestPermissions；HAP 内 6 个 .so 齐全（arm64-v8a + x86_64 × libc++_shared/libentry/libphotocraft_core）
+- **回归**：同源代码 debug 主 HAP（68,793,516 B / 65.61 MB，ArkTS error 0，零权限与 ≤70 MB 门禁 PASS）真机 BRE-AL80（4GJBB25213005674）**172/172 hypium PASS**（`hypium-20270101-r9-real.log`，taskconsuming=18691 ms）
+- **更新内容**：滤镜画廊升级（Plastic Wrap、Smudge Stick、Rough Pastels、Accented Edges、Poster Edges、Grain 条纹、Lens Flare Prime 35）、11 种滤镜随机图案与 Crystallize 边界抗锯齿、更多滤镜边缘/透明/瓦片一致性对齐、PSD 可编辑样式与 Shear 智能滤镜曲线、DNG 关键字、Sharpen 3×3、Indexed Color 抖动强度、SVG 大画布测量、CMYK 覆盖瓦片跳过与画笔描边快路径、32 位浮点像素保留与透明区域串色修复
+- **提审**：版本特性文案 `docs/launch/新版本特性.md`（744/1000 字）；2027-01-01 15:39 已上传 1.0.5（1000011）并提交审核，状态「新版本 - 预审中」（`docs/launch/AGC上传记录-1.0.5.md`）
