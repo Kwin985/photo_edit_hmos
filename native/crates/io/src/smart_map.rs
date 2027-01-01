@@ -41,6 +41,12 @@ use crate::blocks::{enum_of, get_desc, num};
 #[path = "smart_map/halftone_tests.rs"]
 mod halftone_tests;
 #[cfg(test)]
+#[path = "smart_map/reduce_noise_tests.rs"]
+mod reduce_noise_tests;
+#[cfg(test)]
+#[path = "smart_map/oil_paint_tests.rs"]
+mod oil_paint_tests;
+#[cfg(test)]
 #[path = "smart_map/shear_smart_filter_tests.rs"]
 mod shear_smart_filter_tests;
 
