@@ -1615,6 +1615,10 @@ mod mezzotint_strokes_tests;
 #[cfg(test)]
 mod extrude_transparency_tests;
 #[cfg(test)]
+mod extrude_pyramid_tests;
+#[cfg(test)]
+mod tiles_grid_tests;
+#[cfg(test)]
 mod add_noise_dither_tests;
 #[cfg(test)]
 mod displace_stretch_alignment_tests;
