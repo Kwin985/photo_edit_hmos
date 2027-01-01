@@ -1594,6 +1594,12 @@ const RESULT_BUDGET: usize = 256 << 20;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod find_edges_transparency_tests;
+#[cfg(test)]
+mod high_pass_small_radius_tests;
+#[cfg(test)]
+mod reduce_noise_sharpen_tests;
 /// The current upstream sampler through the identical source/selection/tile pipeline.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
