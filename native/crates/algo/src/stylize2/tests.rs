@@ -62,6 +62,7 @@ fn swept_blocks_match_the_pixel_search_part(part: u64) {
                             level_based: flags & 1 != 0,
                             solid_front: flags & 2 != 0,
                             mask_incomplete: flags & 4 != 0,
+                            incomplete_bounds: bounds,
                             seed: 17,
                         };
                         let out = Rect::new(-17, -2, 24, 29);
@@ -133,7 +134,7 @@ fn thin_and_partial_windows_match() {
                 assert_eq!(bits(wind(&src, out, &ctx, WindMethod::Blast, right, 17)), bits(wind_direct(&src, out, &ctx, WindMethod::Blast, right, 17)));
             }
             for kind in [ExtrudeType::Blocks, ExtrudeType::Pyramids] {
-                let spec = ExtrudeSpec { kind, size: 8.0, depth: 255.0, level_based: true, solid_front: false, mask_incomplete: false, seed: 17 };
+                let spec = ExtrudeSpec { kind, size: 8.0, depth: 255.0, level_based: true, solid_front: false, mask_incomplete: false, incomplete_bounds: bounds, seed: 17 };
                 assert_eq!(bits(extrude(&src, out, &ctx, &spec)), bits(extrude_direct(&src, out, &ctx, &spec)));
             }
         }
@@ -147,7 +148,7 @@ fn block_bounds_cover_float_rounding_and_ties() {
         let ctx = Ctx { bounds, mode: ColorMode::Rgb, alpha: true };
         let src = image(bounds, 4, 1);
         for size in [2.0, 7.0, 19.0] {
-            let spec = ExtrudeSpec { kind: ExtrudeType::Blocks, size, depth: 255.0, level_based: true, solid_front: true, mask_incomplete: false, seed: 42 };
+            let spec = ExtrudeSpec { kind: ExtrudeType::Blocks, size, depth: 255.0, level_based: true, solid_front: true, mask_incomplete: false, incomplete_bounds: bounds, seed: 42 };
             assert!(extrude::blocks(&src, bounds, &ctx, &spec).is_some());
             assert_eq!(bits(extrude(&src, bounds, &ctx, &spec)), bits(extrude_direct(&src, bounds, &ctx, &spec)));
         }
@@ -159,7 +160,7 @@ fn optional_scratch_rejects_large_and_unsupported_geometry() {
     let bounds = Rect::new(0, 0, 1, 1);
     let ctx = Ctx { bounds, mode: ColorMode::Rgb, alpha: true };
     let src = image(bounds, 4, 0);
-    let spec = ExtrudeSpec { kind: ExtrudeType::Blocks, size: 2.0, depth: 255.0, level_based: false, solid_front: true, mask_incomplete: false, seed: 42 };
+    let spec = ExtrudeSpec { kind: ExtrudeType::Blocks, size: 2.0, depth: 255.0, level_based: false, solid_front: true, mask_incomplete: false, incomplete_bounds: bounds, seed: 42 };
     assert!(extrude::blocks(&src, Rect::new(0, 0, 4096, 4096), &ctx, &spec).is_none());
     assert!(wind::streaks(&src, Rect::new(0, 0, 1_048_577, 1), &ctx, WindMethod::Blast, false, 0).is_none());
     let far = Ctx { bounds: Rect::new(10_000_000, 0, 10_000_010, 10), ..ctx };
@@ -200,7 +201,7 @@ fn storage_selection_and_tile_sizes_match_original_kernels() {
                 let src = Image::read_clamped(&s, area.inflate(halo), bounds);
                 let mut raw = match p {
                     FilterParams::Extrude { kind, size, depth, level_based, solid_front, mask_incomplete, seed } => {
-                        extrude_direct(&src, area, &ctx, &ExtrudeSpec { kind, size, depth, level_based, solid_front, mask_incomplete, seed })
+                        extrude_direct(&src, area, &ctx, &ExtrudeSpec { kind, size, depth, level_based, solid_front, mask_incomplete, incomplete_bounds: bounds, seed })
                     }
                     FilterParams::Wind { method, from_right, seed } => wind_direct(&src, area, &ctx, method, from_right, seed),
                     _ => continue,

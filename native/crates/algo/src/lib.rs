@@ -936,20 +936,9 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
         FilterParams::Mezzotint { kind, seed } => pixelate::mezzotint(src, out, ctx, *kind, *seed),
         FilterParams::Pointillize { cell_size, seed, background } => pixelate::pointillize(src, out, ctx, *cell_size, *seed, *background),
         FilterParams::Diffuse { mode, seed } => stylize2::diffuse(src, out, ctx, *mode, *seed),
-        FilterParams::Extrude { kind, size, depth, level_based, solid_front, mask_incomplete, seed } => stylize2::extrude(
-            src,
-            out,
-            ctx,
-            &stylize2::ExtrudeSpec {
-                kind: *kind,
-                size: *size,
-                depth: *depth,
-                level_based: *level_based,
-                solid_front: *solid_front,
-                mask_incomplete: *mask_incomplete,
-                seed: *seed,
-            },
-        ),
+        FilterParams::Extrude { kind, size, depth, level_based, solid_front, mask_incomplete, seed } => {
+            stylize2::extrude(src, out, ctx, &stylize2::ExtrudeSpec::new(*kind, *size, *depth, *level_based, *solid_front, *mask_incomplete, ctx.bounds, *seed))
+        }
         FilterParams::OilPaint { stylization, cleanliness, scale, bristle_detail, lighting, angle, shine } => oil::oil_paint(
             src,
             out,
@@ -1240,6 +1229,15 @@ fn coverage_operation(params: &FilterParams) -> Option<coverage::Operation<'_>> 
     }
 }
 
+/// Edge used by Extrude to drop incomplete cells; only scans `selection` when masking is on.
+fn extrude_edge_bounds(params: &FilterParams, selection: Option<&Surface>, bounds: Rect) -> Rect {
+    if matches!(params, FilterParams::Extrude { mask_incomplete: true, .. }) {
+        selection.map(Surface::content_bounds).filter(|b| !b.is_empty()).map_or(bounds, |sb| sb.intersect(&bounds))
+    } else {
+        bounds
+    }
+}
+
 fn apply_tiled_with_impl(
     surface: &Surface,
     params: &FilterParams,
@@ -1303,6 +1301,7 @@ fn apply_tiled_with_impl(
     let tile = if matches!(params, FilterParams::ShapeBlur { .. } | FilterParams::UnsharpMask { .. }) { tile.clamp(1, 2048) } else { tile };
     let fmt = surface.format();
     let ctx = Ctx { bounds, mode: fmt.mode, alpha: fmt.alpha };
+    let extrude_edge = extrude_edge_bounds(params, selection, bounds);
     // RGB8 Add Noise keeps small Uniform amounts visible by spreading over a whole number of
     // levels plus one extra at the top (#27282); integer storage rounds the result.
     let dither_noise = fmt.mode == ColorMode::Rgb && fmt.sample == photocraft_color::SampleType::U8;
@@ -1432,6 +1431,12 @@ fn apply_tiled_with_impl(
                 }
                 FilterParams::Minimum { radius, preserve } => Some(min_max_ink(src, *t, &ctx, radius, false, preserve, Some(fmt.sample))),
                 FilterParams::Emboss { angle, height, amount } => Some(stylize::emboss(src, *t, &ctx, angle, height, amount, fmt.sample)),
+                FilterParams::Extrude { kind, size, depth, level_based, solid_front, mask_incomplete, seed } => Some(stylize2::extrude(
+                    src,
+                    *t,
+                    &ctx,
+                    &stylize2::ExtrudeSpec::new(kind, size, depth, level_based, solid_front, mask_incomplete, extrude_edge, seed),
+                )),
                 FilterParams::FilterGallery { ref effects } => Some(artistic_fx::run_with_extent(effects, src, *t, &ctx, extent.unwrap_or(src.rect))),
                 _ => Some(kernel(params, src, *t, &ctx)),
             },
@@ -1623,6 +1628,9 @@ mod color_halftone_grid_origin_tests;
 #[cfg(test)]
 mod mezzotint_strokes_tests;
 #[cfg(test)]
+mod extrude_grid_tests;
+#[cfg(test)]
+mod extrude_mask_incomplete_tests;
 mod extrude_transparency_tests;
 #[cfg(test)]
 mod extrude_pyramid_tests;
