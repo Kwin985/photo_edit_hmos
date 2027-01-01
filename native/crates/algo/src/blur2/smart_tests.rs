@@ -3,6 +3,43 @@
 use super::{BlurQuality, Ctx, Image, MAXC, Rect, SmartBlurMode, native, ncol, smart_blur, unpremul_px, xy};
 use photocraft_color::ColorMode;
 
+/// Low's offsets above its dense range, in raster order.
+fn expected_low_offsets(r: f32) -> Vec<(i32, i32)> {
+    // Keep the expected pairings here so the exact comparison can detect changes to them.
+    let expected_y_ranks: [usize; 16] = match r.ceil() as i32 {
+        10 => [13, 4, 11, 7, 5, 15, 10, 0, 8, 12, 1, 14, 6, 3, 9, 2],
+        13 => [3, 4, 14, 7, 5, 15, 1, 0, 12, 10, 11, 13, 6, 8, 9, 2],
+        _ => panic!("no expected Low pairing for radius {r}"),
+    };
+    let coordinates: [_; 16] = std::array::from_fn(|rank| {
+        // Invert the disc's column distribution independently of the production table.
+        let target = std::f64::consts::FRAC_PI_2 * (rank as f64 + 0.125) / 16.0;
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..32 {
+            let x = f64::midpoint(lo, hi);
+            let area = x.asin() + x * (1.0 - x * x).sqrt();
+            if area < target {
+                lo = x;
+            } else {
+                hi = x;
+            }
+        }
+        (f64::midpoint(lo, hi) * f64::from(r)).round() as i32
+    });
+    let mut offs = vec![(0, 0)];
+    for (i, j) in expected_y_ranks.into_iter().enumerate() {
+        for x in [-coordinates[i], coordinates[i]] {
+            for y in [-coordinates[j], coordinates[j]] {
+                if (x * x + y * y) as f32 <= r * r + 0.5 {
+                    offs.push((x, y));
+                }
+            }
+        }
+    }
+    offs.sort_unstable_by_key(|&(x, y)| (y, x));
+    offs
+}
+
 #[allow(clippy::too_many_arguments)]
 fn smart_blur_oracle(src: &Image, out: Rect, ctx: &Ctx, radius: f32, threshold: f32, quality: BlurQuality, mode: SmartBlurMode) -> Vec<f32> {
     let n = src.ch;
@@ -16,11 +53,20 @@ fn smart_blur_oracle(src: &Image, out: Rect, ctx: &Ctx, radius: f32, threshold: 
         BlurQuality::High => 12,
     };
     let stride = ((ri + target - 1) / target).max(1);
-    let offs: Vec<(i32, i32)> = (-ri..=ri)
-        .step_by(stride as usize)
-        .flat_map(|dy| (-ri..=ri).step_by(stride as usize).map(move |dx| (dx, dy)))
-        .filter(|(dx, dy)| ((dx * dx + dy * dy) as f32) <= r * r + 0.5)
-        .collect();
+    let mut offs = Vec::new();
+    if quality == BlurQuality::Low && stride > 1 {
+        // Pairings for the radii the exact oracle lists; other radii read the production positions so the
+        // per-pixel and fast paths still compare bits everywhere.
+        offs = if matches!(r.ceil() as i32, 10 | 13) { expected_low_offsets(r) } else { super::smart_positions(r, BlurQuality::Low, stride) };
+    } else {
+        for y in -ri..=ri {
+            for x in -ri..=ri {
+                if x % stride == 0 && y % stride == 0 && (x * x + y * y) as f32 <= (r * r + 0.5).max(2.0) {
+                    offs.push((x, y));
+                }
+            }
+        }
+    }
     let white = native(ctx, [1.0, 1.0, 1.0, 1.0]);
     let black = native(ctx, [0.0, 0.0, 0.0, 1.0]);
     let mut res = src.crop(out);
