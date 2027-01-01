@@ -344,13 +344,19 @@ fn texture(kind: &str, x: f32, y: f32, s: f32) -> f32 {
         "canvas" => weave(x, y, 3.5, 0.18),
         "sandstone" => fbm(x / 7.0, y / 7.0, 93) * 0.7 + hash01(x as i32, y as i32, 0, 94) * 0.3,
         "blocks" => {
-            let b = 18.0;
-            let (u, v) = (x.rem_euclid(b) / b, y.rem_euclid(b) / b);
-            (u.min(1.0 - u).min(v.min(1.0 - v)) * 4.0).min(1.0)
+            // Each join runs straight across the pane. Vary its position within
+            // the row or column so the blocks are not all the same size.
+            let bevel = |v: f32, seed| {
+                let index = (v / 48.0).round();
+                let centre = 48.0 * index + 18.0 * (hash01(index as i32, 0, 0, seed) - 0.5);
+                smoothstep(0.0, 6.5, (v - centre).abs())
+            };
+            let pane = bevel(x, 111).min(bevel(y, 112));
+            0.72 * pane + 0.28 * vnoise(x / 5.5, y / 5.5, 113)
         }
-        "frosted" => fbm(x / 2.5, y / 2.5, 95),
+        "frosted" => vnoise(x, y, 95),
         "tinyLens" => {
-            let p = 12.0;
+            let p = 22.0;
             let (u, v) = ((x.rem_euclid(p) / p - 0.5) * 2.0, (y.rem_euclid(p) / p - 0.5) * 2.0);
             (1.0 - (u * u + v * v)).max(0.0).sqrt()
         }
@@ -390,6 +396,90 @@ fn texturize_by(win: &mut Win, kind: &str, scaling: f32, relief: f32, light: &st
         let gy = (texture(kind, fx, fy + 1.0, s) - texture(kind, fx, fy - 1.0, s)) * 0.5 * sign;
         let f = 1.0 + (shade(gx, gy, l, k).clamp(0.0, 2.0) - 1.0) * weight(&win.c[i]);
         win.c[i] = map(win.c[i], |v| v * f);
+    }
+}
+
+const MATERIAL_WIDTH: usize = 128;
+const MATERIAL_HEIGHT: usize = 120;
+
+/// Heights for Texturizer only. Each material repeats across a 128 by 120 patch
+/// at native scale. Whole courses and wave cycles meet across opposite sides.
+fn texturizer_tile(kind: &str) -> &'static [f32] {
+    use std::sync::OnceLock;
+    static CANVAS: OnceLock<Vec<f32>> = OnceLock::new();
+    static BURLAP: OnceLock<Vec<f32>> = OnceLock::new();
+    static BRICK: OnceLock<Vec<f32>> = OnceLock::new();
+    static SAND: OnceLock<Vec<f32>> = OnceLock::new();
+    let tile = match kind {
+        "brick" => &BRICK,
+        "burlap" => &BURLAP,
+        "sandstone" => &SAND,
+        _ => &CANVAS,
+    };
+    tile.get_or_init(|| {
+        (0..MATERIAL_WIDTH * MATERIAL_HEIGHT)
+            .map(|i| {
+                let (x, y) = ((i % MATERIAL_WIDTH) as i32, (i / MATERIAL_WIDTH) as i32);
+                let grain = hash01(x, y, 0, 180) - 0.5;
+                let (u, v) = (2.0 * PI * x as f32 / MATERIAL_WIDTH as f32, 2.0 * PI * y as f32 / MATERIAL_HEIGHT as f32);
+                match kind {
+                    "brick" => {
+                        let offset = 16 * ((y / 10) % 2);
+                        let (a, b) = ((x + offset) % 32, y % 10);
+                        let d = a.min(32 - a).min(b.min(10 - b));
+                        smoothstep(0.0, 2.0, d as f32) * 0.95 + 0.20 * grain
+                    }
+                    "sandstone" => {
+                        let rough = (9.0 * u + 7.0 * v).sin() + (11.0 * v - 5.0 * u).sin();
+                        0.55 * grain + 0.12 * rough
+                    }
+                    _ => {
+                        // Bow the threads along their length. The alternating over and
+                        // under strands give different slopes to light from each side.
+                        let (count, amp) = if kind == "burlap" { (12.0, 0.47) } else { (20.0, 0.30) };
+                        let warp = count * u + 0.9 * (3.0 * v + u).sin() + 0.4 * (7.0 * v - 2.0 * u).cos();
+                        let weft = count * v + 0.9 * (2.0 * u + v).cos() + 0.4 * (5.0 * u - 3.0 * v).sin();
+                        let over = 0.25 * (0.5 * warp).cos() * (0.5 * weft).cos();
+                        amp * ((1.0 + over) * warp.sin() + (1.0 - over) * weft.sin()) + 0.12 * grain
+                    }
+                }
+            })
+            .collect()
+    })
+}
+
+/// Texturizer filter: adds the lit slope of the texture to all three channels alike, so dark and
+/// light colours get the same relief. The added amount averages zero and grows with `relief`.
+fn texturize_added(win: &mut Win, kind: &str, scaling: f32, relief: f32, light: &str, invert: bool) {
+    /// Levels (0–1) added per unit of relief and of texture slope.
+    const GAIN: f32 = 0.145;
+    if relief <= 0.0 {
+        return;
+    }
+    let s = (scaling / 100.0).clamp(0.5, 2.0);
+    let (lx, ly) = light_dir(light);
+    let k = relief * GAIN * if invert { -1.0 } else { 1.0 };
+    let tile = texturizer_tile(kind);
+    // Reduce relief on finer grains and compensate for the shallower
+    // slopes of enlarged threads (#28880).
+    let gain = s.min(s.sqrt());
+    // Interpolate across the same boundary as between adjacent pixels.
+    let height = |x: f64, y: f64| {
+        let (x, y) = (x.rem_euclid(MATERIAL_WIDTH as f64) as f32, y.rem_euclid(MATERIAL_HEIGHT as f64) as f32);
+        let (u, v) = (x as usize, y as usize);
+        let at = |xx: usize, yy: usize| tile[(yy % MATERIAL_HEIGHT) * MATERIAL_WIDTH + xx % MATERIAL_WIDTH];
+        let row = |yy| at(u, yy) + (at(u + 1, yy) - at(u, yy)) * x.fract();
+        (row(v) + (row(v + 1) - row(v)) * y.fract()) * gain
+    };
+    // Keep individual pixels distinct even far from the origin.
+    let step = 1.0 / f64::from(s);
+    for i in 0..win.c.len() {
+        let (x, y) = win.xy(i);
+        let (fx, fy) = (f64::from(x) * step, f64::from(y) * step);
+        let gx = (height(fx + step, fy) - height(fx - step, fy)) * 0.5;
+        let gy = (height(fx, fy + step) - height(fx, fy - step)) * 0.5;
+        let add = -(gx * lx + gy * ly) * k;
+        win.c[i] = map(win.c[i], |v| clamp01(v + add));
     }
 }
 
@@ -441,7 +531,7 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         F::PosterEdges => gs(0.6 + g("edgeThickness") * 0.6) + 2,
         F::SmudgeStick => (g("strokeLength") * 1.5) as i32 + 2,
         F::Sponge => kuwahara_reach(1 + g("brushSize") as usize),
-        F::Underpainting => gs(0.5 + g("brushSize") * 0.4),
+        F::Underpainting => gs(underpainting_spread(e)),
         F::Watercolor => kuwahara_reach(watercolor_radius(e)) + 2,
         F::AccentedEdges => gs(0.4 + g("smoothness") * 0.3) + gs(g("edgeWidth") * 0.5) + 2,
         F::AngledStrokes => gs(0.8) + (g("strokeLength").max(3.0) / 2.0) as i32 + gs(1.0) + 3,
@@ -452,7 +542,7 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         F::Spatter => (g("sprayRadius") * 1.5).ceil() as i32 + 2,
         F::SprayedStrokes => g("sprayRadius").ceil() as i32 + (g("strokeLength") / 2.0) as i32 + 3,
         F::SumiE => gs(g("strokeWidth") * 0.2) + (g("strokeWidth") / 2.0) as i32 + 2,
-        F::Glass => (g("distortion") * 2.0).ceil() as i32 + 2,
+        F::Glass => glass_limit(e).ceil() as i32 + 2,
         F::OceanRipple => (g("rippleMagnitude") * 0.9).ceil() as i32 + 2,
         F::BasRelief => gs(basrelief_sigma(e)) + 2,
         F::Charcoal => gs(1.0) + 2,
@@ -704,7 +794,12 @@ fn apply(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) {
     debug_assert!(handled, "every gallery filter belongs to a category");
 }
 
+fn underpainting_spread(e: &GalleryEffect) -> f32 {
+    1.65 + 0.21 * e.get("textureCoverage")
+}
+
 /// Artistic filters: the painterly looks of the gallery.
+/// Filter Gallery effects: each runs on the tile window whose margin covers the effects' reach.
 fn apply_artistic(e: &GalleryEffect, win: &mut Win) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
@@ -864,13 +959,39 @@ fn apply_artistic(e: &GalleryEffect, win: &mut Win) -> bool {
             }
         }
         F::Underpainting => {
-            let orig = win.c.clone();
-            blur3(&mut win.c, w, h, 0.5 + g("brushSize") * 0.4);
-            for (p, o) in win.c.iter_mut().zip(&orig) {
-                *p = saturate(mix(*o, *p, 0.8), 1.15);
+            // Coverage widens the soft border. Keep a narrower stroke at its centre
+            // so that a large brush can carry light colours across dark detail.
+            let spread = underpainting_spread(e);
+            let size = g("brushSize") / 40.0;
+            let mut stroke = win.c.clone();
+            let mut wide = win.c.clone();
+            blur3(&mut stroke, w, h, (2.15 - 1.5 * size).min(spread));
+            blur3(&mut wide, w, h, spread);
+
+            let kind = e.choice("texture");
+            let stretch = if kind == "canvas" { 0.3 } else { 1.0 };
+            let scale = g("scaling") / 100.0;
+            let (lx, ly) = light_dir(e.choice("light"));
+            let relief = g("relief") * (g("textureCoverage") / 16.0).min(1.0) * if e.flag("invert") { -1.0 } else { 1.0 };
+            for i in 0..win.c.len() {
+                let colour = win.c[i];
+                let edge = (0..3).map(|k| (colour[k] - wide[i][k]).abs()).fold(0.0, f32::max);
+                let mut paint = mix(stroke[i], wide[i], 0.4 - 0.16 * size * size);
+                if size > 0.0 {
+                    for (channel, &source) in paint.iter_mut().zip(&colour) {
+                        *channel = clamp01(*channel + size * size * 0.42 * (source - *channel).abs());
+                    }
+                }
+                // Sample along the light direction in document coordinates. On Canvas,
+                // stretch the weave horizontally to give the streaks their length.
+                if relief != 0.0 && edge > 0.0 {
+                    let (x, y) = win.xy(i);
+                    let at = |t: f32| texture(kind, (x as f32 + t * lx) * stretch, y as f32 + t * ly, scale);
+                    let shade = (at(-1.0) - at(1.0)) * relief * edge * 0.11;
+                    paint = map(paint, |v| clamp01(v + shade));
+                }
+                win.c[i] = paint;
             }
-            let cov = g("textureCoverage") / 40.0;
-            texturize(win, e.choice("texture"), g("scaling"), g("relief") * (0.5 + cov * 1.5), e.choice("light"), e.flag("invert"));
         }
         F::Watercolor => {
             kuwahara(win, watercolor_radius(e));
@@ -1036,6 +1157,78 @@ fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win) -> bool {
     true
 }
 
+/// The furthest Glass moves a pixel along each axis.
+fn glass_limit(e: &GalleryEffect) -> f32 {
+    e.get("distortion")
+        * match e.choice("texture") {
+            "frosted" => 8.6,
+            "canvas" => 3.0,
+            _ => 5.4,
+        }
+}
+
+/// The distance to either side that Glass takes the slope of its texture over, and the blur of the texture.
+fn glass_step_and_blur(e: &GalleryEffect) -> (usize, f32) {
+    let smoothness = e.get("smoothness");
+    if e.choice("texture") == "frosted" { (1, 0.3 * smoothness.max(3.0)) } else { (2, 0.3 * (smoothness - 3.0)) }
+}
+
+/// How far Glass moves every pixel of `r` along x and y: the slope of its texture times a gain. The numbers for Frosted fit the
+/// measurements in #28680 (Distortion, Scaling) and #28688 (Smoothness). The other heights and slopes fit the shapes and shifts at
+/// the default settings in #28702. They still scale linearly with Distortion.
+fn glass_shifts(e: &GalleryEffect, r: Rect) -> Vec<(f32, f32)> {
+    let (distortion, smoothness, scale) = (e.get("distortion"), e.get("smoothness"), (e.get("scaling") / 100.0).clamp(0.5, 2.0));
+    let kind = e.choice("texture");
+    let (step, blur) = glass_step_and_blur(e);
+    let (gain, scale) = if kind == "frosted" {
+        // Frost is no finer than a pixel, so below 100 % only the shift shrinks.
+        let strength = 0.84 * distortion + 0.0017 * distortion.powi(3);
+        (11.3 * strength * scale.sqrt().min(1.0), scale.max(1.0))
+    } else {
+        let slope = match kind {
+            "tinyLens" => 8.8,
+            "blocks" => 7.2,
+            _ => 3.65,
+        };
+        (slope * distortion, scale)
+    };
+    let gain = if e.flag("invert") { -gain } else { gain };
+    let limit = glass_limit(e);
+    // Below Smoothness 3 the finest detail comes back, and at 1 neighbouring grains move independently. Up to Scaling 100 a
+    // grain is a pixel, and above it grows with the texture (the two together were not measured).
+    let fine = ((3.0 - smoothness) / 2.0).max(0.0);
+
+    // The grid goes `margin` pixels beyond `r` on every side, also where the coordinates of a document end.
+    let margin = gs(blur) as usize + step;
+    let (w, h) = (r.width() as usize + 2 * margin, r.height() as usize + 2 * margin);
+    let place = |start: i32, i: usize| (i64::from(start) - margin as i64 + i as i64) as f32;
+    let height = |x: f32, y: f32| {
+        if kind == "canvas" {
+            // Irregular threads in the two directions, separate from the
+            // repeating Canvas weave of the paper and paint filters.
+            let (u, v) = (x / scale, y / scale);
+            0.5 * (vnoise(u, v / 3.5, 114) + vnoise(u / 3.5, v, 115))
+        } else {
+            texture(kind, x, y, scale)
+        }
+    };
+    let raw: Vec<f32> = (0..w * h).map(|i| height(place(r.x0, i % w), place(r.y0, i / w))).collect();
+    let mut soft = raw.clone();
+    if blur >= 0.3 {
+        blur1(&mut soft, w, h, blur);
+    }
+    let shift = |i: usize, stride: usize| {
+        let far = soft[i + step * stride] - soft[i - step * stride];
+        let near = (raw[i + stride] - raw[i - stride]) * step as f32;
+        ((far + (near - far) * fine) * gain).clamp(-limit, limit)
+    };
+    let inside = (margin..h - margin).flat_map(|row| (margin..w - margin).map(move |column| row * w + column));
+    // The iterator does not know its length, and a vector that grows takes up to twice the memory.
+    let mut shifts = Vec::with_capacity(r.width() as usize * r.height() as usize);
+    shifts.extend(inside.map(|i| (shift(i, 1), shift(i, w))));
+    shifts
+}
+
 /// Distort filters.
 fn apply_distort(e: &GalleryEffect, win: &mut Win) -> bool {
     let g = |k: &str| e.get(k);
@@ -1059,20 +1252,9 @@ fn apply_distort(e: &GalleryEffect, win: &mut Win) -> bool {
             }
         }
         F::Glass => {
-            let dist = g("distortion");
-            let step = 0.5 + g("smoothness") * 0.5;
-            let kind = e.choice("texture");
-            let s = (g("scaling") / 100.0).clamp(0.5, 2.0);
-            let sign = if e.flag("invert") { -1.0 } else { 1.0 };
-            let max = dist * 2.0;
             let src = Win { r: win.r, w, h, c: win.c.clone() };
-            for i in 0..win.c.len() {
+            for (i, (dx, dy)) in glass_shifts(e, win.r).into_iter().enumerate() {
                 let (x, y) = win.xy(i);
-                let (fx, fy) = (x as f32, y as f32);
-                let gx = texture(kind, fx + step, fy, s) - texture(kind, fx - step, fy, s);
-                let gy = texture(kind, fx, fy + step, s) - texture(kind, fx, fy - step, s);
-                let dx = (gx * sign * dist * 3.0).clamp(-max, max);
-                let dy = (gy * sign * dist * 3.0).clamp(-max, max);
                 win.c[i] = displaced(&src, x, y, dx, dy);
             }
         }
@@ -1477,7 +1659,7 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
                 win.c[i] = mix(col, fg, border);
             }
         }
-        F::Texturizer => texturize(win, e.choice("texture"), g("scaling"), g("relief"), e.choice("light"), e.flag("invert")),
+        F::Texturizer => texturize_added(win, e.choice("texture"), g("scaling"), g("relief"), e.choice("light"), e.flag("invert")),
         _ => return false,
     }
     true
@@ -1798,6 +1980,23 @@ mod tests {
             let out = crate::apply_in(&s, &fp, b, b, None, b).read_region(b);
             let raw: Vec<u8> = out.chunks(4).flat_map(|p| [p[0], p[1], p[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
             std::fs::write(dir.join(format!("{}{tag}.raw", f.key())), raw).unwrap();
+        }
+    }
+
+    #[test]
+    fn underpainting_leaves_the_window_in_range_when_the_relief_is_skipped() {
+        // A later effect in a stack reads this window unclamped (only `finish` clamps).
+        let (w, h) = (24, 8);
+        let mut e = GalleryEffect::new(crate::GalleryFilter::Underpainting);
+        e.set("brushSize", 40.0);
+        for (coverage, relief) in [(16.0, 0.0), (0.0, 50.0)] {
+            e.set("textureCoverage", coverage);
+            e.set("relief", relief);
+            let mut c = vec![[1.0; 3]; w * h];
+            c[4 * w + 12] = [0.0; 3];
+            let mut win = Win { r: Rect::new(0, 0, w as i32, h as i32), w, h, c };
+            assert!(apply_artistic(&e, &mut win));
+            assert!(win.c.iter().flatten().all(|v| (0.0..=1.0).contains(v)), "{coverage} {relief}");
         }
     }
 }

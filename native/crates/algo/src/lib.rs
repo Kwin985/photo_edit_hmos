@@ -98,7 +98,7 @@ pub mod warp;
 pub mod wideangle;
 
 pub use artistic::{GALLERY_CATEGORIES, GalleryEffect, GalleryFilter, GalleryParam, GalleryParamKind};
-pub use distort::MAX_WAVE_GENERATORS;
+pub use distort::{MAX_WAVE_GENERATORS, twirl_point};
 pub use image::{Edge, Image};
 pub use params_ext::*;
 
@@ -902,8 +902,8 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
         FilterParams::AddNoise { amount, distribution, monochromatic, seed } => noise::add(src, out, ctx, *amount, *distribution, *monochromatic, *seed, false),
         FilterParams::Median { radius } => noise::median(src, out, *radius, None),
         FilterParams::DustAndScratches { radius, threshold } => noise::median(src, out, *radius, Some(*threshold)),
-        FilterParams::Minimum { radius, preserve } => min_max_ink(src, out, ctx, *radius, false, *preserve),
-        FilterParams::Maximum { radius, preserve } => min_max_ink(src, out, ctx, *radius, true, *preserve),
+        FilterParams::Minimum { radius, preserve } => min_max_ink(src, out, ctx, *radius, false, *preserve, None),
+        FilterParams::Maximum { radius, preserve } => min_max_ink(src, out, ctx, *radius, true, *preserve, None),
         FilterParams::Offset { horizontal, vertical, undefined } => other::offset(src, out, ctx, *horizontal, *vertical, *undefined),
         FilterParams::Mosaic { cell_size } => stylize::mosaic(src, out, ctx, *cell_size),
         FilterParams::Emboss { angle, height, amount } => stylize::emboss(src, out, ctx, *angle, *height, *amount),
@@ -1076,7 +1076,14 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
 /// Minimum / Maximum in the document's polarity. CMYK samples are ink, so there Maximum spreads
 /// paper white and Minimum spreads ink (as Photoshop does): the colour channels run inverted,
 /// alpha keeps its usual polarity.
-fn min_max_ink(src: &Image, out: Rect, ctx: &Ctx, radius: f32, max: bool, preserve: Preserve) -> Vec<f32> {
+/// In 32-bit documents Minimum uses the square for Roundness too, with radius rounded half up and
+/// at least 1 (#30890).
+fn min_max_ink(src: &Image, out: Rect, ctx: &Ctx, radius: f32, max: bool, preserve: Preserve, sample: Option<photocraft_color::SampleType>) -> Vec<f32> {
+    let (radius, preserve) = if !max && preserve == Preserve::Roundness && sample == Some(photocraft_color::SampleType::F32) {
+        (radius.max(1.0), Preserve::Squareness)
+    } else {
+        (radius, preserve)
+    };
     if !fxutil::subtractive(ctx) {
         return other::min_max_preserve(src, out, radius, max, preserve);
     }
@@ -1423,6 +1430,7 @@ fn apply_tiled_with_impl(
                 FilterParams::AddNoise { amount, distribution, monochromatic, seed } if dither_noise => {
                     Some(noise::add(src, *t, &ctx, amount, distribution, monochromatic, seed, true))
                 }
+                FilterParams::Minimum { radius, preserve } => Some(min_max_ink(src, *t, &ctx, radius, false, preserve, Some(fmt.sample))),
                 _ => Some(kernel(params, src, *t, &ctx)),
             },
         }) else {
@@ -1638,6 +1646,14 @@ mod filter_gallery_spatter_colors_tests;
 mod filter_gallery_displacement_colors_tests;
 #[cfg(test)]
 mod filter_gallery_crosshatch_lines_tests;
+#[cfg(test)]
+mod artistic_underpainting_tests;
+#[cfg(test)]
+mod filter_gallery_glass_textures_tests;
+#[cfg(test)]
+mod filter_gallery_texturizer_textures_tests;
+#[cfg(test)]
+mod minimum_32_bit_tests;
 /// The current upstream sampler through the identical source/selection/tile pipeline.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
