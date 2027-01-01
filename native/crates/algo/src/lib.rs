@@ -1666,6 +1666,10 @@ mod artistic_neon_glow_tests;
 #[cfg(test)]
 mod filter_gallery_charcoal_tests;
 #[cfg(test)]
+mod filter_gallery_conte_crayon_tests;
+#[cfg(test)]
+mod filter_gallery_grain_speckle_tests;
+#[cfg(test)]
 mod filter_gallery_dark_strokes_tones_tests;
 #[cfg(test)]
 mod artistic_dry_brush_tests;

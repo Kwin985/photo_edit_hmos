@@ -420,30 +420,6 @@ fn weave(x: f32, y: f32, p: f32, noise: f32) -> f32 {
     ridge * (1.0 - noise) + n * noise
 }
 
-/// Texturizer core: relief-shades the window with a procedural texture.
-fn texturize(win: &mut Win, kind: &str, scaling: f32, relief: f32, light: &str, invert: bool) {
-    texturize_by(win, kind, scaling, relief, light, invert, |_| 1.0);
-}
-
-/// [`texturize`] with the relief scaled per pixel by `weight` of its colour (0–1).
-fn texturize_by(win: &mut Win, kind: &str, scaling: f32, relief: f32, light: &str, invert: bool, weight: impl Fn(&Px) -> f32) {
-    if relief <= 0.0 {
-        return;
-    }
-    let s = (scaling / 100.0).clamp(0.5, 2.0);
-    let l = light_dir(light);
-    let k = relief / 50.0 * 3.0;
-    let sign = if invert { -1.0 } else { 1.0 };
-    for i in 0..win.c.len() {
-        let (x, y) = win.xy(i);
-        let (fx, fy) = (x as f32, y as f32);
-        let gx = (texture(kind, fx + 1.0, fy, s) - texture(kind, fx - 1.0, fy, s)) * 0.5 * sign;
-        let gy = (texture(kind, fx, fy + 1.0, s) - texture(kind, fx, fy - 1.0, s)) * 0.5 * sign;
-        let f = 1.0 + (shade(gx, gy, l, k).clamp(0.0, 2.0) - 1.0) * weight(&win.c[i]);
-        win.c[i] = map(win.c[i], |v| v * f);
-    }
-}
-
 const MATERIAL_WIDTH: usize = 128;
 const MATERIAL_HEIGHT: usize = 120;
 
@@ -615,7 +591,7 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         }
         F::Fresco => kuwahara_reach(1 + g("brushSize") as usize) + gs(1.0) + 2,
         F::Grain if grain_streaks(e) => gs(STREAK_SIGMA),
-        F::Grain if e.choice("grainType") == "enlarged" => 2,
+        F::Grain if e.choice("grainType") == "enlarged" || e.choice("grainType") == "speckle" => 2,
         F::FilmGrain | F::DiffuseGlow | F::ChalkCharcoal | F::Grain | F::MosaicTiles | F::Texturizer => 0,
         // Twice: the blur reads hidden pixels within its radius, which take their colour from up to that far further.
         F::Reticulation => 2 * gs(1.3) + 2,
@@ -658,7 +634,7 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         F::BasRelief => gs(basrelief_sigma(e)) + 2,
         F::Charcoal => charcoal_radius(e).max(CHARCOAL_DETAIL) as i32,
         F::Chrome => gs(1.0 + g("smoothness") * 0.4) + 2,
-        F::ConteCrayon => 0,
+        F::ConteCrayon => gs(0.9),
         F::GraphicPen => (g("strokeLength") / 2.0) as i32 + 2,
         F::HalftonePattern => gs(halftone_cell(e) * 0.15),
         F::NotePaper => gs(1.0) + gs(1.2) + 2,
@@ -940,6 +916,30 @@ fn dry_brush_median(src: &[Px], hidden: &[bool], w: usize, h: usize, r_med: isiz
     med
 }
 
+/// Luminance ramp thresholds `(fg_end, mid_lo, mid_hi, bg_start)` for Conté Crayon levels (1..=15).
+fn conte_crayon_limits(fl: f32, bl: f32) -> (f32, f32, f32, f32) {
+    let (fg_end, mut mid_lo) = if fl <= 11.0 {
+        let t = (fl - 1.0) / 10.0;
+        (-0.02 + 0.27 * t, 0.25 + 0.25 * t)
+    } else {
+        let t = (fl - 11.0) / 4.0;
+        (0.25 + 0.24 * t, 0.50 + 0.24 * t)
+    };
+    let (mut mid_hi, mut bg_start) = if bl <= 7.0 {
+        let t = (bl - 1.0) / 6.0;
+        (0.79 - 0.127 * t, 1.04 - 0.209 * t)
+    } else {
+        let t = (bl - 7.0) / 8.0;
+        (0.663 - 0.28 * t, 0.831 - 0.25 * t)
+    };
+    if fl > 11.0 {
+        let shift = (fl - 11.0) / 4.0 * 0.16;
+        mid_hi = (mid_hi + shift).min(1.02);
+        bg_start = (bg_start + shift).min(1.15);
+    }
+    mid_lo = mid_lo.min(mid_hi);
+    (fg_end, mid_lo, mid_hi, bg_start)
+}
 /// Which pixels of `r` (inside `src`) are fully transparent; empty without an alpha channel.
 fn hidden_mask(src: &Image, r: Rect, ctx: &Ctx) -> Vec<bool> {
     if !ctx.alpha {
@@ -2273,17 +2273,69 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) ->
             }
         }
         F::ConteCrayon => {
-            let (fl, bl) = (g("foregroundLevel") / 15.0, g("backgroundLevel") / 15.0);
-            let mid = mix(fg, bg, 0.5);
+            let (fl, bl) = (g("foregroundLevel"), g("backgroundLevel"));
+            let (tex, sc, rel, inv) = (e.choice("texture"), (g("scaling") / 100.0).clamp(0.5, 2.0), g("relief") / 50.0, e.flag("invert"));
+            let lt = light_dir(e.choice("light"));
+            let (fg_end, mid_lo, mid_hi, bg_start) = conte_crayon_limits(fl, bl);
+            // Average in f64 so even the largest finite RGB samples have a finite tone.
+            let mut tone: Vec<f32> = win.c.iter().map(|p| ((f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0) as f32).collect();
+            // Exclude non-finite tones along with hidden colours. Bound the finite tones so a huge
+            // sample cannot erase ordinary tones from the running sum when it enters and leaves.
+            let cover_needed = hidden.contains(&true) || tone.iter().any(|v| !v.is_finite());
+            let cover: Vec<f32> = if cover_needed {
+                tone.iter().enumerate().map(|(i, v)| if hidden.get(i) == Some(&true) || !v.is_finite() { 0.0 } else { 1.0 }).collect()
+            } else {
+                Vec::new()
+            };
+            for v in &mut tone {
+                *v = if v.is_finite() { v.clamp(-1e3, 1e3) } else { 0.0 };
+            }
+            if cover_needed {
+                let mut sum: Vec<f32> = tone.iter().zip(&cover).map(|(v, &w)| v * w).collect();
+                let mut wt = cover;
+                blur1(&mut sum, w, h, 0.9);
+                blur1(&mut wt, w, h, 0.9);
+                for i in 0..tone.len() {
+                    tone[i] = if wt[i] > 0.0 { sum[i] / wt[i] } else { 0.0 };
+                }
+            } else {
+                blur1(&mut tone, w, h, 0.9);
+            }
+            let (bx, by) = (i64::from(ctx.bounds.x0), i64::from(ctx.bounds.y0));
+            let mid = [0.5, 0.5, 0.5];
+            let (w_img, amp) = if rel > 0.0 {
+                (1.0 - 0.94 * rel.powf(1.6), 0.38 * (rel / 0.08).min(1.0).powf(0.65) + 0.26 * ((rel - 0.08) / 0.92).max(0.0))
+            } else {
+                (1.0, 0.0)
+            };
+            let inv_sign = if inv { -1.0 } else { 1.0 };
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let l = lum(&win.c[i]);
-                let sn = strokes(x, y, (1, -1), 7.0, 1.0, 141) - 0.5;
-                let cf = clamp01((0.6 - l) * 2.0 * fl * 1.4 + sn * 0.5);
-                let cb = clamp01((l - 0.4) * 2.0 * bl * 1.4 - sn * 0.5);
-                win.c[i] = mix(mix(mid, fg, cf), bg, cb * (1.0 - cf));
+                let (px, py) = ((i64::from(x) - bx) as f32 + 0.5, (i64::from(y) - by) as f32 + 0.5);
+                let mut h_tex = texture(tex, px, py, sc);
+                if inv {
+                    h_tex = 1.0 - h_tex;
+                }
+                let h_lit = if amp > 0.0 {
+                    let gx = (texture(tex, px + 1.0, py, sc) - texture(tex, px - 1.0, py, sc)) * 0.5;
+                    let gy = (texture(tex, px, py + 1.0, sc) - texture(tex, px, py - 1.0, sc)) * 0.5;
+                    h_tex - (gx * lt.0 + gy * lt.1) * inv_sign * 0.8
+                } else {
+                    h_tex
+                };
+                let t = tone[i] * w_img + 0.27 * (1.0 - w_img) + (h_lit - 0.5) * amp;
+                win.c[i] = if t <= fg_end {
+                    fg
+                } else if t < mid_lo {
+                    mix(fg, mid, (t - fg_end) / (mid_lo - fg_end).max(1e-5))
+                } else if t <= mid_hi {
+                    mid
+                } else if t < bg_start {
+                    mix(mid, bg, (t - mid_hi) / (bg_start - mid_hi).max(1e-5))
+                } else {
+                    bg
+                };
             }
-            texturize(win, e.choice("texture"), g("scaling"), g("relief"), e.choice("light"), e.flag("invert"));
         }
         F::GraphicPen => {
             let r = (g("strokeLength") / 2.0) as usize;
@@ -2709,6 +2761,7 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
             let ty = e.choice("grainType");
             let tint = grain_streaks(e).then(|| visible_blur(&win.c, hidden, (w, h), STREAK_SIGMA));
             let enlarged_src = (ty == "enlarged").then(|| win.c.clone());
+            let speckle_src = (ty == "speckle").then(|| win.c.clone());
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
                 let hc = |c: u32| hash01(x, y, c, e.noise(211)) - 0.5;
@@ -2779,11 +2832,42 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
                         streak_grain(p, colors[i], x, y, ty == "vertical", it, e.noise(if ty == "vertical" { 217 } else { 216 }))
                     }),
                     "speckle" => {
-                        // The one type that stays the same on every run (#28862).
-                        if hash01(x, y, 6, 211) < it * 0.1 {
-                            mix(p, fg, 0.85)
+                        let src = speckle_src.as_deref().unwrap_or(&[]);
+                        let p = map(p, clamp01);
+                        let m = brightness(&p);
+                        let (xi, yi) = (i % w, i / w);
+                        let nb_diff = [(xi.saturating_sub(1), yi), ((xi + 1).min(w - 1), yi), (xi, yi.saturating_sub(1)), (xi, (yi + 1).min(h - 1))]
+                            .into_iter()
+                            .map(|(nx, ny)| ny * w + nx)
+                            .filter(|&j| hidden.get(j) != Some(&true))
+                            .map(|j| (clamp01(brightness(&src[j])) - m).abs())
+                            .fold(0.0f32, f32::max);
+                        // Leave gradients of up to four levels per pixel clean. At Intensity 40 a
+                        // 55-level step (blue/white) still drops the brightest channel by 185 levels.
+                        let edge = (nb_diff - 4.0 / 255.0).max(0.0);
+                        let strength = it / 0.4;
+                        let boosted = clamp01(m * (1.0 + strength) - (2.0 / 255.0) * strength);
+                        let target = clamp01(boosted - (185.0 / 51.0) * strength * edge);
+                        if m <= 0.0 {
+                            grey(target)
                         } else {
-                            p
+                            // The weaker channels follow the strongest one in proportion. Measured, three
+                            // of them rise a little more: the red of a green-led colour, the green of a
+                            // blue- or red-led one. Each takes a share of how far the strongest rose,
+                            // weighted by how far below it the channel lies.
+                            let lead = (0..3).find(|&k| p[k] >= m).unwrap_or(0);
+                            let rise = (target - m).max(0.0);
+                            let mut q = map(p, |v| v / m * target);
+                            for (k, v) in q.iter_mut().enumerate() {
+                                let share = match (lead, k) {
+                                    (0, 1) => 0.03,
+                                    (1, 0) => 0.08,
+                                    (2, 1) => 0.2,
+                                    _ => 0.0,
+                                };
+                                *v += share * rise * (1.0 - p[k] / m);
+                            }
+                            q
                         }
                     }
                     _ => [p[0] + hc(0) * it * 0.8, p[1] + hc(1) * it * 0.8, p[2] + hc(2) * it * 0.8],
