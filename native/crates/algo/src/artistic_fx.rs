@@ -589,7 +589,7 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
             // The one-sided ramp check stays inside the same footprint as the median and rim.
             r_med as i32 + r_rim as i32 + 1
         }
-        F::Fresco => kuwahara_reach(1 + g("brushSize") as usize) + gs(1.0) + 2,
+        F::Fresco => gs(fresco_sigma(e)) + 2,
         F::Grain if grain_streaks(e) => gs(STREAK_SIGMA),
         F::Grain if e.choice("grainType") == "enlarged" || e.choice("grainType") == "speckle" => 2,
         F::FilmGrain | F::DiffuseGlow | F::ChalkCharcoal | F::Grain | F::MosaicTiles | F::Texturizer => 0,
@@ -1075,6 +1075,9 @@ fn watercolor_radius(e: &GalleryEffect) -> usize {
     let radius = 2.0 + (9.0 - e.get("brushDetail")) * 0.375;
     (radius.max(1.0) + (e.get("texture") - 1.0) * 0.5).round() as usize
 }
+fn fresco_sigma(e: &GalleryEffect) -> f32 {
+    0.55 + e.get("brushSize").clamp(0.0, 10.0) * 0.25 + (10.0 - e.get("brushDetail").clamp(0.0, 10.0)) * 0.045
+}
 fn basrelief_sigma(e: &GalleryEffect) -> f32 {
     0.3 + e.get("smoothness") * 0.5 + (15.0 - e.get("detail")) * 0.12
 }
@@ -1389,16 +1392,43 @@ fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool], extent: Rec
         F::Cutout => win.c = cutout::trace(&win.c, win.r, &cutout_settings(e)).render(win.r),
         F::DryBrush => dry_brush(win, hidden, extent, g("brushSize"), g("brushDetail"), g("texture")),
         F::Fresco => {
-            kuwahara(win, 1 + g("brushSize") as usize);
-            unsharp(win, 1.0, 0.9);
-            let levels = 3.0 + g("brushDetail");
-            let amp = 0.02 + (g("texture") - 1.0) * 0.05;
-            let l = grad_mag(&win.lum(), w, h);
+            // Fresco lays dark contour strokes along brightness edges while leaving flat areas
+            // and gentle gradients untouched (#28465).
+            let size = g("brushSize").clamp(0.0, 10.0);
+            let detail = g("brushDetail").clamp(0.0, 10.0);
+            let tex = ((g("texture").clamp(1.0, 3.0) - 1.0) * 0.5).clamp(0.0, 1.0);
+            let unit = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+            let b: Vec<f32> = win.c.iter().map(|p| unit(p[0]).max(unit(p[1])).max(unit(p[2]))).collect();
+            let mut edge = grad_mag(&b, w, h);
+            // The colour stored under full transparency is not part of the picture: an edge whose
+            // Sobel window touches such a pixel is no contour, so two layers that look alike render alike.
+            if hidden.contains(&true) {
+                let touches_hidden = |i: usize| {
+                    let (x, y) = (i % w, i / w);
+                    (y.saturating_sub(1)..(y + 2).min(h)).any(|ny| (x.saturating_sub(1)..(x + 2).min(w)).any(|nx| hidden.get(ny * w + nx) == Some(&true)))
+                };
+                for (i, v) in edge.iter_mut().enumerate() {
+                    if touches_hidden(i) {
+                        *v = 0.0;
+                    }
+                }
+            }
+            let thresh = 0.025 + detail * 0.004;
+            let mut spread: Vec<f32> = edge.iter().map(|&v| smoothstep(thresh, thresh + 0.06, v)).collect();
+            blur1(&mut spread, w, h, fresco_sigma(e));
+            let gain = 1.0 + size * 0.16 + (10.0 - detail) * 0.045;
+            let lo = 0.04 + tex * 0.42;
+            let hi = 1.08 - tex * 0.48;
             for i in 0..win.c.len() {
+                let s = spread[i] * gain;
+                if s <= 0.0 {
+                    continue;
+                }
                 let (x, y) = win.xy(i);
-                let n = (hash01(x, y, 0, 21) - 0.5) * amp;
-                let p = map(win.c[i], |v| posterize(v, levels) * 0.6 + v * 0.4 + n);
-                win.c[i] = map(p, |v| clamp01((v - 0.5) * 1.3 + 0.45).powf(1.15) * (1.0 - clamp01(l[i] * 2.5) * 0.6));
+                let orn = fbm(x as f32 / 3.0, y as f32 / 3.0, 23) - 0.5;
+                let ink = smoothstep(lo, hi, s * (1.0 + orn * (0.15 + 1.05 * tex)));
+                let dark = 1.0 - ink * 0.9;
+                win.c[i] = map(win.c[i], |v| v * dark);
             }
         }
         F::FilmGrain => {
