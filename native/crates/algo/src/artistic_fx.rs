@@ -1120,34 +1120,61 @@ pub(crate) fn run_with_extent(effects: &[GalleryEffect], src: &Image, out: Rect,
     finish(&win, src, out, ctx)
 }
 
-/// Whether a stack needs the whole image at once (Cutout traces it).
+/// Whether a stack needs the whole image at once (Cutout traces it; Dark Strokes reads its tone
+/// shares from the whole layer).
 pub(crate) fn is_global(effects: &[GalleryEffect]) -> bool {
-    effects.iter().any(|e| e.filter == F::Cutout)
+    effects.iter().any(|e| matches!(e.filter, F::Cutout | F::DarkStrokes))
 }
 
-/// A stack with a Cutout, prepared once for all tiles: the effects up to the last Cutout run
-/// over the whole image and it is traced; each tile then only fills in the traced shapes and
-/// runs the effects after it.
+/// A stack with a Cutout or Dark Strokes, prepared once for all tiles over the whole image: up to
+/// the last global effect it computes any Cutout trace and each Dark Strokes' `(black, white)` tone
+/// points; each tile then only fills in from the last Cutout (or the source) and runs the rest.
 pub(crate) struct Prepared {
-    traced: cutout::Traced,
+    traced: Option<cutout::Traced>,
     rest: Vec<GalleryEffect>,
+    dark_points: Vec<Option<(f32, f32)>>,
 }
 
 impl Prepared {
-    /// `None` for a stack that has no Cutout (it runs tile by tile as usual).
+    /// `None` for a stack with no global effect (it runs tile by tile as usual).
     pub(crate) fn new(effects: &[GalleryEffect], src: &Image, ctx: &Ctx) -> Option<Prepared> {
-        // Held to the declared ranges once here (see `run`), so the traced shapes and the tiles agree.
-        let effects = &effects.iter().map(GalleryEffect::clamped).collect::<Vec<_>>();
-        let last = effects.iter().rposition(|e| e.filter == F::Cutout)?;
+        // Held to the declared ranges once here (see `run`), so prepared values and tiles agree.
+        let effects: Vec<GalleryEffect> = effects.iter().map(GalleryEffect::clamped).collect();
+        let last_global = effects.iter().rposition(|e| matches!(e.filter, F::Cutout | F::DarkStrokes))?;
+        let last_cutout = effects.iter().rposition(|e| e.filter == F::Cutout);
         let r = src.rect;
         let (w, h) = (r.width() as usize, r.height() as usize);
         let mut win = Win { r, w, h, c: src.data.chunks_exact(src.ch).map(|px| rgb(rgba(ctx, px))).collect() };
         let hidden = hidden_mask(src, r, ctx);
-        for e in effects.get(..last).unwrap_or_default() {
-            apply(e, &mut win, &hidden, ctx, src.rect);
+        let prefix = effects.get(..=last_global).unwrap_or_default();
+        let mut traced = None;
+        let mut all_dark_points = vec![None; effects.len()];
+        for (i, e) in prefix.iter().enumerate() {
+            match e.filter {
+                F::Cutout => {
+                    let t = cutout::trace(&win.c, r, &cutout_settings(e));
+                    if i < last_global {
+                        win.c = t.render(r);
+                    }
+                    traced = Some(t);
+                }
+                F::DarkStrokes => {
+                    dark_strokes_strokes(e, &mut win);
+                    let pts = dark_strokes_points(&win.c, &hidden, e);
+                    all_dark_points[i] = Some(pts);
+                    if i < last_global {
+                        dark_strokes_stretch(&mut win.c, pts);
+                    }
+                }
+                _ => apply(e, &mut win, &hidden, ctx, src.rect),
+            }
         }
-        let traced = cutout::trace(&win.c, r, &cutout_settings(effects.get(last)?));
-        Some(Prepared { traced, rest: effects.get(last + 1..).unwrap_or_default().to_vec() })
+        let start = last_cutout.map_or(0, |c| c + 1);
+        Some(Prepared {
+            traced,
+            rest: effects.get(start..).unwrap_or_default().to_vec(),
+            dark_points: all_dark_points.get(start..).unwrap_or_default().to_vec(),
+        })
     }
 
     /// The stack's result over `out` (`src` is the image it was prepared from).
@@ -1157,15 +1184,22 @@ impl Prepared {
         if w == 0 || h == 0 {
             return src.crop(out);
         }
-        let mut win = Win { r, w, h, c: self.traced.render(r) };
+        let pixels = match &self.traced {
+            Some(traced) => traced.render(r),
+            None => src.crop(r).chunks_exact(src.ch).map(|px| rgb(rgba(ctx, px))).collect(),
+        };
+        let mut win = Win { r, w, h, c: pixels };
         let hidden = hidden_mask(src, r, ctx);
-        for e in &self.rest {
-            apply(e, &mut win, &hidden, ctx, src.rect);
+        for (e, pts) in self.rest.iter().zip(&self.dark_points) {
+            if e.filter == F::DarkStrokes {
+                apply_dark_strokes(e, &mut win, &hidden, *pts);
+            } else {
+                apply(e, &mut win, &hidden, ctx, src.rect);
+            }
         }
         finish(&win, src, out, ctx)
     }
 }
-
 /// `out` of the source with its colour from `win` (alpha kept).
 fn finish(win: &Win, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f32> {
     let n = src.ch;
@@ -1708,6 +1742,81 @@ fn apply_watercolor(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) {
 }
 
 /// Brush Strokes filters.
+fn dark_strokes_strokes(e: &GalleryEffect, win: &mut Win) {
+    let bal = e.get("balance") / 10.0;
+    let (w, h) = (win.w, win.h);
+    let l = win.lum();
+    let mut a = win.c.clone();
+    line_blur3(&mut a, w, h, (1, 1), 3);
+    line_blur3(&mut win.c, w, h, (1, -1), 8);
+    let t = 0.25 + bal * 0.5;
+    for i in 0..win.c.len() {
+        win.c[i] = mix(a[i], win.c[i], smoothstep(t - 0.1, t + 0.1, l[i]));
+    }
+}
+
+fn dark_strokes_points(c: &[Px], hidden: &[bool], e: &GalleryEffect) -> (f32, f32) {
+    let mut maxs: Vec<f32> = c.iter().enumerate().filter(|&(i, _)| hidden.get(i) != Some(&true)).map(|(_, p)| clamp01(p[0].max(p[1]).max(p[2]))).collect();
+    if maxs.is_empty() {
+        return (0.0, 1.0);
+    }
+    let n = maxs.len();
+    let last = n - 1;
+    let bi = e.get("blackIntensity").clamp(0.0, 10.0);
+    let wi = e.get("whiteIntensity").clamp(0.0, 10.0);
+    let bp = if bi <= 0.0 {
+        0.0
+    } else {
+        let share = f64::from(bi) / 20.0;
+        let idx = ((share * n as f64 - 1e-9).ceil() as usize).saturating_sub(1).min(last);
+        *maxs.select_nth_unstable_by(idx, f32::total_cmp).1
+    };
+    let wp = if wi <= 0.0 {
+        1.0
+    } else {
+        let share = f64::from(wi) / 20.0;
+        let from_top = ((share * n as f64 - 1e-9).ceil() as usize).saturating_sub(1);
+        let idx = last.saturating_sub(from_top);
+        *maxs.select_nth_unstable_by(idx, f32::total_cmp).1
+    };
+    (bp, wp)
+}
+
+fn dark_strokes_stretch(c: &mut [Px], (bp, wp): (f32, f32)) {
+    let span = wp - bp;
+    for p in c {
+        let m = p[0].max(p[1]).max(p[2]);
+        if m <= 0.0 {
+            *p = [0.0; 3];
+            continue;
+        }
+        if m >= 1.0 - 1e-6 {
+            continue;
+        }
+        // With no span left, the tone both points sit on is the one most of the layer shares: it stays as it
+        // is, and only the tones below it go black and the ones above it white.
+        let new_m = if span > 1e-6 {
+            clamp01((m - bp) / span)
+        } else if m < bp.min(wp) {
+            0.0
+        } else if m > bp.max(wp) {
+            1.0
+        } else {
+            continue;
+        };
+        // Each channel is at most `m`, so dividing by it first stays finite even for a tiny `m`. A negative
+        // channel would divide to infinity there, and infinity times a `new_m` of 0 is no number: it ends black.
+        let scale = |v: f32| clamp01(v.max(0.0) / m * new_m);
+        *p = [scale(p[0]), scale(p[1]), scale(p[2])];
+    }
+}
+
+fn apply_dark_strokes(e: &GalleryEffect, win: &mut Win, hidden: &[bool], points: Option<(f32, f32)>) {
+    dark_strokes_strokes(e, win);
+    let pts = points.unwrap_or_else(|| dark_strokes_points(&win.c, hidden, e));
+    dark_strokes_stretch(&mut win.c, pts);
+}
+
 fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
@@ -1804,19 +1913,7 @@ fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> boo
             }
             unsharp(win, HATCH_SIGMA, g("sharpness") * 0.3);
         }
-        F::DarkStrokes => {
-            let (bal, bi, wi) = (g("balance") / 10.0, g("blackIntensity") / 10.0, g("whiteIntensity") / 10.0);
-            let l = win.lum();
-            let mut a = win.c.clone();
-            line_blur3(&mut a, w, h, (1, 1), 3);
-            line_blur3(&mut win.c, w, h, (1, -1), 8);
-            let t = 0.25 + bal * 0.5;
-            for i in 0..win.c.len() {
-                let d = map(a[i], |v| v * (1.0 - bi * 0.85));
-                let li = map(win.c[i], |v| v + (1.0 - v) * wi * 0.5);
-                win.c[i] = mix(d, li, smoothstep(t - 0.1, t + 0.1, l[i]));
-            }
-        }
+        F::DarkStrokes => apply_dark_strokes(e, win, hidden, None),
         F::InkOutlines => {
             let (di, li) = (g("darkIntensity") / 50.0, g("lightIntensity") / 50.0);
             let l = win.lum();
