@@ -690,6 +690,9 @@ pub struct Layer {
     /// embedding apps keep data about the layer under their own namespaces. Copied by
     /// [`Layer::duplicate`], as in Photoshop. PSD `shmd` › `cust` › `layerXMP`.
     pub xmp: Option<Arc<str>>,
+    /// Latched Layer Comp reference position: where the layer's content was when comps were
+    /// captured, so later painting, filling or pixel transforms do not look like moves.
+    pub comp_position: Option<(i32, i32)>,
 }
 
 impl Layer {
@@ -724,6 +727,7 @@ impl Layer {
             advanced: AdvancedBlending::default(),
             video: None,
             xmp: None,
+            comp_position: None,
         }
     }
     pub fn raster(name: impl Into<String>, format: PixelFormat) -> Self {
@@ -773,6 +777,7 @@ impl Layer {
     fn reassign_ids(&mut self) {
         self.id = LayerId::fresh();
         self.psd_id = None;
+        self.comp_position = None;
         if let Some(ch) = self.children_mut() {
             for c in ch {
                 c.reassign_ids();

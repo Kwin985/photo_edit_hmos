@@ -229,6 +229,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         advanced: l.advanced,
         video: l.video.as_ref().map(|v| video_m(v, sink)),
         xmp: l.xmp.as_deref().map(str::to_string),
+        comp_position: l.comp_position,
     }
 }
 
@@ -588,6 +589,7 @@ impl Loader<'_> {
             advanced: m.advanced,
             video: m.video.as_ref().map(|v| self.video(v)).transpose()?,
             xmp: m.xmp.as_deref().map(Arc::from),
+            comp_position: m.comp_position,
         })
     }
 
@@ -672,7 +674,7 @@ impl Loader<'_> {
             }
         }
         let id = if self.preserve_ids { DocId(m.id) } else { DocId::fresh() };
-        Ok(Document {
+        let mut doc = Document {
             id,
             name: m.name.clone(),
             size: m.size,
@@ -705,7 +707,13 @@ impl Loader<'_> {
             notes: m.notes.clone(),
             text_styles: m.text_styles.clone(),
             slices,
-        })
+        };
+        // Older `.pcraft` files did not record `Layer::comp_position`; latch it from content bounds
+        // when the document holds comps so later painting does not look like a move.
+        if !doc.layer_comps.is_empty() || doc.last_document_state.is_some() {
+            photocraft_doc::comps::latch_comp_positions(&mut doc);
+        }
+        Ok(doc)
     }
 
     fn channel(&mut self, c: &ChannelM) -> Result<AlphaChannel> {

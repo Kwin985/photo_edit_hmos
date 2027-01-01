@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use photocraft_color::{BlendMode, Color, ColorMode, PixelFormat, SampleType};
-use photocraft_doc::comps::capture_states;
+use photocraft_doc::comps::{capture_states, latch_comp_positions, layer_position};
 use photocraft_doc::{Artboard, ArtboardBackground, Document, Layer, LayerComp, LayerContent};
 use photocraft_geom::{Rect, Size};
 use photocraft_io::comps_map::LAYER_COMPS;
@@ -246,6 +246,76 @@ fn synthetic_pcraft_roundtrip_keeps_everything() {
     let png = export(&d, "x.png", &ExportOptions::default()).unwrap().bytes;
     assert!(import("pcraft", &png).is_ok());
     assert!(matches!(import("broken.pcraft", b"not a native bundle"), Err(photocraft_io::IoError::Pcraft(_))));
+}
+
+#[test]
+fn pcraft_roundtrip_preserves_latched_comp_positions() {
+    let mut d = synthetic(SampleType::U8);
+    latch_comp_positions(&mut d);
+    assert_eq!(d.layers[0].comp_position, Some((0, 0)));
+    assert_eq!(d.layers[0].children().unwrap()[0].comp_position, Some((4, 4)));
+    assert_eq!(d.layers[1].comp_position, Some((40, 0)));
+    assert_eq!(d.layers[1].children().unwrap()[0].comp_position, Some((44, 4)));
+
+    let bytes = photocraft_format::save_to_bytes(&d, &Default::default()).unwrap();
+    let back = photocraft_format::load_from_bytes(&bytes).unwrap();
+    assert_eq!(back.layers[0].comp_position, Some((0, 0)));
+    assert_eq!(back.layers[0].children().unwrap()[0].comp_position, Some((4, 4)));
+    assert_eq!(back.layers[1].comp_position, Some((40, 0)));
+    assert_eq!(back.layers[1].children().unwrap()[0].comp_position, Some((44, 4)));
+}
+
+#[test]
+fn legacy_pcraft_without_comp_position_latches_on_load() {
+    let mut legacy = synthetic(SampleType::U8);
+    fn clear(layers: &mut [Layer]) {
+        for l in layers {
+            l.comp_position = None;
+            if let Some(ch) = l.children_mut() {
+                clear(ch);
+            }
+        }
+    }
+    clear(&mut legacy.layers);
+    let bytes = photocraft_format::save_to_bytes(&legacy, &Default::default()).unwrap();
+
+    let mut restored = photocraft_format::load_from_bytes(&bytes).unwrap();
+    assert_eq!(restored.layers[0].comp_position, Some((0, 0)));
+    assert_eq!(restored.layers[0].children().unwrap()[0].comp_position, Some((4, 4)));
+    assert_eq!(restored.layers[1].children().unwrap()[0].comp_position, Some((44, 4)));
+
+    // Painting after load expands bounds but not the latched tracked position.
+    let lid = restored.layers[0].children().unwrap()[0].id;
+    assert_eq!(layer_position(restored.layer(lid).unwrap()), Some((4, 4)));
+    restored
+        .layer_mut(lid)
+        .unwrap()
+        .surface_mut()
+        .unwrap()
+        .fill_rect(Rect::new(0, 0, 2, 2), &[0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(layer_position(restored.layer(lid).unwrap()), Some((4, 4)));
+    assert_eq!(restored.layer(lid).unwrap().comp_position, Some((4, 4)));
+}
+
+#[test]
+fn psd_import_latches_comp_positions_after_decoding_comps() {
+    let d = synthetic(SampleType::U8);
+    let mut back = import("x.psd", &to_psd(&d)).unwrap().document;
+    assert!(!back.layer_comps.is_empty());
+    assert_eq!(back.layers[0].comp_position, Some((0, 0)));
+    let lid = back.layers[0].children().unwrap()[0].id;
+    assert_eq!(back.layer(lid).unwrap().comp_position, Some((4, 4)));
+    let board = back.layers[1].id;
+    assert_eq!(back.layer(board).unwrap().comp_position, Some((40, 0)));
+    let child = back.layers[1].children().unwrap()[0].id;
+    assert_eq!(back.layer(child).unwrap().comp_position, Some((44, 4)));
+
+    back.layer_mut(lid)
+        .unwrap()
+        .surface_mut()
+        .unwrap()
+        .fill_rect(Rect::new(0, 0, 2, 2), &[0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(layer_position(back.layer(lid).unwrap()), Some((4, 4)));
 }
 
 /// A layer at (4, 4) whose preserved `shmd` block offsets it by `(dx, 0)` in comp 1, plus the
