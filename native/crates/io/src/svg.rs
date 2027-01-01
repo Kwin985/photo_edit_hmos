@@ -958,6 +958,16 @@ pub fn bounded_canvas_bounds(bytes: &[u8], max_cached_pixels: u64) -> Result<Rec
     Ok(Rect::from_size(cv.size))
 }
 
+/// The canvas bounds used by [`rasterize_bounded`], measured without rendering the drawing.
+/// The bounded parse keeps its source, XML and embedded image limits. Measurement skips the
+/// canvas-area limit and the canvas-size scratch-surface check used by [`bounded_canvas_bounds`].
+/// [`rasterize_bounded`] checks the scratch surfaces for embedded SVGs at the rendered size.
+pub fn canvas_bounds(bytes: &[u8], max_decoded_pixels: u64) -> Result<Rect, IoError> {
+    let (parsed, _) = parse_bounded_inner(bytes, max_decoded_pixels)?;
+    let cv = canvas(&parsed.tree, &mut Vec::new());
+    Ok(Rect::from_size(cv.size))
+}
+
 /// Parse (bounded when `max_cached_pixels` is set) and convert to layers; see [`import_parsed_with_limits`].
 fn import_svg_inner(
     name: &str,

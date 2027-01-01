@@ -907,3 +907,15 @@ fn only_stored_previews_refuse_unreadable_embedded_images() {
     assert!(import_svg_bounded_with_work("edit", svg.as_bytes(), MAX_RASTER_PIXELS).is_ok());
     assert!(import_svg_preview_with_work("preview", svg.as_bytes(), MAX_RASTER_PIXELS).is_err());
 }
+
+/// Canvas measurement accepts drawings past the 24 MP layer-cache canvas limit without
+/// rendering them, while parse-time limits still apply (#29941).
+#[test]
+fn canvas_bounds_measures_past_24mp_while_keeping_parse_limits() {
+    let huge = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"5120\" height=\"5120\"><rect width=\"5120\" height=\"5120\" fill=\"red\"/></svg>");
+    assert_eq!(canvas_bounds(huge.as_bytes(), MAX_RASTER_PIXELS).unwrap(), Rect::new(0, 0, 5120, 5120));
+    assert!(bounded_canvas_bounds(huge.as_bytes(), MAX_RASTER_PIXELS).is_err());
+
+    let deep = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">{}{}</svg>", "<g>".repeat(MAX_XML_DEPTH + 2), "</g>".repeat(MAX_XML_DEPTH + 2));
+    assert!(canvas_bounds(deep.as_bytes(), MAX_RASTER_PIXELS).is_err());
+}

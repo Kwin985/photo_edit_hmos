@@ -540,10 +540,13 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         F::DarkStrokes => 9,
         F::InkOutlines => (g("strokeLength") / 2.0) as i32 + 3,
         F::Spatter => (g("sprayRadius") * 1.5).ceil() as i32 + 2,
-        F::SprayedStrokes => g("sprayRadius").ceil() as i32 + (g("strokeLength") / 2.0) as i32 + 3,
+        F::SprayedStrokes => sprayed_strokes_amp(g("sprayRadius"), g("strokeLength")).ceil() as i32 + 1,
         F::SumiE => gs(g("strokeWidth") * 0.2) + (g("strokeWidth") / 2.0) as i32 + 2,
         F::Glass => glass_limit(e).ceil() as i32 + 2,
-        F::OceanRipple => (g("rippleMagnitude") * 0.9).ceil() as i32 + 2,
+        F::OceanRipple => {
+            let (amplitude, drift) = ocean_ripple_shift(g("rippleMagnitude"));
+            (amplitude + drift).ceil() as i32 + 2
+        }
         F::BasRelief => gs(basrelief_sigma(e)) + 2,
         F::Charcoal => gs(1.0) + 2,
         F::Chrome => gs(1.0 + g("smoothness") * 0.4) + 2,
@@ -1129,17 +1132,19 @@ fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win) -> bool {
             }
         }
         F::SprayedStrokes => {
-            let rad = g("sprayRadius");
-            let sc = 1.2;
+            let (rad, sl) = (g("sprayRadius"), g("strokeLength"));
+            let d = direction(e.choice("strokeDirection"));
+            let (len_s, wid_s) = (1.0 + sl * 1.15, 1.05);
+            let amp = sprayed_strokes_amp(rad, sl);
             let src = Win { r: win.r, w, h, c: win.c.clone() };
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let (fx, fy) = (x as f32 / sc, y as f32 / sc);
-                let dx = (vnoise(fx, fy, 91) - 0.5) * 2.0 * rad;
-                let dy = (vnoise(fx, fy, 92) - 0.5) * 2.0 * rad;
-                win.c[i] = src.sample(x as f32 + 0.5 + dx, y as f32 + 0.5 + dy);
+                let nx = ((strokes(x, y, d, len_s, wid_s, 91) - 0.5) * 2.6).clamp(-1.0, 1.0);
+                let ny = ((strokes(x, y, d, len_s, wid_s, 92) - 0.5) * 2.6).clamp(-1.0, 1.0);
+                let dx = (nx.abs().powf(2.1) * amp).copysign(nx).round() as i32;
+                let dy = (ny.abs().powf(2.1) * amp).copysign(ny).round() as i32;
+                win.c[i] = src.at(x.saturating_add(dx), y.saturating_add(dy));
             }
-            line_blur3(&mut win.c, w, h, direction(e.choice("strokeDirection")), (g("strokeLength") / 2.0) as usize);
         }
         F::SumiE => {
             let sw = g("strokeWidth");
@@ -1155,6 +1160,20 @@ fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Maximum displacement amplitude for Sprayed Strokes in pixels.
+fn sprayed_strokes_amp(rad: f32, sl: f32) -> f32 {
+    let base = 1.8 + rad * 0.55 + rad * rad * 0.14;
+    let sl_k = 1.35 / (1.0 + sl * 0.075);
+    base * sl_k
+}
+
+/// Ocean Ripple's noise amplitude and its drift, in pixels per axis. Both grow much faster than
+/// Ripple Magnitude: low values only bend the picture, high values tear it apart.
+fn ocean_ripple_shift(magnitude: f32) -> (f32, f32) {
+    let amplitude = 1.9 * magnitude / (1.0 + 0.07 * magnitude) + magnitude.powi(4) / 2500.0;
+    (amplitude, magnitude.powi(3) / 400.0)
 }
 
 /// The furthest Glass moves a pixel along each axis.
@@ -1260,13 +1279,20 @@ fn apply_distort(e: &GalleryEffect, win: &mut Win) -> bool {
         }
         F::OceanRipple => {
             let s = 2.0 + g("rippleSize") * 1.2;
-            let mag = g("rippleMagnitude") * 0.9;
+            // Reading from below and to the right moves the content up and to the left.
+            let (amplitude, drift) = ocean_ripple_shift(g("rippleMagnitude"));
+            let shift = |noise: f32| {
+                let v = (noise - 0.5) * 2.0;
+                // Damp the middle of the noise range: the measured peaks lie further above the
+                // mean than plain noise gives. The extremes, and so the halo, stay as they are.
+                v * (0.7 + 0.3 * v.abs()) * amplitude + drift
+            };
             let src = Win { r: win.r, w, h, c: win.c.clone() };
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
                 let (fx, fy) = (x as f32 / s, y as f32 / s);
-                let dx = (vnoise(fx, fy, 111) - 0.5) * 2.0 * mag;
-                let dy = (vnoise(fx, fy, 112) - 0.5) * 2.0 * mag;
+                let dx = shift(vnoise(fx, fy, 111));
+                let dy = shift(vnoise(fx, fy, 112));
                 win.c[i] = displaced(&src, x, y, dx, dy);
             }
         }
