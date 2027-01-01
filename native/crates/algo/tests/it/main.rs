@@ -1,5 +1,7 @@
 //! The crate's integration tests, linked into one test binary.
 
+mod filter_gallery_glowing_edges_transparency_tests;
+mod filter_gallery_glowing_edges_width_tests;
 mod gallery_reach_extreme;
 mod liquify_freeze_formats;
 mod liquify_source_footprint;
