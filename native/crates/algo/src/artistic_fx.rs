@@ -105,6 +105,8 @@ fn saturate(p: Px, k: f32) -> Px {
     map(p, |v| l + (v - l) * k)
 }
 
+const HATCH_SIGMA: f32 = 1.2;
+
 /// Pixels a Gaussian blur of `sigma` reads (three box passes per axis).
 fn gs(sigma: f32) -> i32 {
     if sigma < 0.3 { 0 } else { gauss_box_radii(sigma).iter().sum::<usize>() as i32 + 1 }
@@ -141,6 +143,19 @@ fn grad_mag(p: &[f32], w: usize, h: usize) -> Vec<f32> {
 /// Running-mean blur of radius `r` steps along direction `d` ((1,0), (0,1), (1,1) or (1,-1))
 /// of an interleaved `n`-channel buffer.
 fn line_blur(buf: &mut [f32], n: usize, w: usize, h: usize, d: (i32, i32), r: usize) {
+    line_blur_padded(buf, n, w, h, d, r, false);
+}
+
+/// `line_blur` for a signal that is zero outside the image (such as a corner signal): the
+/// window reads zero past the end of a line instead of repeating its end pixel, so a pixel at
+/// the border averages like an interior one.
+fn line_blur_zero3(c: &mut [Px], w: usize, h: usize, d: (i32, i32), r: usize) {
+    line_blur_padded(c.as_flattened_mut(), 3, w, h, d, r, true);
+}
+
+/// Shared body of `line_blur`: past the end of a line the window repeats the end pixel, or
+/// reads zero when `zero_pad` is set.
+fn line_blur_padded(buf: &mut [f32], n: usize, w: usize, h: usize, d: (i32, i32), r: usize, zero_pad: bool) {
     if r == 0 || w == 0 || h == 0 {
         return;
     }
@@ -165,7 +180,9 @@ fn line_blur(buf: &mut [f32], n: usize, w: usize, h: usize, d: (i32, i32), r: us
             for c in 0..n {
                 vals.clear();
                 vals.extend(idx.iter().map(|&o| buf[o + c] as f64));
-                let at = |k: isize| vals[k.clamp(0, m - 1) as usize];
+                let at = |k: isize| {
+                    if zero_pad { if (0..m).contains(&k) { vals[k as usize] } else { 0.0 } } else { vals[k.clamp(0, m - 1) as usize] }
+                };
                 let mut acc: f64 = (-(r as isize)..=r as isize).map(at).sum();
                 for (k, &o) in idx.iter().enumerate() {
                     buf[o + c] = (acc * norm) as f32;
@@ -428,7 +445,8 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         F::Watercolor => kuwahara_reach(watercolor_radius(e)) + 2,
         F::AccentedEdges => gs(0.4 + g("smoothness") * 0.3) + gs(g("edgeWidth") * 0.5) + 2,
         F::AngledStrokes => gs(0.8) + (g("strokeLength").max(3.0) / 2.0) as i32 + gs(1.0) + 3,
-        F::Crosshatch => (g("strokeLength") / 3.0) as i32 + gs(1.0) + 2,
+        // The soft base and the diagonal strokes read the same source. Sharpening reads their result.
+        F::Crosshatch => ((g("strokeLength") / 2.0) as i32 + 1).max(gs(HATCH_SIGMA)) + gs(HATCH_SIGMA),
         F::DarkStrokes => 9,
         F::InkOutlines => (g("strokeLength") / 2.0) as i32 + 3,
         F::Spatter => (g("sprayRadius") * 1.5).ceil() as i32 + 2,
@@ -896,21 +914,42 @@ fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win) -> bool {
             unsharp(win, 1.0, 0.2 + g("sharpness") / 10.0 * 2.3);
         }
         F::Crosshatch => {
-            let len = g("strokeLength");
-            let r = (len / 3.0) as usize;
-            let st = g("strength");
-            for i in 0..win.c.len() {
-                let (x, y) = win.xy(i);
-                let n = (hash01(x, y, 0, 81) - 0.5) * 0.12 * st;
-                win.c[i] = map(win.c[i], |v| v + n);
+            let r = (g("strokeLength") / 2.0) as usize;
+            let extra = g("strength") - 1.0;
+            let ink = 0.12 + 0.18 * extra;
+            let src = win.c.clone();
+            // The soft base stays local even when the hatch lines are long.
+            blur3(&mut win.c, w, h, HATCH_SIGMA);
+            let mut down = vec![[0.0; 3]; src.len()];
+            par_rows2(&mut win.c, &mut down, w, |y, base, corners| {
+                let (top, bottom) = (y.saturating_sub(1), (y + 1).min(h - 1));
+                for x in 0..w {
+                    let (left, right) = (x.saturating_sub(1), (x + 1).min(w - 1));
+                    for c in 0..3 {
+                        let at = |x: usize, y: usize| src[y * w + x][c];
+                        let (a, b, d, e) = (at(left, y), at(right, y), at(x, top), at(x, bottom));
+                        base[x][c] -= ink * (a.max(b).max(d).max(e) - a.min(b).min(d).min(e));
+                        // A change in the horizontal gradient from top to bottom
+                        // picks up corners but vanishes on a straight ramp.
+                        let above = at(right, top) - at(left, top);
+                        let below = at(right, bottom) - at(left, bottom);
+                        corners[x][c] = 0.5 * (below - above);
+                    }
+                }
+            });
+            drop(src);
+            let mut up = down.clone();
+            // The corner signal is zero outside the image, so pad with zero: repeating
+            // the edge pixel would let the gain amplify a band along the borders.
+            line_blur_zero3(&mut down, w, h, (1, 1), r);
+            line_blur_zero3(&mut up, w, h, (1, -1), r);
+            // Extend opposite sides of the corner in opposite diagonals. Offset
+            // the loss of contrast from averaging over a longer line.
+            let gain = (0.55 + 0.1 * extra) * ((2 * r + 1) as f32).sqrt();
+            for ((p, a), b) in win.c.iter_mut().zip(down).zip(up) {
+                *p = std::array::from_fn(|c| clamp01(p[c] + gain * (b[c] - a[c])));
             }
-            let mut a = win.c.clone();
-            line_blur3(&mut a, w, h, (1, 1), r);
-            line_blur3(&mut win.c, w, h, (1, -1), r);
-            for i in 0..win.c.len() {
-                win.c[i] = mix(a[i], win.c[i], 0.5);
-            }
-            unsharp(win, 1.0, g("sharpness") / 20.0 * 3.0);
+            unsharp(win, HATCH_SIGMA, g("sharpness") * 0.3);
         }
         F::DarkStrokes => {
             let (bal, bi, wi) = (g("balance") / 10.0, g("blackIntensity") / 10.0, g("whiteIntensity") / 10.0);
@@ -950,7 +989,10 @@ fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win) -> bool {
                 let (fx, fy) = (x as f32 / feature, y as f32 / feature);
                 let dx = (fbm(fx, fy, 91) - 0.5) * 3.0 * reach;
                 let dy = (fbm(fx, fy, 92) - 0.5) * 3.0 * reach;
-                win.c[i] = src.sample(x as f32 + 0.5 + dx, y as f32 + 0.5 + dy);
+                // Pick one neighbour with the bilinear weights. Fractional shifts still move
+                // some pixels at radius one, and document coordinates keep the choice tile-independent.
+                let offset = |delta: f32, axis| (delta + hash01(x, y, axis, 93)).floor() as i32;
+                win.c[i] = src.at(x.saturating_add(offset(dx, 0)), y.saturating_add(offset(dy, 1)));
             }
         }
         F::SprayedStrokes => {
@@ -986,6 +1028,9 @@ fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win) -> bool {
 fn apply_distort(e: &GalleryEffect, win: &mut Win) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
+    // Glass and Ocean Ripple move one source colour. Round the shift before adding it so
+    // large document coordinates keep their low bits even at zero displacement.
+    let displaced = |src: &Win, x: i32, y: i32, dx: f32, dy: f32| src.at(x.saturating_add(dx.round() as i32), y.saturating_add(dy.round() as i32));
     let bg = rgb(e.background);
     match e.filter {
         F::DiffuseGlow => {
@@ -1016,7 +1061,7 @@ fn apply_distort(e: &GalleryEffect, win: &mut Win) -> bool {
                 let gy = texture(kind, fx, fy + step, s) - texture(kind, fx, fy - step, s);
                 let dx = (gx * sign * dist * 3.0).clamp(-max, max);
                 let dy = (gy * sign * dist * 3.0).clamp(-max, max);
-                win.c[i] = src.sample(fx + 0.5 + dx, fy + 0.5 + dy);
+                win.c[i] = displaced(&src, x, y, dx, dy);
             }
         }
         F::OceanRipple => {
@@ -1028,7 +1073,7 @@ fn apply_distort(e: &GalleryEffect, win: &mut Win) -> bool {
                 let (fx, fy) = (x as f32 / s, y as f32 / s);
                 let dx = (vnoise(fx, fy, 111) - 0.5) * 2.0 * mag;
                 let dy = (vnoise(fx, fy, 112) - 0.5) * 2.0 * mag;
-                win.c[i] = src.sample(x as f32 + 0.5 + dx, y as f32 + 0.5 + dy);
+                win.c[i] = displaced(&src, x, y, dx, dy);
             }
         }
         _ => return false,

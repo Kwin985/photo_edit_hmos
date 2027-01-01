@@ -346,10 +346,10 @@ pub(crate) fn trace_contour(src: &Image, out: Rect, ctx: &Ctx, level: f32, upper
     res
 }
 
-/// Longest streak (or stagger shift) of a Wind method, px.
+/// Longest streak in pixels. Stagger uses the full bounds instead.
 pub(crate) fn wind_reach(method: WindMethod) -> f32 {
     match method {
-        WindMethod::Wind => 16.0,
+        WindMethod::Wind => 41.0,
         WindMethod::Blast => 40.0,
         WindMethod::Stagger => 12.0,
     }
@@ -386,25 +386,33 @@ fn wind_direct(src: &Image, out: Rect, ctx: &Ctx, method: WindMethod, from_right
             px.copy_from_slice(&tmp[..n]);
             continue;
         }
-        let strength = if method == WindMethod::Blast { 8.0 } else { 4.0 };
-        let mut best = (0.0f32, x);
+        // How much the best streak brightens this pixel, its weight, and its source.
+        let mut best = (0.0f32, 0.0f32, x);
+        let target = lum(x, y, &mut tmp);
         for k in 1..=lmax {
             let s = x - d * k;
-            // Each source pixel starts a streak of random length; only edges start visible ones.
-            let len = (hash01(s, y, 44, seed).powi(2) * lmax as f32).max(1.0);
+            let bright = lum(s, y, &mut tmp);
+            let next_luma = lum(s + d, y, &mut tmp2);
+            let edge = wind::edge_strength(ctx.mode, method, bright, next_luma);
+            if edge <= 0.0 {
+                continue;
+            }
+            let Some(len) = wind::streak_len(method, s, y, bright - next_luma, lmax, seed) else {
+                continue;
+            };
             if (k as f32) > len {
                 continue;
             }
-            let edge = ((lum(s, y, &mut tmp) - lum(s - d, y, &mut tmp2)).abs() * strength).min(1.0);
-            let wgt = edge * (1.0 - k as f32 / (len + 1.0));
-            if wgt > best.0 {
-                best = (wgt, s);
+            let wgt = wind::streak_weight(method, s, y, k, len, edge, seed);
+            let gain = wgt * (bright - target);
+            if gain > best.0 {
+                best = (gain, wgt, s);
             }
         }
         if best.0 > 0.0 {
-            read_px(src, best.1, y, &mut tmp[..n]);
+            read_px(src, best.2, y, &mut tmp[..n]);
             for c in 0..n {
-                px[c] += (tmp[c] - px[c]) * best.0;
+                px[c] += (tmp[c] - px[c]) * best.1;
             }
         }
     }

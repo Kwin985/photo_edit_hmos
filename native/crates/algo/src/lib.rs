@@ -1608,6 +1608,20 @@ mod color_halftone_grid_origin_tests;
 mod mezzotint_strokes_tests;
 #[cfg(test)]
 mod extrude_transparency_tests;
+#[cfg(test)]
+mod mezzotint_lab_tests;
+#[cfg(test)]
+mod wind_streak_length_tests;
+#[cfg(test)]
+mod radial_blur_zoom_extent_tests;
+#[cfg(test)]
+mod reduce_noise_strength_tests;
+#[cfg(test)]
+mod filter_gallery_spatter_colors_tests;
+#[cfg(test)]
+mod filter_gallery_displacement_colors_tests;
+#[cfg(test)]
+mod filter_gallery_crosshatch_lines_tests;
 /// The current upstream sampler through the identical source/selection/tile pipeline.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
