@@ -1600,6 +1600,12 @@ mod find_edges_transparency_tests;
 mod high_pass_small_radius_tests;
 #[cfg(test)]
 mod reduce_noise_sharpen_tests;
+#[cfg(test)]
+mod lens_blur_iris_tests;
+#[cfg(test)]
+mod color_halftone_grid_origin_tests;
+#[cfg(test)]
+mod mezzotint_strokes_tests;
 /// The current upstream sampler through the identical source/selection/tile pipeline.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]

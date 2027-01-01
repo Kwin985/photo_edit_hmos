@@ -1,6 +1,6 @@
 //! Pixelate: Color Halftone, Crystallize, Facet, Fragment, Mezzotint, Pointillize.
 //!
-//! Cell layouts are anchored at the reference bounds' origin and random
+//! Cell layouts are anchored to the reference bounds and random
 //! choices hash document coordinates, so output is independent of tiling.
 
 use photocraft_geom::Rect;
@@ -30,8 +30,13 @@ pub(crate) fn color_halftone(src: &Image, out: Rect, ctx: &Ctx, max_radius: f32,
     let rgb = via_rgb(ctx);
     let mut res = src.crop(out);
     let b = ctx.bounds;
-    let (ox, oy) = (b.x0 as f32, b.y0 as f32);
-    let rot: Vec<(f32, f32)> = (0..cc.max(3)).map(|c| angles[c.min(3)].to_radians().sin_cos()).collect();
+    let (ox, oy) = (b.x0 as f32 + 0.5 * b.width() as f32, b.y0 as f32 + 0.5 * b.height() as f32);
+    // Each axis starts half a diagonal before the centre. Discard whole cells
+    // to keep the shift within half a cell of the unshifted grid.
+    let half = 0.5 * f64::from(b.width()).hypot(f64::from(b.height()));
+    let step = f64::from(cell);
+    let shift = (half - (half / step).round() * step) as f32;
+    let rot: Vec<(f32, f32)> = (0..cc.max(3)).map(|c| angles[c.min(3)].rem_euclid(360.0).to_radians().sin_cos()).collect();
     let clip = b.intersect(&src.rect);
     if clip.is_empty() {
         return res;
@@ -73,11 +78,11 @@ pub(crate) fn color_halftone(src: &Image, out: Rect, ctx: &Ctx, max_radius: f32,
             let (s, co) = rot[c];
             // Rotate into screen space.
             let (u, w2) = (fx * co + fy * s, -fx * s + fy * co);
-            let (cu, cv) = ((u / cell).floor(), (w2 / cell).floor());
+            let (cu, cv) = (((u + shift) / cell).round(), ((w2 + shift) / cell).round());
             let mut cov: f32 = 0.0;
             for dj in -1..=1 {
                 for di in -1..=1 {
-                    let (mu, mv) = ((cu + di as f32 + 0.5) * cell, (cv + dj as f32 + 0.5) * cell);
+                    let (mu, mv) = ((cu + di as f32) * cell - shift, (cv + dj as f32) * cell - shift);
                     let d = ((u - mu).powi(2) + (w2 - mv).powi(2)).sqrt();
                     if d >= rmax + 0.5 {
                         continue;
@@ -277,9 +282,12 @@ fn mezzo_threshold(kind: MezzotintType, x: i32, y: i32, c: u32, seed: u32) -> f3
         hash01((x + phase).div_euclid(len), y, c, seed)
     };
     let strokes = |len: i32| {
-        let d = x - y;
-        let phase = (hash01(d, 0, c + 50, seed) * len as f32) as i32;
-        hash01((x + y + phase).div_euclid(len), d, c + 60, seed)
+        let by = y.div_euclid(3);
+        let phase = (hash01(0, by, c + 50, seed) * len as f32) as i32;
+        let bx = (x + phase).div_euclid(len);
+        let cell = hash01(bx, by, c + 60, seed);
+        let row = hash01(bx, y, c + 70, seed);
+        0.6 * cell + 0.4 * row
     };
     match kind {
         MezzotintType::FineDots => hash01(x, y, c, seed),
@@ -289,9 +297,9 @@ fn mezzo_threshold(kind: MezzotintType, x: i32, y: i32, c: u32, seed: u32) -> f3
         MezzotintType::ShortLines => lines(6),
         MezzotintType::MediumLines => lines(14),
         MezzotintType::LongLines => lines(32),
-        MezzotintType::ShortStrokes => strokes(5),
-        MezzotintType::MediumStrokes => strokes(10),
-        MezzotintType::LongStrokes => strokes(20),
+        MezzotintType::ShortStrokes => strokes(3),
+        MezzotintType::MediumStrokes => strokes(5),
+        MezzotintType::LongStrokes => strokes(9),
     }
 }
 
