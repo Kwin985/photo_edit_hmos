@@ -1645,6 +1645,10 @@ mod filter_gallery_spatter_colors_tests;
 #[cfg(test)]
 mod filter_gallery_spatter_radius_tests;
 #[cfg(test)]
+mod filter_gallery_stamp_tests;
+#[cfg(test)]
+mod filter_gallery_craquelure_tests;
+#[cfg(test)]
 mod filter_gallery_displacement_colors_tests;
 #[cfg(test)]
 mod filter_gallery_crosshatch_lines_tests;

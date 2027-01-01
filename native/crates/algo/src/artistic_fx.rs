@@ -578,14 +578,26 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         F::NotePaper => gs(1.0) + gs(1.2) + 2,
         F::Photocopy => gs(1.0 + g("detail") * 0.5),
         F::Plaster => gs(0.5 + g("smoothness") * 0.8) + gs(1.5) + 2,
-        F::Stamp => gs(0.3 + g("smoothness") * 0.3),
+        // The blurs can read a hidden pixel whose colour came from another full spread away.
+        F::Stamp => 2 * stamp_spread(stamp_smoothing_sigma(g("smoothness"))),
         F::TornEdges => gs(torn_edges_sigma(g("smoothness"))),
         F::WaterPaper => 2 * (g("fiberLength") / 6.0) as i32 + 2,
         F::GlowingEdges => 2 * glowing_edges_spread(e),
-        F::Craquelure => 0,
+        F::Craquelure => 2,
         F::Patchwork => patch_size(e).ceil() as i32 + 2,
         F::StainedGlass => (glass_cell(e) * 2.5).ceil() as i32 + 2,
     }
+}
+
+const STAMP_EDGE_SIGMA: f32 = 3.8;
+
+fn stamp_smoothing_sigma(smoothness: f32) -> f32 {
+    2.15 + (smoothness - 1.0).max(0.0) * 0.075
+}
+
+/// How far Stamp carries tone through both blurs.
+fn stamp_spread(smoothing_sigma: f32) -> i32 {
+    gs(STAMP_EDGE_SIGMA) + gs(smoothing_sigma)
 }
 
 /// How far Glowing Edges carries one pixel into another: both blurs and the gradient.
@@ -841,7 +853,7 @@ fn apply(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) {
     let handled = apply_artistic(e, win, hidden)
         || apply_brush_strokes(e, win)
         || apply_distort(e, win)
-        || apply_sketch(e, win, ctx)
+        || apply_sketch(e, win, hidden, ctx)
         || apply_stylize_texture(e, win, hidden, ctx);
     debug_assert!(handled, "every gallery filter belongs to a category");
 }
@@ -1464,7 +1476,7 @@ fn apply_distort(e: &GalleryEffect, win: &mut Win) -> bool {
 }
 
 /// Sketch filters (foreground is ink, background is paper).
-fn apply_sketch(e: &GalleryEffect, win: &mut Win, ctx: &Ctx) -> bool {
+fn apply_sketch(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
     let (fg, bg) = (rgb(e.foreground), rgb(e.background));
@@ -1641,11 +1653,39 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, ctx: &Ctx) -> bool {
             }
         }
         F::Stamp => {
-            let bal = g("lightDarkBalance") / 50.0;
-            let mut l = win.lum();
-            blur1(&mut l, w, h, 0.3 + g("smoothness") * 0.3);
+            let sm = g("smoothness").max(1.0);
+            let t = ((sm - 1.0) / 49.0).clamp(0.0, 1.0);
+            let s_sm = stamp_smoothing_sigma(sm);
+            let k = 2.15 - 1.45 * t.powf(0.7);
+            let fl = -1.20;
+            let thr_mid = (79.5 - 9.5 * t) / 255.0;
+            let b = (g("lightDarkBalance") / 50.0).clamp(0.0, 1.0);
+            let thr = if b <= 0.05 {
+                (fl - 0.05) + (0.01 - (fl - 0.05)) * (b / 0.05)
+            } else if b <= 0.5 {
+                0.01 + (thr_mid - 0.01) * ((b - 0.05) / 0.45)
+            } else {
+                thr_mid + (0.996 - thr_mid) * ((b - 0.5) / 0.5)
+            };
+            let l: Vec<f32> = if hidden.contains(&true) {
+                let mut src_c = win.c.clone();
+                bleed_into_hidden(&mut src_c, hidden, w, h, stamp_spread(s_sm));
+                src_c.iter().map(channel_mean).collect()
+            } else {
+                win.c.iter().map(channel_mean).collect()
+            };
+            let mut wide = l.clone();
+            blur1(&mut wide, w, h, STAMP_EDGE_SIGMA);
+            // Pull darker sides down along lighter neighbours so edges outline without shifting flat light areas.
+            let mut score: Vec<f32> = l
+                .iter()
+                .zip(&wide)
+                .map(|(&v, &bw)| (v - k * (bw - v).max(0.0).sqrt()).max(fl))
+                .collect();
+            blur1(&mut score, w, h, s_sm);
             for i in 0..win.c.len() {
-                win.c[i] = mix(bg, fg, smoothstep(bal + 0.02, bal - 0.02, l[i]));
+                // Smooth the shapes without introducing colors between the ink and paper.
+                win.c[i] = if score[i] < thr { fg } else { bg };
             }
         }
         F::TornEdges => {
@@ -1787,21 +1827,51 @@ fn apply_stylize_texture(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx:
             }
         }
         F::Craquelure => {
-            let (sp, dep, bri) = (g("crackSpacing"), g("crackDepth") / 10.0, g("crackBrightness") / 10.0);
-            let cell = sp * 1.3 + 1.0;
-            let width = 0.8 + dep * 0.8;
-            let crack = |x: f32, y: f32| {
-                let (d1, d2, _) = voronoi(x, y, cell, e.noise(201));
-                1.0 - smoothstep(0.0, width, d2 - d1)
-            };
-            for i in 0..win.c.len() {
-                let (x, y) = win.xy(i);
-                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let c0 = crack(fx, fy);
-                let (gx, gy) = (crack(fx + 1.0, fy) - c0, crack(fx, fy + 1.0) - c0);
-                let f = shade(-gx, -gy, light_dir("topLeft"), dep * 2.0).clamp(0.0, 2.0);
-                win.c[i] = map(win.c[i], |v| v * (0.55 + bri * 0.5) * (1.0 - c0 * dep * 0.6) * f);
+            let spacing = g("crackSpacing");
+            let depth = g("crackDepth") / 10.0;
+            let light = g("crackBrightness") / 10.0;
+            let floor_light = light.sqrt();
+            let bend = (spacing * 0.6).clamp(5.0, 14.0);
+            let coverage = (depth * 2.0).min(1.0);
+            // Values above white shade like white, so a highlight cannot turn the rim into a shadow.
+            let tones: Vec<_> = win.c.iter().map(|p| brightness(p).min(1.0)).collect();
+            // At spacing two even the centre of a cell lies on the crack floor.
+            let mut cracks = vec![1.0; win.c.len()];
+            if depth > 0.0 && spacing > 2.0 {
+                par_rows(&mut cracks, w, 1, |y, row| {
+                    for (x, groove) in row.iter_mut().enumerate() {
+                        let (px, py) = win.xy(y * w + x);
+                        let (u, v) = (px as f32 / bend, py as f32 / bend);
+                        // Bend horizontal and vertical cracks independently.
+                        let distance = |p: i32, seed: u32| {
+                            let shift = (vnoise(u, v, e.noise(seed)) - 0.5) * bend * 0.65
+                                + (vnoise(u * 3.0, v * 3.0, e.noise(seed + 2)) - 0.5) * 1.5;
+                            ((p as f32 + shift).rem_euclid(spacing) - spacing * 0.5).abs()
+                        };
+                        let d = distance(px, 201).min(distance(py, 202));
+                        *groove = smoothstep(1.35, 1.0, d);
+                    }
+                });
             }
+            par_rows(&mut win.c, w, 1, |y, row| {
+                for (x, p) in row.iter_mut().enumerate() {
+                    let i = y * w + x;
+                    let above = y.saturating_sub(2) * w + x;
+                    let m = tones[i];
+                    let above_white = brightness(p) > 1.0;
+                    let base = floor_light * (0.4 + 0.6 * m);
+                    let floor = m * (1.0 - coverage * cracks[i] * (1.0 - base));
+                    // Entering a groove casts a shadow and leaving it catches
+                    // light. Picture edges contribute even at zero Crack Depth.
+                    let rim = (cracks[above] - cracks[i]) * depth * 3.4 * m * (1.0 - light * m);
+                    // The colour stored under a fully transparent pixel is no picture edge.
+                    let edge = if hidden.get(above) == Some(&true) { 0.0 } else { m - tones[above] };
+                    let shaded = clamp01(floor + edge + rim);
+                    // Above white, the channels keep their values where nothing shades and scale with the shading elsewhere.
+                    let to = if above_white { brightness(p) * shaded } else { shaded };
+                    *p = with_brightness(*p, to);
+                }
+            });
         }
         F::Grain => {
             let (it, co) = (g("intensity") / 100.0, g("contrast") / 100.0);
