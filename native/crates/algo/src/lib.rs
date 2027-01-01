@@ -1713,6 +1713,8 @@ mod filter_gallery_ocean_ripple_magnitude_tests;
 #[cfg(test)]
 mod filter_gallery_seed_random_pattern_tests;
 #[cfg(test)]
+mod filter_gallery_mosaic_tiles_tests;
+#[cfg(test)]
 mod lens_flare_prime35_tests;
 #[cfg(test)]
 mod lens_flare_streak_tests;
