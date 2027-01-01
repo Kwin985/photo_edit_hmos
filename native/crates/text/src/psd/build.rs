@@ -372,7 +372,7 @@ fn baseline_code(s: &CharStyle) -> i64 {
 
 /// The OpenType flags of a legacy style (`Features`), by key, and the feature each turns on: the
 /// named keys of [`TXT2_FEATURES`].
-const TD_FEATURES: [(&str, &str); 7] = [
+const TD_FEATURES: [(&str, &str); 9] = [
     ("ContextualLigatures", "calt"),
     ("Fractions", "frac"),
     ("Ordinals", "ordn"),
@@ -380,6 +380,8 @@ const TD_FEATURES: [(&str, &str); 7] = [
     ("Titling", "titl"),
     ("StylisticAlternates", "salt"),
     ("Ornaments", "ornm"),
+    ("Kana", "hkna"),
+    ("Italics", "ital"),
 ];
 
 /// The legacy key of the Stylistic Sets bit mask, as [`TXT2_STYLISTIC_SETS`] is for `Txt2`'s own.
@@ -1042,7 +1044,10 @@ pub fn build_engine_data(layer: &TextLayer, template: Option<E>, dpi: f32) -> E 
         let fontset = font_set(&fonts, rd.get("FontSet"));
         rd.set("FontSet", fontset);
         if rd.get("StyleSheetSet").is_none() {
-            let base = runs.first().map(|r| r.style.clone()).unwrap_or_default();
+            let mut base = runs.first().map(|r| r.style.clone()).unwrap_or_default();
+            // OpenType keys are omitted when off, so keeping run 0's features on the normal sheet
+            // would leak them onto every other run that omits them.
+            base.features.clear();
             rd.set(
                 "StyleSheetSet",
                 E::Array(vec![E::Dict(vec![("Name".into(), E::String("Normal RGB".into())), ("StyleSheetData".into(), style_sheet_data(&base, 0, k))])]),

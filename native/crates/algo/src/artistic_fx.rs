@@ -240,6 +240,51 @@ fn kuwahara(win: &mut Win, r: usize) {
     });
 }
 
+/// Watercolor's own Kuwahara wash: the same flattest-quadrant mean as [`kuwahara`], but fully
+/// transparent pixels (`hidden`) contribute zero weight to the means and variances, so their
+/// hidden colour never leaks into visible pixels. A pixel with no visible quadrant keeps its colour.
+fn watercolor_wash(win: &mut Win, r: usize, hidden: &[bool]) {
+    let h2 = r.div_ceil(2).max(1);
+    let (w, h) = (win.w, win.h);
+    let mut m: Vec<f32> = Vec::with_capacity(w * h * 6);
+    for (i, p) in win.c.iter().enumerate() {
+        if hidden.get(i) == Some(&true) {
+            m.extend_from_slice(&[0.0; 6]);
+        } else {
+            let l = lum(p);
+            m.extend_from_slice(&[p[0], p[1], p[2], l, l * l, 1.0]);
+        }
+    }
+    box_blur_n(&mut m, w, h, 6, h2);
+    let o = h2 as isize;
+    let get = |x: isize, y: isize| {
+        let i = ((y.clamp(0, h as isize - 1) as usize) * w + x.clamp(0, w as isize - 1) as usize) * 6;
+        &m[i..i + 6]
+    };
+    par_rows(&mut win.c, w, 1, |y, row| {
+        let y = y as isize;
+        for (x, p) in row.iter_mut().enumerate() {
+            let x = x as isize;
+            let mut best = f32::MAX;
+            let mut col = *p;
+            for (dx, dy) in [(-o, -o), (o, -o), (-o, o), (o, o)] {
+                let q = get(x + dx, y + dy);
+                if q[5] == 0.0 {
+                    continue;
+                }
+                let scale = q[5].recip();
+                let l = q[3] * scale;
+                let var = q[4] * scale - l * l;
+                if var < best {
+                    best = var;
+                    col = [q[0] * scale, q[1] * scale, q[2] * scale];
+                }
+            }
+            *p = col;
+        }
+    });
+}
+
 fn kuwahara_reach(r: usize) -> i32 {
     2 * r.div_ceil(2).max(1) as i32 + 1
 }
@@ -526,13 +571,19 @@ fn highlights(p: Px, before: f32, area: f32, intensity: f32) -> Px {
     with_brightness(p, own.max(clamp01(own + lift)))
 }
 
+// The default pencil reaches two pixels. Broad tips cover much more of the picture.
+fn pencil_radius(e: &GalleryEffect) -> usize {
+    (e.get("pencilWidth").powi(2) / 8.0).round().max(1.0) as usize
+}
+
 /// Pixels an effect reads around an output pixel.
 pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
     // Stored values come from a project file unclamped; keep the arithmetic below inside i32.
     let e = &e.clamped();
     let g = |k: &str| e.get(k);
     match e.filter {
-        F::ColoredPencil => 2,
+        F::ColoredPencil if g("strokePressure") == 0.0 => 0,
+        F::ColoredPencil => pencil_radius(e) as i32,
         // Traced over the whole image before tiling (see [`Prepared`]).
         F::Cutout => 0,
         F::DryBrush | F::Fresco => kuwahara_reach(1 + g("brushSize") as usize) + gs(1.0) + 2,
@@ -542,7 +593,8 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         // Half a diagonal stroke, its stagger and the bilinear tap.
         F::RoughPastels => (g("strokeLength") * 0.5).round() as i32 + (1.0 + g("strokeDetail") * 0.5).ceil() as i32 + 1,
         F::NeonGlow => gs(g("glowSize").abs() * 0.6 + 0.5),
-        F::PaintDaubs => kuwahara_reach(daubs_radius(e)) + gs(1.5) + 1,
+        // The last gs(1.5): hidden pixels take their colour from up to one blur further.
+        F::PaintDaubs => daubs_radius(e) as i32 + gs(0.8) + 2 * gs(1.5),
         F::PaletteKnife => kuwahara_reach((g("strokeSize") / 3.0).max(1.0) as usize) + gs(g("softness") * 0.5),
         F::PlasticWrap if g("highlightStrength") == 0.0 => 0,
         F::PlasticWrap => gs(plastic_spread(e)).max(gs(plastic_sigma(e))) + 1,
@@ -563,7 +615,8 @@ pub(crate) fn effect_reach(e: &GalleryEffect) -> i32 {
         F::InkOutlines => (g("strokeLength") / 2.0) as i32 + 3,
         F::Spatter => (g("sprayRadius") * 1.5).ceil() as i32 + 2,
         F::SprayedStrokes => sprayed_strokes_amp(g("sprayRadius"), g("strokeLength")).ceil() as i32 + 1,
-        F::SumiE => gs(g("strokeWidth") * 0.2) + (g("strokeWidth") / 2.0) as i32 + 2,
+        // Twice: the strokes read hidden pixels that took their colour from up to one reach further.
+        F::SumiE => 2 * sumi_e_reach(g("strokeWidth")),
         F::Glass => glass_limit(e).ceil() as i32 + 2,
         F::OceanRipple => {
             let (amplitude, drift) = ocean_ripple_shift(g("rippleMagnitude"));
@@ -603,6 +656,12 @@ fn stamp_spread(smoothing_sigma: f32) -> i32 {
 /// How far Glowing Edges carries one pixel into another: both blurs and the gradient.
 fn glowing_edges_spread(e: &GalleryEffect) -> i32 {
     gs(0.3 + e.get("smoothness") * 0.25) + (e.get("edgeWidth") / 2.0).ceil() as i32 + 2
+}
+
+/// Pixels Sumi-e's blurs read: the diagonal stroke and the wider average Width sets, which reads the stroke averages.
+/// It is also the ring count of the bleed into hidden pixels, which the blurs then read.
+fn sumi_e_reach(width: f32) -> i32 {
+    5 + gs(0.36 * width)
 }
 
 /// Gaussian blur sigma controlling Torn Edges outline roughness from Smoothness (1..=15).
@@ -715,9 +774,13 @@ fn halftone_offsets(gain: f32) -> Vec<f32> {
         .collect()
 }
 fn daubs_radius(e: &GalleryEffect) -> usize {
-    let wide = matches!(e.choice("brushType"), "wideSharp" | "wideBlurry");
-    let r = e.get("brushSize") / 2.0 * if wide { 1.5 } else { 1.0 };
-    r.max(1.0) as usize
+    // Size 1 draws outlines alone. At 8, leave small dots in an 8 px checker.
+    let r = ((e.get("brushSize") - 1.0) * 0.3).ceil() as usize;
+    match e.choice("brushType") {
+        "lightRough" | "wideBlurry" | "sparkle" if r > 0 => r + 1,
+        "darkRough" if r > 1 => r - 1,
+        _ => r,
+    }
 }
 fn plastic_sigma(e: &GalleryEffect) -> f32 {
     0.4 + (15.0 - e.get("detail")) * 0.3 + e.get("smoothness") * 0.12
@@ -730,7 +793,9 @@ fn plastic_spread(e: &GalleryEffect) -> f32 {
     12.0 + e.get("smoothness") * 1.6
 }
 fn watercolor_radius(e: &GalleryEffect) -> usize {
-    1 + ((15.0 - e.get("brushDetail")) / 2.5) as usize
+    // Half-width of the pigment rim, from one pixel at Detail 14 to five at 1.
+    let radius = 2.0 + (9.0 - e.get("brushDetail")) * 0.375;
+    (radius.max(1.0) + (e.get("texture") - 1.0) * 0.5).round() as usize
 }
 fn basrelief_sigma(e: &GalleryEffect) -> f32 {
     0.3 + e.get("smoothness") * 0.5 + (15.0 - e.get("detail")) * 0.12
@@ -850,8 +915,12 @@ fn finish(win: &Win, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f32> {
 /// Applies one gallery effect to the working window in place. Each category handles its own
 /// filters and reports whether the effect was one of them.
 fn apply(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) {
+    if e.filter == F::Watercolor {
+        apply_watercolor(e, win, hidden);
+        return;
+    }
     let handled = apply_artistic(e, win, hidden)
-        || apply_brush_strokes(e, win)
+        || apply_brush_strokes(e, win, hidden)
         || apply_distort(e, win)
         || apply_sketch(e, win, hidden, ctx)
         || apply_stylize_texture(e, win, hidden, ctx);
@@ -862,6 +931,28 @@ fn underpainting_spread(e: &GalleryEffect) -> f32 {
     1.65 + 0.21 * e.get("textureCoverage")
 }
 
+/// Paint Daubs' smoothing and sharpening. The blur and the sharpening must not carry the colour
+/// under transparency into the visible edge, so it is filled from the visible pixels for them
+/// alone: the colour under transparency goes back afterwards, for the next effect.
+fn daubs_smooth(win: &mut Win, hidden: &[bool], ty: &str, sharp: f32) {
+    let (w, h) = (win.w, win.h);
+    let kept = hidden.contains(&true).then(|| win.c.clone());
+    bleed_into_hidden(&mut win.c, hidden, w, h, gs(1.5));
+    match ty {
+        "wideBlurry" => blur3(&mut win.c, w, h, 1.5),
+        "wideSharp" => {
+            blur3(&mut win.c, w, h, 0.8);
+            unsharp(win, 1.5, sharp * 4.0);
+        }
+        _ => unsharp(win, 1.2, sharp * 2.5),
+    }
+    if let Some(kept) = kept {
+        for ((p, k), _) in win.c.iter_mut().zip(kept).zip(hidden).filter(|(_, hid)| **hid) {
+            *p = k;
+        }
+    }
+}
+
 /// Artistic filters: the painterly looks of the gallery.
 /// Filter Gallery effects: each runs on the tile window whose margin covers the effects' reach.
 fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
@@ -870,19 +961,37 @@ fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
     let (fg, bg) = (rgb(e.foreground), rgb(e.background));
     match e.filter {
         F::ColoredPencil => {
-            let pw = g("pencilWidth");
-            let pressure = g("strokePressure") / 15.0;
-            let paper = map(bg, |v| v * (0.7 + 0.3 * g("paperBrightness") / 50.0));
-            let l = win.lum();
-            let e2 = grad_mag(&l, w, h);
-            for i in 0..win.c.len() {
+            let width = g("pencilWidth");
+            let pressure = 1.0 - (1.0 - g("strokePressure") / 15.0).powi(4);
+            // White paper spans black to white. A tinted Background keeps the earlier 70% to 100% range.
+            let brightness = g("paperBrightness") / 50.0;
+            let paper = if bg == [1.0; 3] { map(bg, |v| v * brightness) } else { map(bg, |v| v * (0.7 + 0.3 * brightness)) };
+            if pressure == 0.0 {
+                win.c.fill(paper);
+                return true;
+            }
+            // Compare each colour with the area under the pencil so even equal-luma colours can differ.
+            // Bound the samples and replace non-finite ones before they reach the blur's running sums.
+            let bound = |v: f32| v.clamp(-1e3, 1e3);
+            let mut average: Vec<Px> = win.c.iter().map(|p| map(*p, |v| if v.is_finite() { bound(v) } else { 0.0 })).collect();
+            box_blur_n(average.as_flattened_mut(), w, h, 3, pencil_radius(e));
+            let ink = pressure * (width / 4.0).min(1.0).powi(3);
+            let length = 5.0 + width.sqrt() * 6.0;
+            let weight = 0.5 + width.sqrt() * 0.5;
+            for (i, near) in average.into_iter().enumerate() {
+                let colour = win.c[i];
+                // Compare in the same range so capping the average leaves flat HDR areas flat.
+                let delta = (0..3).map(|k| (bound(colour[k]) - near[k]).abs()).fold(0.0, f32::max);
+                let edge = smoothstep(0.008, 0.12, delta);
+                if edge == 0.0 {
+                    win.c[i] = paper;
+                    continue;
+                }
                 let (x, y) = win.xy(i);
-                let d = 1.0 - l[i];
-                let h1 = strokes(x, y, (1, 1), 5.0 + pw * 3.0, 0.5 + pw * 0.45, 11);
-                let h2 = strokes(x, y, (1, -1), 5.0 + pw * 3.0, 0.5 + pw * 0.45, 12);
-                let hatch = h1.max(h2 * smoothstep(0.3, 0.8, d));
-                let cov = clamp01(d * (0.55 + pressure) + e2[i] * 3.0 - (1.0 - hatch) * 0.8 + 0.25);
-                win.c[i] = mix(paper, map(win.c[i], |v| v * 0.88), cov);
+                let down = strokes(x, y, (1, 1), length, weight, 11);
+                let up = strokes(x, y, (1, -1), length, weight, 12);
+                let hatch = smoothstep(0.29, 0.68, down.max(up));
+                win.c[i] = mix(paper, colour, ink * edge * hatch);
             }
         }
         F::Cutout => win.c = cutout::trace(&win.c, win.r, &cutout_settings(e)).render(win.r),
@@ -929,25 +1038,44 @@ fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
         }
         F::PaintDaubs => {
             let ty = e.choice("brushType");
-            kuwahara(win, daubs_radius(e));
-            let sharp = g("sharpness") / 40.0;
-            match ty {
-                "wideBlurry" => blur3(&mut win.c, w, h, 1.5),
-                "wideSharp" => unsharp(win, 1.5, sharp * 4.0),
-                _ => unsharp(win, 1.2, sharp * 2.5),
-            }
-            if matches!(ty, "lightRough" | "darkRough" | "sparkle") {
-                let edges = if ty == "sparkle" { grad_mag(&win.lum(), w, h) } else { Vec::new() };
-                for i in 0..win.c.len() {
-                    let (x, y) = win.xy(i);
-                    let n = fbm(x as f32 / 2.0, y as f32 / 2.0, 41) - 0.5;
-                    win.c[i] = match ty {
-                        "lightRough" => map(win.c[i], |v| v + n.max(0.0) * 0.35),
-                        "darkRough" => map(win.c[i], |v| v * (1.0 - n.max(0.0) * 0.7)),
-                        _ => map(win.c[i], |v| v + clamp01(edges[i] * 4.0) * smoothstep(0.75, 0.95, hash01(x, y, 0, 42)) * 0.8),
-                    };
+            let r = daubs_radius(e);
+            if r > 0 {
+                // Spread each colour independently. A red and a green mark overlap in yellow.
+                let rect = Rect::new(0, 0, w as i32, h as i32);
+                let mut src = Image::new(rect, 3);
+                src.data.copy_from_slice(win.c.as_flattened());
+                // The colour stored under a transparent pixel is no part of the picture: it must never win.
+                let is_hidden = |i: usize| hidden.get(i) == Some(&true);
+                for (i, p) in src.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    if is_hidden(i) {
+                        *p = [f32::MIN; 3];
+                    }
+                }
+                let daubs = crate::other::min_max_round(&src, rect, r as f32, true);
+                for (i, &paint) in daubs.as_chunks::<3>().0.iter().enumerate() {
+                    let original = win.c[i];
+                    if is_hidden(i) {
+                        // Nothing shows here, so it keeps its colour and takes no texture.
+                        continue;
+                    }
+                    win.c[i] = paint;
+                    if matches!(ty, "lightRough" | "darkRough" | "sparkle") {
+                        // Only texture the fringe. Let flat colours and shallow ramps through.
+                        let change = (0..3).map(|k| paint[k] - original[k]).fold(0.0, f32::max);
+                        let edge = smoothstep(0.07, 0.3, change);
+                        if edge > 0.0 {
+                            let (x, y) = win.xy(i);
+                            let grain = fbm(x as f32 / 2.0, y as f32 / 2.0, 41);
+                            win.c[i] = match ty {
+                                "lightRough" => mix(paint, original, edge * (grain - 0.55).max(0.0)),
+                                "darkRough" => map(paint, |v| v * (1.0 - edge * grain * 0.32)),
+                                _ => mix(paint, [1.0; 3], edge * (0.25 + 0.7 * grain)),
+                            };
+                        }
+                    }
                 }
             }
+            daubs_smooth(win, hidden, ty, g("sharpness") / 40.0);
         }
         F::PaletteKnife => {
             kuwahara(win, (g("strokeSize") / 3.0).max(1.0) as usize);
@@ -1147,25 +1275,67 @@ fn apply_artistic(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
                 win.c[i] = paint;
             }
         }
-        F::Watercolor => {
-            kuwahara(win, watercolor_radius(e));
-            let sh = g("shadowIntensity") / 10.0;
-            let edge = grad_mag(&win.lum(), w, h);
-            let amp = (g("texture") - 1.0) * 0.04;
-            for i in 0..win.c.len() {
-                let (x, y) = win.xy(i);
-                let n = (fbm(x as f32 / 3.0, y as f32 / 3.0, 71) - 0.5) * amp;
-                let k = 1.0 - clamp01(edge[i] * (3.0 + sh * 8.0)) * 0.6;
-                win.c[i] = map(saturate(win.c[i], 1.2), |v| clamp01(v * k + n).powf(1.1 + sh * 0.6));
-            }
-        }
         _ => return false,
     }
     true
 }
 
+/// Watercolor: a narrow wash plus darker pigment pooled at the borders between colours.
+fn apply_watercolor(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) {
+    let g = |k: &str| e.get(k);
+    let (w, h) = (win.w, win.h);
+    // Keep the wash narrow enough to retain fine detail. Brush Detail and
+    // Texture control how far the surrounding pigment can spread into it.
+    let r = watercolor_radius(e);
+    watercolor_wash(win, r.min(2), hidden);
+    let wash = win.c.clone();
+    let black = (g("shadowIntensity") - 1.0).max(0.0) / 9.0 * 0.99;
+    par_rows(&mut win.c, w, 1, |y, row| {
+        for (x, p) in row.iter_mut().enumerate() {
+            let mut across = *p;
+            let mut down = *p;
+            let mut paint = *p;
+            let centre = *p;
+            let at = |i| {
+                if hidden.get(i) == Some(&true) {
+                    return centre;
+                }
+                let sample = wash[i];
+                // At radius one, put the rim on the lighter side. Compare RGB
+                // when luminance ties so either orientation makes the same choice.
+                if r == 1 && (lum(&sample), sample) >= (lum(&centre), centre) { centre } else { sample }
+            };
+            for d in 1..=r {
+                let left = at(y * w + x.saturating_sub(d));
+                let right = at(y * w + (x + d).min(w - 1));
+                let top = at(y.saturating_sub(d) * w + x);
+                let bottom = at((y + d).min(h - 1) * w + x);
+                for k in 0..3 {
+                    across[k] = across[k].min(left[k]).min(right[k]);
+                    down[k] = down[k].min(top[k]).min(bottom[k]);
+                    // Cut back light corners where pigment comes from both axes.
+                    if d == r.min(2) {
+                        paint[k] = across[k].max(down[k]);
+                    }
+                }
+            }
+            // Overlapping dyes take the darker channel. Keep a plain black
+            // and white boundary crisp instead of shrinking every highlight.
+            let ink = [0, 1, 2].map(|k| across[k].min(down[k]));
+            let loss = [0, 1, 2].map(|k| paint[k] - ink[k]);
+            let colour = loss[0].max(loss[1]).max(loss[2]) - loss[0].min(loss[1]).min(loss[2]);
+            let rim = smoothstep(0.0, 0.2, colour);
+            paint = mix(paint, saturate(ink, 0.8), rim);
+            // Set the black point by the brightest channel to preserve hue.
+            let peak = paint[0].max(paint[1]).max(paint[2]);
+            let gain = if peak > black { (peak - black) / ((1.0 - black) * peak) } else { 0.0 };
+            *p = map(paint, |v| v * gain);
+        }
+    });
+}
+
 /// Brush Strokes filters.
-fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win) -> bool {
+fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win, hidden: &[bool]) -> bool {
     let g = |k: &str| e.get(k);
     let (w, h) = (win.w, win.h);
     match e.filter {
@@ -1321,14 +1491,30 @@ fn apply_brush_strokes(e: &GalleryEffect, win: &mut Win) -> bool {
             }
         }
         F::SumiE => {
-            let sw = g("strokeWidth");
-            let (pr, con) = (g("strokePressure") / 15.0, g("contrast") / 40.0);
-            blur3(&mut win.c, w, h, sw * 0.2);
-            line_blur3(&mut win.c, w, h, (1, 1), (sw / 2.0) as usize);
-            for p in &mut win.c {
-                let l = lum(p);
-                let ink = smoothstep(0.65, 0.15, l).powf(1.0 - pr * 0.5);
-                *p = map(*p, |v| clamp01((v - 0.5) * (1.0 + con) + 0.5) * (1.0 - ink * 0.9 * (0.5 + con)));
+            let width = g("strokeWidth");
+            let pressure = g("strokePressure");
+            let con = g("contrast") / 40.0;
+            // The colour stored under fully transparent pixels is no edge: they take their neighbours' colour.
+            // The peaks bleed as their own plane: the mix of two equally bright colours
+            // can have a lower peak, which would read as a dip between them.
+            let mut peaks: Vec<Px> = win.c.iter().map(|p| [brightness(p); 3]).collect();
+            bleed_into_hidden(&mut peaks, hidden, w, h, sumi_e_reach(width));
+            bleed_into_hidden(&mut win.c, hidden, w, h, sumi_e_reach(width));
+            // Average the peaks separately: mixing two equally bright colours
+            // can lower the peak of the mix, but should not draw a rim.
+            let mut tone: Vec<_> = peaks.iter().map(|p| p[0]).collect();
+            line_blur(&mut tone, 1, w, h, (1, -1), 5);
+            line_blur3(&mut win.c, w, h, (1, -1), 5);
+            // Width spreads the ink alone. Pressure deepens it without
+            // widening the neighbourhood or darkening the rest of the picture.
+            let mut surround = tone.clone();
+            blur1(&mut surround, w, h, 0.36 * width);
+            let density = pressure.sqrt() * (5.0 + 1.4 * width);
+            for (i, p) in win.c.iter_mut().enumerate() {
+                let edge = (surround[i] - tone[i] - 0.004).max(0.0);
+                let rim = clamp01(edge * density);
+                let ink = smoothstep(0.65, 0.15, lum(p));
+                *p = map(*p, |v| clamp01((v - 0.5) * (1.0 + con) + 0.5) * (1.0 - ink * 0.9 * (0.5 + con)) * (1.0 - rim));
             }
         }
         _ => return false,
@@ -1452,10 +1638,13 @@ fn apply_distort(e: &GalleryEffect, win: &mut Win) -> bool {
             }
         }
         F::OceanRipple => {
-            let s = 2.0 + g("rippleSize") * 1.2;
+            let size = g("rippleSize");
+            let s = 2.0 + 1.2 * size;
+            let warp = 1.35 * ((size - 1.0) / 8.0).min(1.0);
+            let calm = (size - 9.0).max(0.0) / 6.0;
             // Reading from below and to the right moves the content up and to the left.
             let (amplitude, drift) = ocean_ripple_shift(g("rippleMagnitude"));
-            let shift = |noise: f32| {
+            let displacement = |noise: f32| {
                 let v = (noise - 0.5) * 2.0;
                 // Damp the middle of the noise range: the measured peaks lie further above the
                 // mean than plain noise gives. The extremes, and so the halo, stay as they are.
@@ -1464,7 +1653,18 @@ fn apply_distort(e: &GalleryEffect, win: &mut Win) -> bool {
             let src = Win { r: win.r, w, h, c: win.c.clone() };
             for i in 0..win.c.len() {
                 let (x, y) = win.xy(i);
-                let (fx, fy) = (x as f32 / s, y as f32 / s);
+                let (u, v) = (x as f32 / s, y as f32 / s);
+                // Above the default size leave parts of the surface still, easing
+                // back into moving water at the edges of those patches.
+                let movement = if calm > 0.0 { smoothstep(0.26 * calm, 0.57 * calm, vnoise(u, v, 118)) } else { 1.0 };
+                if movement == 0.0 {
+                    continue;
+                }
+                // A finer disturbance breaks up the wave fronts. It changes where
+                // the noise is read, so the displacement bound stays the same.
+                let offset = |seed| (vnoise(6.0 * u, 6.0 * v, seed) - 0.5) * warp;
+                let (fx, fy) = (u + offset(119), v + offset(120));
+                let shift = |v| movement * displacement(v);
                 let dx = shift(vnoise(fx, fy, 111));
                 let dy = shift(vnoise(fx, fy, 112));
                 win.c[i] = displaced(&src, x, y, dx, dy);
@@ -1473,6 +1673,10 @@ fn apply_distort(e: &GalleryEffect, win: &mut Win) -> bool {
         _ => return false,
     }
     true
+}
+
+fn photocopy_tone(p: &Px) -> f32 {
+    channel_mean(p)
 }
 
 /// Sketch filters (foreground is ink, background is paper).
@@ -1519,13 +1723,31 @@ fn apply_sketch(e: &GalleryEffect, win: &mut Win, hidden: &[bool], ctx: &Ctx) ->
             }
         }
         F::Chrome => {
-            let (det, sm) = (g("detail") / 10.0, g("smoothness") / 10.0);
-            let mut l = win.lum();
-            blur1(&mut l, w, h, 1.0 + sm * 4.0);
-            let edge = grad_mag(&l, w, h);
+            let (detail, sm) = (g("detail"), g("smoothness"));
+            let mut fine: Vec<_> = win.c.iter().map(photocopy_tone).collect();
+            let mut local = fine.clone();
+            let mut wide = fine.clone();
+            // The broad slope determines where the surface reflects light. Its
+            // extra two pixels and the Sobel tap fit Chrome's existing reach.
+            blur1(&mut wide, w, h, 1.0 + sm * 0.4);
+            box_blur_n(&mut wide, w, h, 1, 2);
+            let slope = grad_mag(&wide, w, h);
+            let local_sigma = 0.7 + 0.03 * sm * sm;
+            blur1(&mut local, w, h, local_sigma);
+            let gain = 0.8 + 0.6 * detail;
+            let ripple = (detail - 4.0).max(0.0) * 0.95;
+            // Use the original tones for a finer rim when local is already a single radius-1 box.
+            if ripple > 0.0 && gauss_box_radii(local_sigma).iter().sum::<usize>() > 1 {
+                box_blur_n(&mut fine, w, h, 1, 1);
+            }
             for i in 0..win.c.len() {
-                let v = 0.5 + 0.5 * ((l[i] * (2.5 + det * 3.0) + edge[i] * 6.0) * 2.0 * PI).sin();
-                win.c[i] = grey(smoothstep(0.05, 0.95, v));
+                // Both differences vanish on a ramp. Curvature lights one side
+                // of a border and shades the other, with finer rims at high Detail.
+                let v = 0.75 + gain * (wide[i] - local[i]) + ripple * (fine[i] - local[i]);
+                // Any real slope reflects at full strength, however shallow: only the
+                // rounding noise of a flat patch (far below one 8-bit step) keeps its tone.
+                let reflect = smoothstep(0.0, 1e-6, slope[i]);
+                win.c[i] = grey(local[i] + reflect * (clamp01(v) - local[i]));
             }
         }
         F::ConteCrayon => {

@@ -1649,6 +1649,18 @@ mod filter_gallery_stamp_tests;
 #[cfg(test)]
 mod filter_gallery_craquelure_tests;
 #[cfg(test)]
+mod artistic_colored_pencil_tests;
+#[cfg(test)]
+mod artistic_paint_daubs_tests;
+#[cfg(test)]
+mod filter_gallery_ocean_ripple_shape_tests;
+#[cfg(test)]
+mod artistic_watercolor_tests;
+#[cfg(test)]
+mod filter_gallery_sumi_e_ink_tests;
+#[cfg(test)]
+mod filter_gallery_chrome_tests;
+#[cfg(test)]
 mod filter_gallery_displacement_colors_tests;
 #[cfg(test)]
 mod filter_gallery_crosshatch_lines_tests;
