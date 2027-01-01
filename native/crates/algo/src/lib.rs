@@ -1670,6 +1670,7 @@ mod filter_gallery_charcoal_tests;
 mod filter_gallery_conte_crayon_tests;
 #[cfg(test)]
 #[cfg(test)]
+mod filter_gallery_halftone_pattern_tests;
 mod filter_gallery_note_paper_tests;
 mod emboss_height_tests;
 mod filter_gallery_grain_speckle_tests;
