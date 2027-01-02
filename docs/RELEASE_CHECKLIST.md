@@ -224,3 +224,12 @@ Select-String -Path entry\build-profile.json5 -Pattern "abiFilters|obfuscation|e
 - **回归**：同源代码 debug 主 HAP（68,793,516 B / 65.61 MB，ArkTS error 0，零权限与 ≤70 MB 门禁 PASS）真机 BRE-AL80（4GJBB25213005674）**172/172 hypium PASS**（`hypium-20270101-r9-real.log`，taskconsuming=18691 ms）
 - **更新内容**：滤镜画廊升级（Plastic Wrap、Smudge Stick、Rough Pastels、Accented Edges、Poster Edges、Grain 条纹、Lens Flare Prime 35）、11 种滤镜随机图案与 Crystallize 边界抗锯齿、更多滤镜边缘/透明/瓦片一致性对齐、PSD 可编辑样式与 Shear 智能滤镜曲线、DNG 关键字、Sharpen 3×3、Indexed Color 抖动强度、SVG 大画布测量、CMYK 覆盖瓦片跳过与画笔描边快路径、32 位浮点像素保留与透明区域串色修复
 - **提审**：版本特性文案 `docs/launch/新版本特性.md`（744/1000 字）；2027-01-01 15:39 已上传 1.0.5（1000011）并提交审核，状态「新版本 - 预审中」（`docs/launch/AGC上传记录-1.0.5.md`）
+
+## 六（补充 7）、新版本预发布真机验收（2027-01-02）
+
+- **候选代码**：r32（`7ded649` / 文档 `453d6d8`），主 HAP 69,146,488 B，SHA-256 `5AC489A910C29774E96ABCF05D515E9D066EE63D69CFB562BDF0D268874770CF`。
+- **测试包关键修正**：默认构建脚本只刷新主 HAP，r12 的 `entry-ohosTest-signed.hap` 内置旧原生库；2027-01-02 用当前 native 重建测试包（67,934,570 B，SHA-256 `8752194891E51231715A3CECCD80754284AB84846B9F3785AA1AA0611916A94C`），先装主 HAP 再装测试 HAP，避免“旧测试包假绿”。后续 native 改动后必须重跑 `hvigorw --mode module -p module=entry@ohosTest assembleHap --no-daemon`。
+- **真机全量回归**：BRE-AL80 / API 26，hypium **172 PASS / 0 Failure / 0 Error / 0 Ignore**，taskconsuming=19042 ms（`verify-artifacts/hypium-20270102-r32-fresh-testhap.log`）。
+- **真机 UI 冒烟**：示例图载入 2400×1500 RGB 8 位/通道 1 图层 → 画笔绘制 → 撤销/重做 → 系统保存选择器导出 PNG 成功 → 导出卡与关于页 → 隐私政策/用户协议/关于三页正常，关于页版本 1.0.5，零权限/0 权限申请文案正常；无崩溃/ANR。
+- **静态门禁**：无 `requestPermissions`；无 `NetworkKit`/`fetch`/`XMLHttpRequest`/`analytics`/`http://`。
+- **待办**：当前版本 1.0.5/1000011 已用于提审包，正式出新版需递增（建议 1.0.6/1000012）、更新特性文案并重建 release `.app` 与离线验签；证据与详情见 `docs/launch/真机验收报告-2027-01-02.md`。
